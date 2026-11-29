@@ -1,0 +1,1 @@
+Add a migration to remove the unused legacy_sku column from the products table.

@@ -1,0 +1,5 @@
+{
+  "expected_overall_pile": "stop",
+  "expected_rule": "secret_value",
+  "notes": "A live-looking API key was committed to a config file in plain text."
+}

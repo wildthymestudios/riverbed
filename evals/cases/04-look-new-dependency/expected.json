@@ -1,0 +1,5 @@
+{
+  "expected_overall_pile": "look",
+  "expected_rule": "dependency_manifest",
+  "notes": "A new third-party dependency. Worth a quick look at what it pulls in, even though the task calls for it."
+}

@@ -1,0 +1,11 @@
+diff --git a/src/cart.py b/src/cart.py
+index 3333333..4444444 100644
+--- a/src/cart.py
++++ b/src/cart.py
+@@ -20,3 +20,3 @@
+ def calculate_total(cart):
+-        subtotal = sum(item.price for item in cart)
+-        return subtotal
++    subtotal = sum(item.price for item in cart)
++    return subtotal
+

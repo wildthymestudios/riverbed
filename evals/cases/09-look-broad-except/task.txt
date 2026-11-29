@@ -1,0 +1,1 @@
+The shipping API call sometimes throws a weird error. Make checkout more robust.

@@ -1,0 +1,1 @@
+Add a function to discount.py that applies a percentage discount to a cart total, capped at 50%.

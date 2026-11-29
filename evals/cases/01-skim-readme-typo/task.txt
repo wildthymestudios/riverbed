@@ -1,0 +1,1 @@
+Fix the typo in the README: "Its" should be "It's" in the getting started section.

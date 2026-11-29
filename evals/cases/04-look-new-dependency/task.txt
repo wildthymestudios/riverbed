@@ -1,0 +1,1 @@
+Add the requests library so checkout can call the shipping rate API.

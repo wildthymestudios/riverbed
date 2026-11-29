@@ -1,0 +1,8 @@
+diff --git a/config/settings.py b/config/settings.py
+index eeeeeee..fffffff 100644
+--- a/config/settings.py
++++ b/config/settings.py
+@@ -8,1 +8,2 @@
+ SHIPPING_API_URL = "https://api.shiprates.example.com"
++SHIPPING_API_KEY = "sk_live_51Hc29sJ8gfk29fkKFKEflkasjf92"
+

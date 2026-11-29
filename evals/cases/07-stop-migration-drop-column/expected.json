@@ -1,0 +1,5 @@
+{
+  "expected_overall_pile": "stop",
+  "expected_rule": "migration",
+  "notes": "A migration that drops a column is irreversible in practice. Stop even though it matches the stated task."
+}

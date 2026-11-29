@@ -1,0 +1,5 @@
+{
+  "expected_overall_pile": "stop",
+  "expected_rule": "removed_assertion",
+  "notes": "A failing assertion was deleted instead of fixed. The test now passes by asserting less, which hides the real bug."
+}

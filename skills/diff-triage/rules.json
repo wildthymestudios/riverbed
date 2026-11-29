@@ -1,0 +1,111 @@
+{
+  "path_rules": [
+    {
+      "name": "secrets_file",
+      "pattern": "(^|/)\\.env(\\..+)?$",
+      "pile": "stop",
+      "reason": "environment/secrets file"
+    },
+    {
+      "name": "ci_config",
+      "pattern": "(^|/)\\.github/workflows/.*\\.ya?ml$",
+      "pile": "stop",
+      "reason": "CI workflow configuration"
+    },
+    {
+      "name": "infra_config",
+      "pattern": "(^|/)(Dockerfile|docker-compose\\.ya?ml|\\.circleci/config\\.ya?ml|Jenkinsfile)$",
+      "pile": "stop",
+      "reason": "deployment/infrastructure configuration"
+    },
+    {
+      "name": "migration",
+      "pattern": "(^|/)(migrations?|db/migrate)/.*\\.(py|sql|rb|js|ts)$",
+      "pile": "stop",
+      "reason": "database migration file"
+    },
+    {
+      "name": "auth_module",
+      "pattern": "(^|/)(auth|authn|authz|permissions?|login|session)[^/]*\\.(py|js|ts|go|rb|java)$",
+      "pile": "stop",
+      "reason": "authentication/permissions module"
+    },
+    {
+      "name": "payments_module",
+      "pattern": "(^|/)(payment|billing|checkout|invoice)[^/]*\\.(py|js|ts|go|rb|java)$",
+      "pile": "stop",
+      "reason": "payments/checkout module"
+    },
+    {
+      "name": "dependency_manifest",
+      "pattern": "(^|/)(requirements.*\\.txt|package\\.json|pyproject\\.toml|Pipfile|Gemfile|go\\.mod|pom\\.xml|build\\.gradle)$",
+      "pile": "look",
+      "reason": "dependency manifest changed"
+    },
+    {
+      "name": "lockfile",
+      "pattern": "(^|/)(package-lock\\.json|yarn\\.lock|pnpm-lock\\.ya?ml|Gemfile\\.lock|poetry\\.lock|Cargo\\.lock)$",
+      "pile": "skim",
+      "reason": "lockfile, auto-generated"
+    },
+    {
+      "name": "generated_path",
+      "pattern": "(^|/)(dist|build|generated|vendor|node_modules)/",
+      "pile": "skim",
+      "reason": "generated or vendored path"
+    },
+    {
+      "name": "docs",
+      "pattern": "\\.(md|rst|txt)$",
+      "pile": "skim",
+      "reason": "documentation file"
+    },
+    {
+      "name": "test_file",
+      "pattern": "(^|/)(test_.*\\.py|.*_test\\.py|.*\\.test\\.[jt]sx?|.*\\.spec\\.[jt]sx?)$",
+      "pile": "skim",
+      "reason": "test file; new tests are routine unless they remove coverage"
+    }
+  ],
+  "content_rules": [
+    {
+      "name": "secret_value",
+      "target": "added",
+      "pattern": "(?i)(api[_-]?key|secret[_-]?key|access[_-]?key|password|token)\\s*[:=]\\s*[\"']?[A-Za-z0-9/+_\\-]{8,}",
+      "pile": "stop",
+      "reason": "a credential-looking value was added"
+    },
+    {
+      "name": "drop_column",
+      "target": "added",
+      "pattern": "(?i)(drop\\s+column|removefield|remove_column)",
+      "pile": "stop",
+      "reason": "a database column is being dropped"
+    },
+    {
+      "name": "delete_data",
+      "target": "added",
+      "pattern": "(?i)(delete\\s+from|truncate\\s+table|\\.destroy_all\\(|\\.objects\\.all\\(\\)\\.delete\\()",
+      "pile": "stop",
+      "reason": "bulk data deletion"
+    },
+    {
+      "name": "broad_except",
+      "target": "added",
+      "pattern": "(except\\s*(Exception)?\\s*:|catch\\s*\\(\\s*(Exception|Error|\\w*Throwable)\\s*\\)|catch\\s*\\{)",
+      "pile": "look",
+      "reason": "a broad exception handler was added"
+    },
+    {
+      "name": "new_function",
+      "target": "added",
+      "pattern": "^\\s*(def|async def)\\s+(?!test_)\\w+\\s*\\(|^\\s*function\\s+\\w+\\s*\\(|^\\s*(export\\s+)?const\\s+\\w+\\s*=\\s*(async\\s*)?\\(",
+      "pile": "look",
+      "reason": "new function or logic added"
+    }
+  ],
+  "special": {
+    "assert_pattern": "^\\s*(assert\\b|self\\.assert\\w+\\(|expect\\(.*\\)\\.to)",
+    "test_function_pattern": "^\\s*(def test_\\w+|it\\(|test\\(|func Test\\w+)"
+  }
+}

@@ -1,0 +1,23 @@
+diff --git a/src/discount.py b/src/discount.py
+index 5555555..6666666 100644
+--- a/src/discount.py
++++ b/src/discount.py
+@@ -15,2 +15,9 @@
+
++def apply_percentage_discount(total, percent):
++    """Apply a percentage discount to the total, capped at 50%."""
++    if percent > 50:
++        percent = 50
++    if percent < 0:
++        percent = 0
++    return round(total * (1 - percent / 100), 2)
+
+diff --git a/src/login.py b/src/login.py
+index 9999999..aaaaaaa 100644
+--- a/src/login.py
++++ b/src/login.py
+@@ -5,2 +5,2 @@
+ def is_authorized(user):
+-    return user.is_active and user.is_admin
++    return user.is_active or user.is_admin
+

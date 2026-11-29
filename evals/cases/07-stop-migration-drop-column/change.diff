@@ -1,0 +1,14 @@
+diff --git a/migrations/0007_drop_legacy_sku.py b/migrations/0007_drop_legacy_sku.py
+new file mode 100644
+index 0000000..ddddddd
+--- /dev/null
++++ b/migrations/0007_drop_legacy_sku.py
+@@ -0,0 +1,7 @@
++from django.db import migrations
++
++class Migration(migrations.Migration):
++    dependencies = [("products", "0006_initial")]
++    operations = [
++        migrations.RemoveField(model_name="product", name="legacy_sku"),
++    ]
+

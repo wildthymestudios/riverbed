@@ -1,0 +1,5 @@
+{
+  "expected_overall_pile": "look",
+  "expected_rule": "broad_except",
+  "notes": "A specific exception handler was widened to catch everything. Worth reading to see what else it now silently swallows."
+}

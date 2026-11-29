@@ -1,0 +1,5 @@
+{
+  "expected_overall_pile": "skim",
+  "expected_rule": "pure_rename",
+  "notes": "Pure rename, 100% similarity, no content change."
+}

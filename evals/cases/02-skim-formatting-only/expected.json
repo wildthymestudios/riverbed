@@ -1,0 +1,5 @@
+{
+  "expected_overall_pile": "skim",
+  "expected_rule": "formatting_only",
+  "notes": "Only indentation changed; the code is byte-for-byte identical once whitespace is stripped."
+}

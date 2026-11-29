@@ -1,0 +1,11 @@
+diff --git a/src/shipping.py b/src/shipping.py
+index 10101010..20202020 100644
+--- a/src/shipping.py
++++ b/src/shipping.py
+@@ -40,4 +40,4 @@
+     try:
+         response = call_shipping_api(order)
+-    except requests.exceptions.Timeout:
++    except Exception:
+         response = None
+

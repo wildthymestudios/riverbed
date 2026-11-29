@@ -53,6 +53,41 @@ git diff | python skills/diff-triage/triage.py --text
 
 See `skills/diff-triage/SKILL.md` for how an agent should use it.
 
+## Use it in Claude Code
+
+Copy the skill folder into your Claude Code skills directory. For every
+project:
+
+```
+git clone https://github.com/wild-thyme-studios/riverbed.git
+cp -r riverbed/skills/diff-triage ~/.claude/skills/
+```
+
+Or for just one project, copy it to `<project>/.claude/skills/diff-triage/`
+instead. Claude Code picks up skills from that folder automatically; there's
+no extra setup.
+
+The only requirement is `python3` on your PATH. triage.py is standard
+library only, so there's nothing to install.
+
+Once it's there, ask Claude to triage a diff, after it finishes a change or
+any time you want a second pair of eyes on one. It runs triage.py on your
+`git diff` and reports what to skim, what to look at, and what to stop on.
+It never approves anything; the call stays yours.
+
+You can also run it yourself, with no agent involved, which doubles as a
+quick check that the install worked:
+
+```
+git diff | python3 ~/.claude/skills/diff-triage/triage.py --text
+```
+
+or for a shareable report:
+
+```
+git diff | python3 ~/.claude/skills/diff-triage/triage.py --html report.html
+```
+
 ## Articles
 
 Part one: [The Art of Owning the Code You Didn't Write](#) *(link coming soon)*

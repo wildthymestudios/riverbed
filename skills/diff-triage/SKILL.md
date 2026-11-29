@@ -15,13 +15,15 @@ matters.
 
 1. Get the diff (`git diff`, `git diff --staged`, or whatever diff you were
    asked to review).
-2. Run it through the script:
+2. Run it through triage.py, the script in this skill's own directory (the
+   same folder SKILL.md is in, wherever that was installed):
    ```
-   git diff | python skills/diff-triage/triage.py --text
+   git diff | python3 triage.py --text
    ```
-   Use `--html out.html` if a shareable report is useful. Read the JSON
-   output (default, no `--text`) if you need the per-hunk reasons and rule
-   names for your own report.
+   run from that directory, or with the absolute path to that triage.py if
+   you're elsewhere. Use `--html out.html` if a shareable report is useful.
+   Read the JSON output (default, no `--text`) if you need the per-hunk
+   reasons and rule names for your own report.
 3. Re-read the task you were given (the issue, the prompt, the ticket). For
    every hunk the script put in Look or Skim, ask: does this file or change
    belong to that task? If no, move it to Stop and say why in one sentence.

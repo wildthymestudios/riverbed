@@ -61,6 +61,16 @@ Part one: [The Art of Owning the Code You Didn't Write](#) *(link coming soon)*
 
 Early. One skill per article, built in the open as the articles come out.
 
+## License
+
+(c) 2026 Paul Kist / Wild Thyme Studios.
+
+riverbed is source-available: the code is here for you to read, run, and
+learn from, free for non-commercial use, under the
+[PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0/).
+It isn't open source in the formal sense. Commercial use needs a separate
+license from Wild Thyme Studios — contact: wildthymestudios.com.
+
 ## About
 
 Built by Paul Kist at Wild Thyme Studios.

@@ -1,0 +1,15 @@
+{
+  "name": "wildthymestudios",
+  "owner": {
+    "name": "Wild Thyme Studios",
+    "url": "https://wildthymestudios.com"
+  },
+  "description": "Wild Thyme Studios plugins for owning the code your agents write.",
+  "plugins": [
+    {
+      "name": "riverbed",
+      "source": "./",
+      "description": "Agent skills for owning the code your agents write."
+    }
+  ]
+}

@@ -48,44 +48,55 @@ skill: it won't tell you if the code is good, just where to look first and
 what you can safely skim.
 
 ```
-git diff | python skills/diff-triage/triage.py --text
+git diff | python3 skills/diff-triage/triage.py --text
 ```
+
+(run from a clone of this repo; it also doubles as a sanity check that the
+script works.)
 
 See `skills/diff-triage/SKILL.md` for how an agent should use it.
 
-## Use it in Claude Code
+## Install
 
-Copy the skill folder into your Claude Code skills directory. For every
-project:
+Install riverbed as a Claude Code plugin from its own marketplace:
 
 ```
-git clone https://github.com/wild-thyme-studios/riverbed.git
-cp -r riverbed/skills/diff-triage ~/.claude/skills/
+claude plugin marketplace add wildthymestudios/riverbed
+claude plugin install riverbed@wildthymestudios
 ```
 
-Or for just one project, copy it to `<project>/.claude/skills/diff-triage/`
-instead. Claude Code picks up skills from that folder automatically; there's
-no extra setup.
+Or inside a Claude Code session:
 
-The only requirement is `python3` on your PATH. triage.py is standard
-library only, so there's nothing to install.
+```
+/plugin marketplace add wildthymestudios/riverbed
+/plugin install riverbed@wildthymestudios
+```
 
-Once it's there, ask Claude to triage a diff, after it finishes a change or
-any time you want a second pair of eyes on one. It runs triage.py on your
+On a recent Claude Code, one line does both (the two-step form above works
+on every version):
+
+```
+claude plugin install riverbed --marketplace wildthymestudios/riverbed
+```
+
+Once installed, the skill is available as `/riverbed:diff-triage`, and
+Claude will also reach for it on its own when you ask it to triage a diff —
+that comes from the skill's description. It runs triage.py on your
 `git diff` and reports what to skim, what to look at, and what to stop on.
 It never approves anything; the call stays yours.
 
-You can also run it yourself, with no agent involved, which doubles as a
-quick check that the install worked:
+Installed this way the plugin is user-level, so it's available across all
+your projects, no per-project copying. The only requirement is `python3` on
+your PATH; triage.py is standard library only, so there's nothing to
+install.
+
+If you'd rather skip the plugin, copy the skill folder straight into your
+Claude Code skills directory instead:
 
 ```
+mkdir -p ~/.claude/skills
+cp -r skills/diff-triage ~/.claude/skills/
 git diff | python3 ~/.claude/skills/diff-triage/triage.py --text
-```
-
-or for a shareable report:
-
-```
-git diff | python3 ~/.claude/skills/diff-triage/triage.py --html report.html
 ```
 
 ## Articles

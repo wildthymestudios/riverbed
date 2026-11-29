@@ -1,30 +1,51 @@
+```
+       .~~~.       .~~~.       .~~~.
+    __/     \_____/     \_____/     \__
+   /  ~  ~  ~  ~  ~  ~  ~  ~  ~  ~  ~   \
+   \__  ~  ~  ~  ~  ~  ~  ~  ~  ~  ~  __/
+      \_____/     \_____/     \_____/
+
+             r i v e r b e d
+```
+
 # riverbed
 
-Guardrails for owning the code your AI agents write.
+Agent skills for owning the code your agents write.
 
 ## Why this exists
 
 Agents write a lot of code now. Someone still has to own it: read it,
 understand it, and decide what's safe to ship. That job doesn't get easier
-just because the code got faster to produce. riverbed is a small set of
-tools that make owning that code less exhausting.
+just because the code got faster to produce. riverbed is a growing set of
+agent skills built to make that job possible without burning out the human
+doing it.
 
 ## The idea
 
 Shape the riverbed once, and the water finds its way without you steering
-every drop. The tools here sort changes and point you at what matters. They
-don't decide for you. You still make the call.
+every drop. Each skill sorts, points, or sets something up once, so effort
+moves out of the reviewer's head and into the setup. That's subtraction:
+less for the human to carry, not less for the human to decide. The tools
+never make the call. You still own it.
 
-Three areas, in order of how most review actually goes:
+Some of that setup is a rule you write once and the machine enforces
+forever, like a lint check or a guardrail. That's one mode, not the whole
+idea. Most of what riverbed does is closer to pointing: showing you where
+to look, in what order, so your own judgment goes where it's needed instead
+of everywhere at once.
 
-- **Comprehension** — understand what a change actually does.
-- **Verification** — judge whether it's correct and ready.
-- **Orchestration** — stay on top of everything in flight across your agents.
+Every skill supports the human doing one or more of three things:
+
+- comprehension: understand what a change actually does.
+- verification: judge whether it's correct and ready.
+- orchestration: stay on top of everything in flight across your agents.
 
 ## What's here now
 
-**diff-triage** sorts every hunk in a diff into Skim, Look, or Stop, so you
-know where to spend attention before you start reading.
+diff-triage sorts every hunk in a diff into Skim, Look, or Stop, so you know
+where to spend attention before you start reading. It's a comprehension
+skill: it won't tell you if the code is good, just where to look first and
+what you can safely skim.
 
 ```
 git diff | python skills/diff-triage/triage.py --text

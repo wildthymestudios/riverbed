@@ -14,6 +14,7 @@ import html
 import json
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -193,7 +194,7 @@ def classify_hunk(file_diff, hunk, rules):
     if fmt:
         signals.append(fmt)
     if not signals:
-        signals.append(Signal("look", "no rule matched; defaulting to look for safety", "default"))
+        signals.append(Signal("look", "no rule matched -- read to be safe", "default"))
     best = max(signals, key=lambda s: PILE_ORDER[s.pile])
     return best, signals
 
@@ -209,18 +210,21 @@ def triage(diff_text, rules):
                     "lines": None,
                     "pile": rename_signal.pile,
                     "reason": rename_signal.reason,
+                    "rule": rename_signal.rule,
                     "signals": [vars(rename_signal)],
                 }
             )
             continue
         if f.is_binary and not f.hunks:
+            binary_signal = Signal("look", "binary file changed; contents cannot be inspected as text", "binary_file")
             results.append(
                 {
                     "file": f.path,
                     "lines": None,
-                    "pile": "look",
-                    "reason": "binary file changed; contents cannot be inspected as text",
-                    "signals": [vars(Signal("look", "binary file changed; contents cannot be inspected as text", "binary_file"))],
+                    "pile": binary_signal.pile,
+                    "reason": binary_signal.reason,
+                    "rule": binary_signal.rule,
+                    "signals": [vars(binary_signal)],
                 }
             )
             continue
@@ -232,22 +236,25 @@ def triage(diff_text, rules):
                     "lines": f"{h.start_line}-{h.end_line}",
                     "pile": best.pile,
                     "reason": best.reason,
+                    "rule": best.rule,
                     "signals": [vars(s) for s in signals],
                 }
             )
     return results
 
 
-FRAMING_NOTE = (
-    "This is a mechanical pass, not a review and not an approval. "
-    "It flags what its rules catch; you decide what actually stops."
-)
+FRAMING_NOTE = "Mechanical pass, not a review. You decide what stops."
 
-ZERO_STOP_NOTE = (
-    "No stop rules fired. That is not a clearance: the rules only catch "
-    "what they're written to catch, not everything that matters. "
-    "Decide what stops yourself."
-)
+ZERO_STOP_NOTE = "Nothing fired. Not a clearance -- your call."
+
+SKIM_GROUP_LABELS = {
+    "docs": "docs",
+    "formatting_only": "formatting",
+    "lockfile": "lockfile",
+    "generated_path": "generated",
+    "pure_rename": "renames",
+    "test_file": "tests",
+}
 
 
 def summarize(items):
@@ -257,23 +264,74 @@ def summarize(items):
     return counts
 
 
+def _file_labels(items):
+    names = [Path(i["file"]).name for i in items]
+    dupe_count = Counter(names)
+    labels = []
+    for i in items:
+        p = Path(i["file"])
+        if dupe_count[p.name] > 1 and str(p.parent) not in ("", "."):
+            labels.append(f"{p.parent.name}/{p.name}")
+        else:
+            labels.append(p.name)
+    return labels
+
+
+def _line_no(item):
+    return item["lines"].split("-")[0] if item["lines"] else "-"
+
+
+def _format_rows(items):
+    labels = _file_labels(items)
+    label_width = max([len(l) for l in labels] + [4]) + 2
+    line_width = max([len(_line_no(i)) for i in items] + [1])
+    rows = []
+    for item, label in zip(items, labels):
+        rows.append(f"  {label:<{label_width}}{_line_no(item):>{line_width}}   {item['reason']}")
+    return rows
+
+
+def _skim_summary(skims):
+    groups = []
+    for i in skims:
+        rule = i.get("rule") or "other"
+        label = SKIM_GROUP_LABELS.get(rule, rule.replace("_", " "))
+        if label not in groups:
+            groups.append(label)
+    unit = "hunk" if len(skims) == 1 else "hunks"
+    return f"{len(skims)} routine {unit} -- {', '.join(groups)}"
+
+
 def render_text(items):
     stops = [i for i in items if i["pile"] == "stop"]
     looks = [i for i in items if i["pile"] == "look"]
     skims = [i for i in items if i["pile"] == "skim"]
-    lines = [FRAMING_NOTE, ""]
+    n_files = len({i["file"] for i in items})
+    n_hunks = len(items)
+    file_word = "file" if n_files == 1 else "files"
+    hunk_word = "hunk" if n_hunks == 1 else "hunks"
+
+    header = f"{'diff-triage':<20}{n_files} {file_word} · {n_hunks} {hunk_word}"
+    rule_line = "-" * len(header)
+    counts_line = f"STOP {len(stops):<5} LOOK {len(looks):<5} SKIM {len(skims)}"
+
+    lines = [header, rule_line, counts_line, "", FRAMING_NOTE, ""]
+
+    lines.append(f"{'STOP':<6}({len(stops)})")
     if stops:
-        lines.append(f"STOP - rule hits to read ({len(stops)})")
-        for i in stops:
-            lines.append(f"  {i['file']}:{i['lines']}  {i['reason']}")
+        lines.extend(_format_rows(stops))
     else:
-        lines.append(ZERO_STOP_NOTE)
+        lines.append(f"  {ZERO_STOP_NOTE}")
     lines.append("")
-    lines.append(f"LOOK ({len(looks)})")
-    for i in looks:
-        lines.append(f"  {i['file']}:{i['lines']}  {i['reason']}")
+
+    look_header = f"{'LOOK':<6}({len(looks)})"
+    lines.append(f"{look_header}   read these" if looks else look_header)
+    if looks:
+        lines.extend(_format_rows(looks))
     lines.append("")
-    lines.append(f"SKIM: {len(skims)} routine change(s) not shown")
+
+    lines.append(f"{'SKIM':<6}({len(skims)})")
+    lines.append(f"  {_skim_summary(skims)}" if skims else "  none")
     return "\n".join(lines)
 
 
@@ -299,10 +357,11 @@ def render_html(items):
             f"</section>"
         )
 
+    skim_message = _skim_summary(skims) if skims else "none"
     body = (
-        section("Stop - rule hits to read", stops, "#c0392b", empty_message=ZERO_STOP_NOTE)
+        section("Stop", stops, "#c0392b", empty_message=ZERO_STOP_NOTE)
         + section("Look", looks, "#e1a100")
-        + f'<section style="color:#555;"><p>Skim: {len(skims)} routine change(s) not shown.</p></section>'
+        + f'<section style="color:#555;"><p>Skim: {html.escape(skim_message)}</p></section>'
     )
     return (
         "<!doctype html><html><head><meta charset=\"utf-8\">"

@@ -1,6 +1,7 @@
 """Tests for the deterministic diff-triage script against evals/cases/."""
 import importlib.util
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -44,6 +45,40 @@ def test_case_matches_expected_pile(case_dir):
     if expected_rule:
         fired = all_rules_fired(items)
         assert expected_rule in fired, f"{case_dir.name}: expected rule {expected_rule!r}, rules fired were {fired}"
+
+
+def test_text_output_format_is_locked():
+    """The --text layout is fixed: header, counts line, then STOP/LOOK/SKIM
+    in that order every time, byte-identical for the same diff."""
+    rules = triage.load_rules(RULES_PATH)
+    diff_text = (
+        (CASES_DIR / "11-stop-rewritten-assertions" / "change.diff").read_text()
+        + (CASES_DIR / "01-skim-readme-typo" / "change.diff").read_text()
+    )
+    items = triage.triage(diff_text, rules)
+
+    first = triage.render_text(items)
+    second = triage.render_text(items)
+    assert first == second, "same items must render byte-identical text every time"
+
+    assert first.startswith("diff-triage")
+    assert re.search(r"STOP \d+\s+LOOK \d+\s+SKIM \d+", first)
+    assert "Mechanical pass, not a review. You decide what stops." in first
+
+    lines = first.splitlines()
+    stop_idx = next(i for i, l in enumerate(lines) if l.startswith("STOP "))
+    look_idx = next(i for i, l in enumerate(lines) if l.startswith("LOOK "))
+    skim_idx = next(i for i, l in enumerate(lines) if l.startswith("SKIM "))
+    assert stop_idx < look_idx < skim_idx, "STOP, then LOOK, then SKIM, always in that order"
+
+
+def test_text_output_zero_stop_is_not_a_clearance():
+    rules = triage.load_rules(RULES_PATH)
+    diff_text = (CASES_DIR / "01-skim-readme-typo" / "change.diff").read_text()
+    items = triage.triage(diff_text, rules)
+    out = triage.render_text(items)
+    assert "STOP  (0)" in out
+    assert "Not a clearance" in out
 
 
 def test_never_misses_a_stop():

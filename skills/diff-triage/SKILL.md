@@ -22,28 +22,27 @@ matters.
    ```
    run from that directory, or with the absolute path to that triage.py if
    you're elsewhere. Use `--html out.html` if a shareable report is useful.
-   Read the JSON output (default, no `--text`) if you need the per-hunk
-   reasons and rule names for your own report. The script's output is a
-   mechanical pass, not a verdict: if it reports zero rule-based stops,
-   that is not a clearance, just a sign that no rule fired. Step 3 is
-   still yours to do.
+   The script's output is a mechanical pass, not a verdict: if it reports
+   zero stops, that is not a clearance, just a sign that no rule fired.
 3. Re-read the task you were given (the issue, the prompt, the ticket). For
    every hunk the script put in Look or Skim, ask: does this file or change
-   belong to that task? If no, move it to Stop and say why in one sentence.
+   belong to that task? If no, that's a Stop the script couldn't catch.
    The script cannot know what task you were working on — this judgment is
-   yours alone.
-4. Write a short report for the human reviewer. The final Stop list is
-   yours to write, not the script's: it's the rule hits from step 2 plus
-   anything you flagged as out of scope in step 3.
-   - Stop items first, each with the file, the line range, and why.
-   - Then Look items, same format.
-   - Then a one-line count of Skim items ("14 skim hunks: docs, formatting,
-     lockfile").
-   - Every claim cites the file and line range it refers to. Don't describe
-     a change you haven't actually read.
-5. When you are unsure whether something is in scope, put it in Stop. Over-
-   flagging costs the reviewer a few seconds; under-flagging costs them a
-   bug they shipped without knowing it was there.
+   yours alone. When unsure, treat it as out of scope. Over-flagging costs
+   the reviewer a few seconds; under-flagging costs them a bug they shipped
+   without knowing it was there.
+4. Show the human reviewer the script's `--text` output exactly as it
+   printed, inside a fenced code block. Do not rephrase it, reformat it,
+   summarize it, or restate the piles in your own words. The script owns
+   the format; your job is to run it and judge scope, not to narrate it.
+5. Only if step 3 found something out of scope that the script's output
+   didn't already flag as Stop, add exactly one line below the code block,
+   in this form and nothing else:
+   ```
+   Also stop (out of scope): <file>:<lines> -- <one short reason>
+   ```
+   If there's more than one, one line each, same form. If step 3 found
+   nothing extra, add no line and no commentary at all.
 
 ## What this is not
 

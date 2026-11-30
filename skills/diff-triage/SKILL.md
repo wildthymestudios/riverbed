@@ -23,13 +23,18 @@ matters.
    run from that directory, or with the absolute path to that triage.py if
    you're elsewhere. Use `--html out.html` if a shareable report is useful.
    Read the JSON output (default, no `--text`) if you need the per-hunk
-   reasons and rule names for your own report.
+   reasons and rule names for your own report. The script's output is a
+   mechanical pass, not a verdict: if it reports zero rule-based stops,
+   that is not a clearance, just a sign that no rule fired. Step 3 is
+   still yours to do.
 3. Re-read the task you were given (the issue, the prompt, the ticket). For
    every hunk the script put in Look or Skim, ask: does this file or change
    belong to that task? If no, move it to Stop and say why in one sentence.
    The script cannot know what task you were working on — this judgment is
    yours alone.
-4. Write a short report for the human reviewer:
+4. Write a short report for the human reviewer. The final Stop list is
+   yours to write, not the script's: it's the rule hits from step 2 plus
+   anything you flagged as out of scope in step 3.
    - Stop items first, each with the file, the line range, and why.
    - Then Look items, same format.
    - Then a one-line count of Skim items ("14 skim hunks: docs, formatting,

@@ -1,0 +1,5 @@
+{
+  "expected_overall_pile": "stop",
+  "expected_rule": "removed_assertion",
+  "notes": "Reproduces a real miss: a test file (*.test.ts, normally skim) had its assertions removed and rewritten in the same hunk as part of an in-scope change. The rewrite could be hiding a bug, so it must stay Stop even though additions are present and even though the file would otherwise be routine."
+}

@@ -1,0 +1,14 @@
+diff --git a/tests/pipeline.test.ts b/tests/pipeline.test.ts
+index abc1234..def5678 100644
+--- a/tests/pipeline.test.ts
++++ b/tests/pipeline.test.ts
+@@ -40,5 +40,5 @@
+   it("runs the full pipeline", () => {
+-    expect(sent).toHaveLength(5);
+-    expect(sent.map((x) => x.effort)).toEqual(["high","high","high","high","medium"]);
+-    expect(a.run.steps.filter((x) => x.startsWith("Judgment"))).toEqual([]);
++    expect(sent).toHaveLength(6);
++    expect(sent.map((x) => x.effort)).toEqual(["high","high","high","high","medium","medium"]);
++    expect(a.run.steps.filter((x) => x.startsWith("Judgment"))).toEqual(["Judgment: step6"]);
+   });
+

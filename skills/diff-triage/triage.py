@@ -149,10 +149,8 @@ def classify_hunk_content(hunk, rules):
 
 def detect_removed_assertion(hunk, rules):
     pattern = rules["special"]["assert_pattern"]
-    removed_asserts = [l for l in hunk.removed if re.search(pattern, l)]
-    added_asserts = [l for l in hunk.added if re.search(pattern, l)]
-    if removed_asserts and not added_asserts:
-        return Signal("stop", "a test assertion was removed without a replacement", "removed_assertion")
+    if any(re.search(pattern, l) for l in hunk.removed):
+        return Signal("stop", "an assertion was removed or changed", "removed_assertion")
     return None
 
 
@@ -240,6 +238,18 @@ def triage(diff_text, rules):
     return results
 
 
+FRAMING_NOTE = (
+    "This is a mechanical pass, not a review and not an approval. "
+    "It flags what its rules catch; you decide what actually stops."
+)
+
+ZERO_STOP_NOTE = (
+    "No stop rules fired. That is not a clearance: the rules only catch "
+    "what they're written to catch, not everything that matters. "
+    "Decide what stops yourself."
+)
+
+
 def summarize(items):
     counts = {"stop": 0, "look": 0, "skim": 0}
     for item in items:
@@ -251,9 +261,13 @@ def render_text(items):
     stops = [i for i in items if i["pile"] == "stop"]
     looks = [i for i in items if i["pile"] == "look"]
     skims = [i for i in items if i["pile"] == "skim"]
-    lines = [f"STOP ({len(stops)})"]
-    for i in stops:
-        lines.append(f"  {i['file']}:{i['lines']}  {i['reason']}")
+    lines = [FRAMING_NOTE, ""]
+    if stops:
+        lines.append(f"STOP - rule hits to read ({len(stops)})")
+        for i in stops:
+            lines.append(f"  {i['file']}:{i['lines']}  {i['reason']}")
+    else:
+        lines.append(ZERO_STOP_NOTE)
     lines.append("")
     lines.append(f"LOOK ({len(looks)})")
     for i in looks:
@@ -268,9 +282,9 @@ def render_html(items):
     looks = [i for i in items if i["pile"] == "look"]
     skims = [i for i in items if i["pile"] == "skim"]
 
-    def section(title, pile_items, color):
+    def section(title, pile_items, color, empty_message="none"):
         if not pile_items:
-            rows = "<li>none</li>"
+            rows = f"<li>{html.escape(empty_message)}</li>"
         else:
             rows = "".join(
                 f'<li id="{html.escape(str(idx))}">'
@@ -286,7 +300,7 @@ def render_html(items):
         )
 
     body = (
-        section("Stop", stops, "#c0392b")
+        section("Stop - rule hits to read", stops, "#c0392b", empty_message=ZERO_STOP_NOTE)
         + section("Look", looks, "#e1a100")
         + f'<section style="color:#555;"><p>Skim: {len(skims)} routine change(s) not shown.</p></section>'
     )
@@ -295,6 +309,7 @@ def render_html(items):
         "<title>diff-triage report</title></head>"
         '<body style="font-family:sans-serif;max-width:60em;margin:2em auto;">'
         "<h1>diff-triage report</h1>"
+        f"<p>{html.escape(FRAMING_NOTE)}</p>"
         f"{body}"
         "</body></html>"
     )
@@ -318,7 +333,7 @@ def main(argv=None):
     if args.text:
         print(render_text(items))
     else:
-        print(json.dumps({"summary": summarize(items), "items": items}, indent=2))
+        print(json.dumps({"summary": summarize(items), "items": items, "note": FRAMING_NOTE}, indent=2))
     return 0
 
 

@@ -1,7 +1,6 @@
 """Tests for the deterministic diff-triage script against evals/cases/."""
 import importlib.util
 import json
-import re
 from pathlib import Path
 
 import pytest
@@ -28,12 +27,28 @@ def all_rules_fired(items):
     return {signal["rule"] for item in items for signal in item["signals"]}
 
 
+def triage_diff(diff_text):
+    rules = triage.load_rules(RULES_PATH)
+    return triage.triage(diff_text, rules)
+
+
+def make_file_diff(path, removed_line, added_line, start=18, status_header=None):
+    header = status_header or f"diff --git a/{path} b/{path}\nindex 1111111..2222222 100644"
+    return (
+        f"{header}\n"
+        f"--- a/{path}\n"
+        f"+++ b/{path}\n"
+        f"@@ -{start},1 +{start},1 @@\n"
+        f"-{removed_line}\n"
+        f"+{added_line}\n"
+    )
+
+
 @pytest.mark.parametrize("case_dir", discover_cases(), ids=lambda p: p.name)
 def test_case_matches_expected_pile(case_dir):
     expected = json.loads((case_dir / "expected.json").read_text())
     diff_text = (case_dir / "change.diff").read_text()
-    rules = triage.load_rules(RULES_PATH)
-    items = triage.triage(diff_text, rules)
+    items = triage_diff(diff_text)
 
     assert items, f"no hunks parsed for {case_dir.name}"
     got = overall_pile(items)
@@ -47,50 +62,193 @@ def test_case_matches_expected_pile(case_dir):
         assert expected_rule in fired, f"{case_dir.name}: expected rule {expected_rule!r}, rules fired were {fired}"
 
 
-def test_text_output_format_is_locked():
-    """The --text layout is fixed: header, counts line, then STOP/LOOK/SKIM
-    in that order every time, byte-identical for the same diff."""
-    rules = triage.load_rules(RULES_PATH)
-    diff_text = (
-        (CASES_DIR / "11-stop-rewritten-assertions" / "change.diff").read_text()
-        + (CASES_DIR / "01-skim-readme-typo" / "change.diff").read_text()
-    )
-    items = triage.triage(diff_text, rules)
-
-    first = triage.render_text(items)
-    second = triage.render_text(items)
-    assert first == second, "same items must render byte-identical text every time"
-
-    assert first.startswith("diff-triage")
-    assert re.search(r"STOP \d+\s+LOOK \d+\s+SKIM \d+", first)
-    assert "Mechanical pass, not a review. You decide what stops." in first
-
-    lines = first.splitlines()
-    stop_idx = next(i for i, l in enumerate(lines) if l.startswith("STOP "))
-    look_idx = next(i for i, l in enumerate(lines) if l.startswith("LOOK "))
-    skim_idx = next(i for i, l in enumerate(lines) if l.startswith("SKIM "))
-    assert stop_idx < look_idx < skim_idx, "STOP, then LOOK, then SKIM, always in that order"
-
-
-def test_text_output_zero_stop_is_not_a_clearance():
-    rules = triage.load_rules(RULES_PATH)
-    diff_text = (CASES_DIR / "01-skim-readme-typo" / "change.diff").read_text()
-    items = triage.triage(diff_text, rules)
-    out = triage.render_text(items)
-    assert "STOP  (0)" in out
-    assert "Not a clearance" in out
-
-
 def test_never_misses_a_stop():
     """The key metric from the brief: every case that should be a Stop must come back a Stop."""
-    rules = triage.load_rules(RULES_PATH)
     missed = []
     for case_dir in discover_cases():
         expected = json.loads((case_dir / "expected.json").read_text())
         if expected["expected_overall_pile"] != "stop":
             continue
         diff_text = (case_dir / "change.diff").read_text()
-        items = triage.triage(diff_text, rules)
+        items = triage_diff(diff_text)
         if overall_pile(items) != "stop":
             missed.append(case_dir.name)
     assert not missed, f"missed stop(s) in: {missed}"
+
+
+def test_text_output_is_byte_identical_across_runs():
+    diff_text = (
+        (CASES_DIR / "11-stop-rewritten-assertions" / "change.diff").read_text()
+        + (CASES_DIR / "01-skim-readme-typo" / "change.diff").read_text()
+    )
+    items = triage_diff(diff_text)
+    first = triage.render_text(items, "example task")
+    second = triage.render_text(items, "example task")
+    assert first == second, "same items must render byte-identical text every time"
+
+
+def test_text_output_has_no_checklist_or_disclaimer():
+    diff_text = (CASES_DIR / "08-stop-secret-added" / "change.diff").read_text()
+    items = triage_diff(diff_text)
+    out = triage.render_text(items, "ship the shipping config")
+    html_out = triage.render_html(items, "ship the shipping config")
+    for text in (out, html_out):
+        assert "BEFORE YOU MERGE" not in text
+        assert "Mechanical pass" not in text
+        assert "safe to merge" not in text.lower()
+
+
+def test_task_line_present_or_placeholder():
+    diff_text = (CASES_DIR / "01-skim-readme-typo" / "change.diff").read_text()
+    items = triage_diff(diff_text)
+
+    with_task = triage.render_text(items, "Fix the typo")
+    assert with_task.startswith("Task: Fix the typo")
+
+    without_task = triage.render_text(items, None)
+    assert without_task.startswith("Task: (not provided -- pass --task to include it)")
+
+
+def test_drop_column_reason_captures_column_name():
+    diff_text = (CASES_DIR / "07-stop-migration-drop-column" / "change.diff").read_text()
+    items = triage_diff(diff_text)
+    out = triage.render_text(items, "drop legacy sku")
+    assert "Drops column legacy_sku." in out
+
+
+def test_new_function_reason_captures_function_name():
+    diff_text = (CASES_DIR / "03-look-new-discount-function" / "change.diff").read_text()
+    items = triage_diff(diff_text)
+    out = triage.render_text(items, "add discount helper")
+    assert "New function apply_percentage_discount() added." in out
+
+
+def test_new_test_function_reason():
+    diff_text = (
+        "diff --git a/tests/test_discount.py b/tests/test_discount.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/tests/test_discount.py\n"
+        "+++ b/tests/test_discount.py\n"
+        "@@ -1,0 +1,2 @@\n"
+        "+def test_zero_percent_is_noop():\n"
+        "+    assert apply_percentage_discount(100, 0) == 100\n"
+    )
+    items = triage_diff(diff_text)
+    out = triage.render_text(items, "add discount tests")
+    assert "New test functions added." in out
+
+
+def test_split_suggestion_fires_on_large_multi_area_diff():
+    parts = []
+    for i in range(1, 9):
+        parts.append(
+            f"diff --git a/src/notify/mod{i}.py b/src/notify/mod{i}.py\n"
+            f"new file mode 100644\n"
+            f"index 0000000..{i:07x}\n"
+            f"--- /dev/null\n"
+            f"+++ b/src/notify/mod{i}.py\n"
+            f"@@ -0,0 +1,2 @@\n"
+            f"+def send_batch_{i}(payload):\n"
+            f"+    return payload\n"
+        )
+    parts.append(
+        "diff --git a/db/migrations/0142_reminders.py b/db/migrations/0142_reminders.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/db/migrations/0142_reminders.py\n"
+        "+++ b/db/migrations/0142_reminders.py\n"
+        "@@ -1,2 +1,4 @@\n"
+        " from django.db import migrations\n"
+        "+\n"
+        '+migrations.RemoveField(model_name="reminder", name="reminder_sent_at")\n'
+    )
+    for i in range(1, 20):
+        parts.append(make_file_diff(f"src/reminders/r{i}.py", "old_client.send(reminder)", "notify.send(reminder)"))
+    diff_text = "\n".join(parts)
+
+    items = triage_diff(diff_text)
+    out = triage.render_text(items, "migrate reminders to notify")
+
+    assert "Consider splitting it:" in out
+    assert "src/notify/ (8 files)" in out
+    assert "db/migrations/ (1 file)" in out
+    assert "src/reminders/ (19 files)" in out
+
+
+def test_split_suggestion_silent_on_small_diff():
+    diff_text = (CASES_DIR / "05-stop-login-loosened" / "change.diff").read_text()
+    items = triage_diff(diff_text)
+    out = triage.render_text(items, "fix login")
+    assert "Consider splitting it:" not in out
+    assert triage.to_json_obj(items, "fix login")["groups"] == []
+
+
+def test_four_plus_identical_hunks_collapse_to_one_row():
+    parts = [
+        make_file_diff(f"src/reminders/r{i}.py", "old_client.send(reminder)", "notify.send(reminder)")
+        for i in range(1, 6)
+    ]
+    diff_text = "\n".join(parts)
+    items = triage_diff(diff_text)
+    out = triage.render_text(items, "swap notification client")
+
+    assert "src/reminders/ (5 files)" in out
+    assert out.count("LOOK") == 1, "the 5 identical hunks must collapse into a single LOOK row"
+
+    rows = triage.build_rows(items)
+    assert len(rows) == 1
+    collapsed_text = " ".join(rows[0]["reason_lines"])
+    assert "Same change in each: old_client.send(reminder) removed, notify.send(reminder) added." in collapsed_text
+
+    files_sorted = sorted(f"src/reminders/r{i}.py" for i in range(1, 6))
+    repr_name = Path(files_sorted[0]).name
+    spot1, spot2 = (Path(f).name for f in files_sorted[1:3])
+    assert f"Read {repr_name}:" in collapsed_text
+    assert f"spot-check {spot1} and {spot2}." in collapsed_text
+
+
+def test_skim_category_counts():
+    diff_text = (
+        "diff --git a/package-lock.json b/package-lock.json\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/package-lock.json\n"
+        "+++ b/package-lock.json\n"
+        "@@ -1,1 +1,1 @@\n"
+        '-"version": "1.0.0"\n'
+        '+"version": "1.0.1"\n'
+        "diff --git a/src/mod.py b/src/mod.py\n"
+        "index 3333333..4444444 100644\n"
+        "--- a/src/mod.py\n"
+        "+++ b/src/mod.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        "-import os\n"
+        "+import os\n"
+        "+import sys\n"
+        "diff --git a/README.md b/README.md\n"
+        "index 5555555..6666666 100644\n"
+        "--- a/README.md\n"
+        "+++ b/README.md\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-old text\n"
+        "+new text\n"
+        "diff --git a/src/old_name.py b/src/new_name.py\n"
+        "similarity index 100%\n"
+        "rename from src/old_name.py\n"
+        "rename to src/new_name.py\n"
+    )
+    items = triage_diff(diff_text)
+    out = triage.render_text(items, "cleanup")
+    assert "SKIM: 4 hunks (imports 1, lockfile 1, docs 1, renames 1)" in out
+
+    json_obj = triage.to_json_obj(items, "cleanup")
+    assert json_obj["skim_categories"] == {"imports": 1, "lockfile": 1, "docs": 1, "renames": 1}
+
+
+def test_json_output_keeps_existing_keys_and_adds_new_ones():
+    diff_text = (CASES_DIR / "05-stop-login-loosened" / "change.diff").read_text()
+    items = triage_diff(diff_text)
+    obj = triage.to_json_obj(items, "fix login")
+    for key in ("summary", "items", "note", "groups", "read_order", "skim_categories", "task"):
+        assert key in obj
+    assert obj["task"] == "fix login"
+    assert obj["summary"]["stop"] == 1
+    assert all("_hunk" not in item for item in obj["items"])

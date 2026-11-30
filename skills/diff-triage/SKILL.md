@@ -5,8 +5,9 @@ description: Use this after finishing a code change, or when asked to review a d
 
 # diff-triage
 
-A deterministic script does the mechanical sorting. You add one thing it
-cannot do: judge whether a change is outside the task you were given.
+A deterministic script does the mechanical sorting: counting, grouping, and
+text-matching against the diff. You add the one thing it cannot do: say
+what the change does, in your own words, grounded in the files you can see.
 
 You are not approving anything. You are pointing a human reviewer at what
 matters.
@@ -14,35 +15,40 @@ matters.
 ## Steps
 
 1. Get the diff (`git diff`, `git diff --staged`, or whatever diff you were
-   asked to review).
+   asked to review), and know the task you were given (the issue, the
+   prompt, the ticket) in one line.
 2. Run it through triage.py, the script in this skill's own directory (the
    same folder SKILL.md is in, wherever that was installed):
    ```
-   git diff | python3 triage.py --text
+   git diff | python3 triage.py --text --task "<the task you were given, one line>"
    ```
    run from that directory, or with the absolute path to that triage.py if
    you're elsewhere. Use `--html out.html` if a shareable report is useful.
-   The script's output is a mechanical pass, not a verdict: if it reports
-   zero stops, that is not a clearance, just a sign that no rule fired.
-3. Re-read the task you were given (the issue, the prompt, the ticket). For
-   every hunk the script put in Look or Skim, ask: does this file or change
-   belong to that task? If no, that's a Stop the script couldn't catch.
-   The script cannot know what task you were working on — this judgment is
-   yours alone. When unsure, treat it as out of scope. Over-flagging costs
-   the reviewer a few seconds; under-flagging costs them a bug they shipped
-   without knowing it was there.
-4. Show the human reviewer the script's `--text` output exactly as it
-   printed, inside a fenced code block. Do not rephrase it, reformat it,
-   summarize it, or restate the piles in your own words. The script owns
-   the format; your job is to run it and judge scope, not to narrate it.
-5. Only if step 3 found something out of scope that the script's output
-   didn't already flag as Stop, add exactly one line below the code block,
-   in this form and nothing else:
-   ```
-   Also stop (out of scope): <file>:<lines> -- <one short reason>
-   ```
-   If there's more than one, one line each, same form. If step 3 found
-   nothing extra, add no line and no commentary at all.
+   If you don't have a one-line task description, omit `--task` — the
+   script will say so rather than guess one.
+3. Write a `What this change does:` block and place it directly under the
+   `Task:` line the script printed, above the `N files, M hunks.` line.
+   This is the only part of the report you produce; everything else is the
+   script's own output, unedited.
+   - Read the files well enough to list the distinct things the change
+     does — a short bullet list, not a line-by-line narration.
+   - Every bullet must name the file(s) or path(s) it refers to, so the
+     reviewer can check it against the diff themselves. No bullet without
+     a file reference.
+   - Mark anything that is not part of the stated task with
+     `(not part of the stated task)`. This is the one judgment call in
+     this skill: does this file or change belong to the task you were
+     given? When unsure, mark it anyway — over-flagging costs the reviewer
+     a few seconds; under-flagging costs them a bug they shipped without
+     knowing it was there.
+   - State only what you can see in the diff. Don't speculate about intent
+     or quality, and don't say anything is safe, correct, or good.
+4. Show the human reviewer the rest of the script's output — everything
+   from the `N files, M hunks.` line down — exactly as it printed, inside a
+   fenced code block. Do not rephrase it, reformat it, summarize it, or add
+   anything to it (no checklist, no disclaimer, no "safe to merge"). The
+   script owns that part of the report; your only contribution is the
+   `What this change does:` block above it.
 
 ## What this is not
 

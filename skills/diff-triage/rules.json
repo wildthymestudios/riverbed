@@ -4,67 +4,67 @@
       "name": "secrets_file",
       "pattern": "(^|/)\\.env(\\..+)?$",
       "pile": "stop",
-      "reason": "environment/secrets file"
+      "reason": "Environment/secrets file."
     },
     {
       "name": "ci_config",
       "pattern": "(^|/)\\.github/workflows/.*\\.ya?ml$",
       "pile": "stop",
-      "reason": "CI workflow configuration"
+      "reason": "CI workflow configuration."
     },
     {
       "name": "infra_config",
       "pattern": "(^|/)(Dockerfile|docker-compose\\.ya?ml|\\.circleci/config\\.ya?ml|Jenkinsfile)$",
       "pile": "stop",
-      "reason": "deployment/infrastructure configuration"
+      "reason": "Deployment/infrastructure configuration."
     },
     {
       "name": "migration",
       "pattern": "(^|/)(migrations?|db/migrate)/.*\\.(py|sql|rb|js|ts)$",
       "pile": "stop",
-      "reason": "database migration file"
+      "reason": "Database migration file."
     },
     {
       "name": "auth_module",
       "pattern": "(^|/)(auth|authn|authz|permissions?|login|session)[^/]*\\.(py|js|ts|go|rb|java)$",
       "pile": "stop",
-      "reason": "authentication/permissions module"
+      "reason": "Authentication/permissions module."
     },
     {
       "name": "payments_module",
       "pattern": "(^|/)(payment|billing|checkout|invoice)[^/]*\\.(py|js|ts|go|rb|java)$",
       "pile": "stop",
-      "reason": "payments/checkout module"
+      "reason": "Payments/checkout module."
     },
     {
       "name": "dependency_manifest",
       "pattern": "(^|/)(requirements.*\\.txt|package\\.json|pyproject\\.toml|Pipfile|Gemfile|go\\.mod|pom\\.xml|build\\.gradle)$",
       "pile": "look",
-      "reason": "dependency manifest changed"
+      "reason": "Dependency manifest changed."
     },
     {
       "name": "lockfile",
       "pattern": "(^|/)(package-lock\\.json|yarn\\.lock|pnpm-lock\\.ya?ml|Gemfile\\.lock|poetry\\.lock|Cargo\\.lock)$",
       "pile": "skim",
-      "reason": "lockfile, auto-generated"
+      "reason": "Lockfile, auto-generated."
     },
     {
       "name": "generated_path",
       "pattern": "(^|/)(dist|build|generated|vendor|node_modules)/",
       "pile": "skim",
-      "reason": "generated or vendored path"
+      "reason": "Generated or vendored path."
     },
     {
       "name": "docs",
       "pattern": "\\.(md|rst|txt)$",
       "pile": "skim",
-      "reason": "documentation file"
+      "reason": "Documentation file."
     },
     {
       "name": "test_file",
       "pattern": "(^|/)(test_.*\\.py|.*_test\\.py|.*\\.test\\.[jt]sx?|.*\\.spec\\.[jt]sx?)$",
       "pile": "skim",
-      "reason": "test file; new tests are routine unless they remove coverage"
+      "reason": "Test file."
     }
   ],
   "content_rules": [
@@ -73,35 +73,21 @@
       "target": "added",
       "pattern": "(?i)(api[_-]?key|secret[_-]?key|access[_-]?key|password|token)\\s*[:=]\\s*[\"']?[A-Za-z0-9/+_\\-]{8,}",
       "pile": "stop",
-      "reason": "a credential-looking value was added"
-    },
-    {
-      "name": "drop_column",
-      "target": "added",
-      "pattern": "(?i)(drop\\s+column|removefield|remove_column)",
-      "pile": "stop",
-      "reason": "a database column is being dropped"
+      "reason": "A credential-looking value was added."
     },
     {
       "name": "delete_data",
       "target": "added",
       "pattern": "(?i)(delete\\s+from|truncate\\s+table|\\.destroy_all\\(|\\.objects\\.all\\(\\)\\.delete\\()",
       "pile": "stop",
-      "reason": "bulk data deletion"
+      "reason": "Bulk data deletion."
     },
     {
       "name": "broad_except",
       "target": "added",
       "pattern": "(except\\s*(Exception)?\\s*:|catch\\s*\\(\\s*(Exception|Error|\\w*Throwable)\\s*\\)|catch\\s*\\{)",
       "pile": "look",
-      "reason": "a broad exception handler was added"
-    },
-    {
-      "name": "new_function",
-      "target": "added",
-      "pattern": "^\\s*(def|async def)\\s+(?!test_)\\w+\\s*\\(|^\\s*function\\s+\\w+\\s*\\(|^\\s*(export\\s+)?const\\s+\\w+\\s*=\\s*(async\\s*)?\\(",
-      "pile": "look",
-      "reason": "new function or logic added"
+      "reason": "A broad exception handler was added."
     }
   ],
   "special": {

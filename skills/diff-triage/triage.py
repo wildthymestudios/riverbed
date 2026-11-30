@@ -3,25 +3,70 @@
 
 Usage:
     git diff | python triage.py
-    python triage.py path/to.diff --text
+    python triage.py path/to.diff --text --task "Migrate reminders to notify"
     python triage.py path/to.diff --html out.html
 
 Standard library only. See rules.json for the rules this script applies,
-and SKILL.md for how an agent is expected to use the output.
+and SKILL.md for how an agent is expected to use the output. Everything
+below "N files, M hunks." is deterministic: counting, grouping, and
+text-matching against the diff. Nothing here guesses at intent.
 """
 import argparse
 import html
 import json
+import os
 import re
+import string
 import sys
+import textwrap
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
 PILE_ORDER = {"skim": 0, "look": 1, "stop": 2}
 
+REASON_WRAP_WIDTH = 60
+
+SKIM_CATEGORY_ORDER = ["imports", "formatting", "generated", "lockfile", "docs", "renames", "other"]
+
+SKIM_RULE_TO_CATEGORY = {
+    "import_only": "imports",
+    "formatting_only": "formatting",
+    "generated_path": "generated",
+    "lockfile": "lockfile",
+    "docs": "docs",
+    "pure_rename": "renames",
+}
+
 DIFF_HEADER_RE = re.compile(r"^diff --git a/(.*) b/(.*)$")
 HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+DROP_COLUMN_TRIGGER_RE = re.compile(r"(?i)drop\s+column|removefield|remove_column|removecolumn")
+DROP_COLUMN_NAME_RES = [
+    re.compile(r"(?i)drop\s+column\s+[`\"\[]?(\w+)"),
+    re.compile(r"(?i)removefield\([^)]*\bname\s*=\s*[\"'](\w+)[\"']", re.DOTALL),
+    re.compile(r"(?i)remove_column[\s(]+:?\w+\s*,\s*:?(\w+)"),
+    re.compile(r"(?i)removecolumn\([^,]+,\s*[\"'](\w+)[\"']", re.DOTALL),
+]
+
+NEW_FUNCTION_NAME_RES = [
+    re.compile(r"^\s*(?:async\s+)?def\s+(?!test_)(\w+)\s*\("),
+    re.compile(r"^\s*function\s+(\w+)\s*\("),
+    re.compile(r"^\s*(?:export\s+)?const\s+(\w+)\s*=\s*(?:async\s*)?\("),
+]
+NEW_FUNCTION_FALLBACK_RES = [
+    re.compile(r"^\s*(?:export\s+)?(?:let|var)\s+\w+\s*=\s*(?:async\s*)?\(.*\)\s*=>"),
+    re.compile(r"^\s*\w+\s*:\s*(?:async\s*)?function\s*\("),
+]
+
+IMPORT_LINE_RES = [
+    re.compile(r"^import\s+[\w.*]+(\s+as\s+\w+)?$"),
+    re.compile(r"^from\s+[\w.]+\s+import\s+.+$"),
+    re.compile(r"^import\s+.+\s+from\s+['\"].+['\"];?$"),
+    re.compile(r"^import\s*\{[^}]*\}\s*from\s*['\"].+['\"];?$"),
+    re.compile(r"^const\s+.+=\s*require\(['\"].+['\"]\);?$"),
+    re.compile(r"^import\s+['\"].+['\"];?$"),
+]
 
 
 @dataclass
@@ -148,10 +193,21 @@ def classify_hunk_content(hunk, rules):
     return signals
 
 
+def detect_drop_column(hunk):
+    added_text = "\n".join(hunk.added)
+    if not DROP_COLUMN_TRIGGER_RE.search(added_text):
+        return None
+    for pat in DROP_COLUMN_NAME_RES:
+        m = pat.search(added_text)
+        if m:
+            return Signal("stop", f"Drops column {m.group(1)}.", "drop_column")
+    return Signal("stop", "Drops a column.", "drop_column")
+
+
 def detect_removed_assertion(hunk, rules):
     pattern = rules["special"]["assert_pattern"]
     if any(re.search(pattern, l) for l in hunk.removed):
-        return Signal("stop", "an assertion was removed or changed", "removed_assertion")
+        return Signal("stop", "An assertion was removed or changed.", "removed_assertion")
     return None
 
 
@@ -160,7 +216,43 @@ def detect_removed_test_function(hunk, rules):
     removed_defs = [l for l in hunk.removed if re.search(pattern, l)]
     added_defs = [l for l in hunk.added if re.search(pattern, l)]
     if removed_defs and not added_defs:
-        return Signal("stop", "a test function was deleted", "removed_test_function")
+        return Signal("stop", "A test function was deleted.", "removed_test_function")
+    return None
+
+
+def detect_new_test_function(hunk, rules):
+    pattern = rules["special"]["test_function_pattern"]
+    if any(re.search(pattern, l) for l in hunk.added):
+        return Signal("look", "New test functions added.", "new_test_function")
+    return None
+
+
+def detect_new_function(hunk):
+    for line in hunk.added:
+        for pat in NEW_FUNCTION_NAME_RES:
+            m = pat.match(line)
+            if m:
+                return Signal("look", f"New function {m.group(1)}() added.", "new_function")
+    for line in hunk.added:
+        for pat in NEW_FUNCTION_FALLBACK_RES:
+            if pat.match(line):
+                return Signal("look", "New function or logic added.", "new_function")
+    return None
+
+
+def _is_import_line(line):
+    s = line.strip()
+    if not s:
+        return True
+    return any(pat.match(s) for pat in IMPORT_LINE_RES)
+
+
+def detect_import_only(hunk):
+    changed = hunk.added + hunk.removed
+    if not any(l.strip() for l in changed):
+        return None
+    if all(_is_import_line(l) for l in changed):
+        return Signal("skim", "Only import statements changed.", "import_only")
     return None
 
 
@@ -170,31 +262,40 @@ def detect_formatting_only(hunk):
     added_stripped = sorted(l.strip() for l in hunk.added)
     removed_stripped = sorted(l.strip() for l in hunk.removed)
     if added_stripped == removed_stripped:
-        return Signal("skim", "formatting only; lines are identical once whitespace is stripped", "formatting_only")
+        return Signal("skim", "Formatting only; lines are identical once whitespace is stripped.", "formatting_only")
     return None
 
 
 def detect_pure_rename(file_diff):
     if file_diff.status == "renamed" and not file_diff.hunks:
-        return Signal("skim", "file renamed, no content change", "pure_rename")
+        return Signal("skim", "File renamed, no content change.", "pure_rename")
     return None
 
 
 def classify_hunk(file_diff, hunk, rules):
     signals = []
-    path_signal = classify_file_path(file_diff.path, rules)
-    if path_signal:
-        signals.append(path_signal)
+    drop = detect_drop_column(hunk)
+    if drop:
+        signals.append(drop)
     signals.extend(classify_hunk_content(hunk, rules))
-    for detector in (detect_removed_assertion, detect_removed_test_function):
+    for detector in (detect_removed_assertion, detect_removed_test_function, detect_new_test_function):
         s = detector(hunk, rules)
         if s:
             signals.append(s)
+    new_fn = detect_new_function(hunk)
+    if new_fn:
+        signals.append(new_fn)
+    path_signal = classify_file_path(file_diff.path, rules)
+    if path_signal:
+        signals.append(path_signal)
     fmt = detect_formatting_only(hunk)
     if fmt:
         signals.append(fmt)
+    imp = detect_import_only(hunk)
+    if imp:
+        signals.append(imp)
     if not signals:
-        signals.append(Signal("look", "no rule matched -- read to be safe", "default"))
+        signals.append(Signal("look", "No rule matched -- read to be safe.", "default"))
     best = max(signals, key=lambda s: PILE_ORDER[s.pile])
     return best, signals
 
@@ -212,11 +313,12 @@ def triage(diff_text, rules):
                     "reason": rename_signal.reason,
                     "rule": rename_signal.rule,
                     "signals": [vars(rename_signal)],
+                    "_hunk": None,
                 }
             )
             continue
         if f.is_binary and not f.hunks:
-            binary_signal = Signal("look", "binary file changed; contents cannot be inspected as text", "binary_file")
+            binary_signal = Signal("look", "Binary file changed; contents cannot be inspected as text.", "binary_file")
             results.append(
                 {
                     "file": f.path,
@@ -225,6 +327,7 @@ def triage(diff_text, rules):
                     "reason": binary_signal.reason,
                     "rule": binary_signal.rule,
                     "signals": [vars(binary_signal)],
+                    "_hunk": None,
                 }
             )
             continue
@@ -238,23 +341,10 @@ def triage(diff_text, rules):
                     "reason": best.reason,
                     "rule": best.rule,
                     "signals": [vars(s) for s in signals],
+                    "_hunk": h,
                 }
             )
     return results
-
-
-FRAMING_NOTE = "Mechanical pass, not a review. You decide what stops."
-
-ZERO_STOP_NOTE = "Nothing fired. Not a clearance -- your call."
-
-SKIM_GROUP_LABELS = {
-    "docs": "docs",
-    "formatting_only": "formatting",
-    "lockfile": "lockfile",
-    "generated_path": "generated",
-    "pure_rename": "renames",
-    "test_file": "tests",
-}
 
 
 def summarize(items):
@@ -264,114 +354,260 @@ def summarize(items):
     return counts
 
 
-def _file_labels(items):
-    names = [Path(i["file"]).name for i in items]
-    dupe_count = Counter(names)
-    labels = []
+def skim_category(item):
+    return SKIM_RULE_TO_CATEGORY.get(item.get("rule"), "other")
+
+
+def _group_label(file_path):
+    parent = Path(file_path).parent
+    if str(parent) in ("", "."):
+        return "(root)"
+    return parent.as_posix() + "/"
+
+
+def _file_groups(items):
+    files_by_label = {}
     for i in items:
-        p = Path(i["file"])
-        if dupe_count[p.name] > 1 and str(p.parent) not in ("", "."):
-            labels.append(f"{p.parent.name}/{p.name}")
-        else:
-            labels.append(p.name)
-    return labels
+        label = _group_label(i["file"])
+        files_by_label.setdefault(label, set()).add(i["file"])
+    return {label: len(files) for label, files in files_by_label.items()}
 
 
-def _line_no(item):
-    return item["lines"].split("-")[0] if item["lines"] else "-"
+def _group_letters(n):
+    if n <= 26:
+        return list(string.ascii_lowercase[:n])
+    return [str(i + 1) for i in range(n)]
 
 
-def _format_rows(items):
-    labels = _file_labels(items)
-    label_width = max([len(l) for l in labels] + [4]) + 2
-    line_width = max([len(_line_no(i)) for i in items] + [1])
-    rows = []
-    for item, label in zip(items, labels):
-        rows.append(f"  {label:<{label_width}}{_line_no(item):>{line_width}}   {item['reason']}")
-    return rows
+def _normalized_nonblank(lines):
+    return [l.strip() for l in lines if l.strip()]
 
 
-def _skim_summary(skims):
+def find_collapse_groups(looks, min_files=4):
+    by_body = {}
+    for item in looks:
+        hunk = item.get("_hunk")
+        if hunk is None:
+            continue
+        removed_nb = _normalized_nonblank(hunk.removed)
+        added_nb = _normalized_nonblank(hunk.added)
+        if len(removed_nb) != 1 or len(added_nb) != 1:
+            continue
+        body = (tuple(removed_nb), tuple(added_nb))
+        file_map = by_body.setdefault(body, {})
+        file_map.setdefault(item["file"], item)
+
     groups = []
-    for i in skims:
-        rule = i.get("rule") or "other"
-        label = SKIM_GROUP_LABELS.get(rule, rule.replace("_", " "))
-        if label not in groups:
-            groups.append(label)
-    unit = "hunk" if len(skims) == 1 else "hunks"
-    return f"{len(skims)} routine {unit} -- {', '.join(groups)}"
+    used_ids = set()
+    for file_map in by_body.values():
+        if len(file_map) >= min_files:
+            chosen = [file_map[f] for f in sorted(file_map)]
+            groups.append(chosen)
+            used_ids.update(id(i) for i in chosen)
+    return groups, used_ids
 
 
-def render_text(items):
+def _row_from_item(item):
+    loc = item["file"] if item["lines"] is None else f'{item["file"]}:{item["lines"]}'
+    start = int(item["lines"].split("-")[0]) if item["lines"] else 0
+    return {
+        "pile": item["pile"],
+        "location": loc,
+        "reason_lines": [item["reason"]],
+        "sort_key": (item["file"], start),
+    }
+
+
+def _row_from_group(chosen_items):
+    files = [i["file"] for i in chosen_items]
+    hunks = [i["_hunk"] for i in chosen_items]
+    removed_line = _normalized_nonblank(hunks[0].removed)[0]
+    added_line = _normalized_nonblank(hunks[0].added)[0]
+
+    parents = {str(Path(f).parent) for f in files}
+    if len(parents) == 1:
+        common_dir = parents.pop()
+    else:
+        common_dir = os.path.commonpath([str(Path(f).parent) for f in files])
+    label = "(root)" if common_dir in ("", ".") else common_dir.replace(os.sep, "/") + "/"
+
+    repr_item = chosen_items[0]
+    spot_items = chosen_items[1:3]
+
+    location = f"{label} ({len(files)} files)"
+    line1 = f"Same change in each: {removed_line} removed, {added_line} added."
+    line2 = (
+        f"Read {Path(repr_item['file']).name}:{repr_item['lines']}; "
+        f"spot-check {Path(spot_items[0]['file']).name} and {Path(spot_items[1]['file']).name}."
+    )
+    return {
+        "pile": "look",
+        "location": location,
+        "reason_lines": [line1, line2],
+        "sort_key": (label, 0),
+    }
+
+
+def build_rows(items):
     stops = [i for i in items if i["pile"] == "stop"]
     looks = [i for i in items if i["pile"] == "look"]
-    skims = [i for i in items if i["pile"] == "skim"]
-    n_files = len({i["file"] for i in items})
-    n_hunks = len(items)
+    collapsed_groups, used_ids = find_collapse_groups(looks)
+    remaining_looks = [i for i in looks if id(i) not in used_ids]
+
+    rows = [_row_from_item(i) for i in stops]
+    rows.extend(_row_from_item(i) for i in remaining_looks)
+    rows.extend(_row_from_group(g) for g in collapsed_groups)
+
+    stop_rows = sorted((r for r in rows if r["pile"] == "stop"), key=lambda r: r["sort_key"])
+    look_rows = sorted((r for r in rows if r["pile"] == "look"), key=lambda r: r["sort_key"])
+    return stop_rows + look_rows
+
+
+def render_rows(rows):
+    n = len(rows)
+    num_width = len(str(n)) if n else 1
+    loc_width = max((len(r["location"]) for r in rows), default=0)
+    lines = []
+    for idx, r in enumerate(rows, start=1):
+        num_field = f"{idx:>{num_width}}."
+        pile_field = r["pile"].upper().ljust(4)
+        loc_field = r["location"].ljust(loc_width)
+        prefix = f"  {num_field} {pile_field}  "
+        reason_text = " ".join(r["reason_lines"])
+        wrapped = textwrap.wrap(reason_text, width=REASON_WRAP_WIDTH) or [""]
+        indent = " " * (len(prefix) + loc_width + 3)
+        lines.append(f"{prefix}{loc_field}   {wrapped[0]}")
+        for extra in wrapped[1:]:
+            lines.append(f"{indent}{extra}")
+    return lines
+
+
+def _skim_line(skims):
+    n = len(skims)
+    hunk_word = "hunk" if n == 1 else "hunks"
+    if not skims:
+        return f"SKIM: 0 {hunk_word}"
+    cats = Counter(skim_category(i) for i in skims)
+    parts = [f"{cat} {cats[cat]}" for cat in SKIM_CATEGORY_ORDER if cats.get(cat)]
+    return f"SKIM: {n} {hunk_word} ({', '.join(parts)})"
+
+
+def _task_line(task):
+    return f"Task: {task}" if task else "Task: (not provided -- pass --task to include it)"
+
+
+def _files_hunks_header(n_files, n_hunks, show_groups):
     file_word = "file" if n_files == 1 else "files"
     hunk_word = "hunk" if n_hunks == 1 else "hunks"
+    header = f"{n_files} {file_word}, {n_hunks} {hunk_word}."
+    if show_groups:
+        header += " Consider splitting it:"
+    return header
 
-    header = f"{'diff-triage':<20}{n_files} {file_word} · {n_hunks} {hunk_word}"
-    rule_line = "-" * len(header)
-    counts_line = f"STOP {len(stops):<5} LOOK {len(looks):<5} SKIM {len(skims)}"
 
-    lines = [header, rule_line, counts_line, "", FRAMING_NOTE, ""]
+def _should_show_groups(n_files, n_hunks, groups_counts):
+    return (n_files >= 12 or n_hunks >= 20) and len(groups_counts) >= 2
 
-    lines.append(f"{'STOP':<6}({len(stops)})")
-    if stops:
-        lines.extend(_format_rows(stops))
-    else:
-        lines.append(f"  {ZERO_STOP_NOTE}")
+
+def render_text(items, task=None):
+    n_files = len({i["file"] for i in items})
+    n_hunks = len(items)
+    groups_counts = _file_groups(items)
+    show_groups = _should_show_groups(n_files, n_hunks, groups_counts)
+
+    lines = [_task_line(task), "", _files_hunks_header(n_files, n_hunks, show_groups)]
+    if show_groups:
+        letters = _group_letters(len(groups_counts))
+        for letter, (label, count) in zip(letters, sorted(groups_counts.items())):
+            file_word = "file" if count == 1 else "files"
+            lines.append(f"  {letter}. {label} ({count} {file_word})")
+
+    rows = build_rows(items)
+    if rows:
+        lines.append("")
+        lines.append("READ IN THIS ORDER")
+        lines.extend(render_rows(rows))
+
+    skims = [i for i in items if i["pile"] == "skim"]
     lines.append("")
-
-    look_header = f"{'LOOK':<6}({len(looks)})"
-    lines.append(f"{look_header}   read these" if looks else look_header)
-    if looks:
-        lines.extend(_format_rows(looks))
-    lines.append("")
-
-    lines.append(f"{'SKIM':<6}({len(skims)})")
-    lines.append(f"  {_skim_summary(skims)}" if skims else "  none")
+    lines.append(_skim_line(skims))
     return "\n".join(lines)
 
 
-def render_html(items):
-    stops = [i for i in items if i["pile"] == "stop"]
-    looks = [i for i in items if i["pile"] == "look"]
-    skims = [i for i in items if i["pile"] == "skim"]
+def render_html(items, task=None):
+    n_files = len({i["file"] for i in items})
+    n_hunks = len(items)
+    groups_counts = _file_groups(items)
+    show_groups = _should_show_groups(n_files, n_hunks, groups_counts)
+    header = _files_hunks_header(n_files, n_hunks, show_groups)
 
-    def section(title, pile_items, color, empty_message="none"):
-        if not pile_items:
-            rows = f"<li>{html.escape(empty_message)}</li>"
-        else:
-            rows = "".join(
-                f'<li id="{html.escape(str(idx))}">'
-                f'<code>{html.escape(str(i["file"]))}:{html.escape(str(i["lines"]))}</code> '
-                f'&mdash; {html.escape(i["reason"])}</li>'
-                for idx, i in enumerate(pile_items, start=1)
-            )
-        return (
-            f'<section style="border-left:6px solid {color};padding:0.5em 1em;margin-bottom:1em;">'
-            f"<h2>{html.escape(title)} ({len(pile_items)})</h2>"
-            f'<ul style="list-style:none;padding:0;">{rows}</ul>'
-            f"</section>"
+    if show_groups:
+        letters = _group_letters(len(groups_counts))
+        li = "".join(
+            f"<li><code>{html.escape(label)}</code> ({count} {'file' if count == 1 else 'files'})</li>"
+            for letter, (label, count) in zip(letters, sorted(groups_counts.items()))
         )
+        groups_html = f"<p>{html.escape(header)}</p><ol>{li}</ol>"
+    else:
+        groups_html = f"<p>{html.escape(header)}</p>"
 
-    skim_message = _skim_summary(skims) if skims else "none"
-    body = (
-        section("Stop", stops, "#c0392b", empty_message=ZERO_STOP_NOTE)
-        + section("Look", looks, "#e1a100")
-        + f'<section style="color:#555;"><p>Skim: {html.escape(skim_message)}</p></section>'
-    )
+    rows = build_rows(items)
+    rows_html = ""
+    if rows:
+        li = "".join(
+            f'<li><strong>{html.escape(r["pile"].upper())}</strong> '
+            f'<code>{html.escape(r["location"])}</code> &mdash; '
+            f'{html.escape(" ".join(r["reason_lines"]))}</li>'
+            for r in rows
+        )
+        rows_html = f"<h2>Read in this order</h2><ol>{li}</ol>"
+
+    skims = [i for i in items if i["pile"] == "skim"]
+    skim_text = _skim_line(skims)
+
     return (
         "<!doctype html><html><head><meta charset=\"utf-8\">"
         "<title>diff-triage report</title></head>"
-        '<body style="font-family:sans-serif;max-width:60em;margin:2em auto;">'
+        '<body style="font-family:sans-serif;max-width:60em;margin:2em auto;line-height:1.5;">'
         "<h1>diff-triage report</h1>"
-        f"<p>{html.escape(FRAMING_NOTE)}</p>"
-        f"{body}"
+        f"<p>{html.escape(_task_line(task))}</p>"
+        f"{groups_html}"
+        f"{rows_html}"
+        f"<p>{html.escape(skim_text)}</p>"
         "</body></html>"
     )
+
+
+def _json_items(items):
+    return [{k: v for k, v in i.items() if k != "_hunk"} for i in items]
+
+
+def to_json_obj(items, task=None):
+    n_files = len({i["file"] for i in items})
+    n_hunks = len(items)
+    groups_counts = _file_groups(items)
+    show_groups = _should_show_groups(n_files, n_hunks, groups_counts)
+    groups = [{"label": label, "files": count} for label, count in sorted(groups_counts.items())] if show_groups else []
+
+    rows = build_rows(items)
+    read_order = [
+        {"pile": r["pile"], "location": r["location"], "reason": " ".join(r["reason_lines"])}
+        for r in rows
+    ]
+
+    skims = [i for i in items if i["pile"] == "skim"]
+    cats = Counter(skim_category(i) for i in skims)
+    skim_categories = {cat: cats[cat] for cat in SKIM_CATEGORY_ORDER if cats.get(cat)}
+
+    return {
+        "task": task,
+        "summary": summarize(items),
+        "items": _json_items(items),
+        "groups": groups,
+        "read_order": read_order,
+        "skim_categories": skim_categories,
+        "note": None,
+    }
 
 
 def main(argv=None):
@@ -380,6 +616,7 @@ def main(argv=None):
     parser.add_argument("--text", action="store_true", help="print a plain-text summary instead of JSON")
     parser.add_argument("--html", metavar="OUT.html", help="write a static, self-contained HTML report")
     parser.add_argument("--rules", default=None, help="path to rules.json (defaults to the one next to this script)")
+    parser.add_argument("--task", default=None, help="one-line description of the task this diff is for")
     args = parser.parse_args(argv)
 
     diff_text = Path(args.diff_path).read_text() if args.diff_path else sys.stdin.read()
@@ -387,12 +624,12 @@ def main(argv=None):
     items = triage(diff_text, rules)
 
     if args.html:
-        Path(args.html).write_text(render_html(items))
+        Path(args.html).write_text(render_html(items, args.task))
 
     if args.text:
-        print(render_text(items))
+        print(render_text(items, args.task))
     else:
-        print(json.dumps({"summary": summarize(items), "items": items, "note": FRAMING_NOTE}, indent=2))
+        print(json.dumps(to_json_obj(items, args.task), indent=2))
     return 0
 
 

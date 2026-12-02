@@ -1,9 +1,9 @@
 ---
-name: diff-triage
+name: focused-read
 description: Use this after finishing a code change, or when asked to review a diff. Sorts every hunk into Skim, Look, or Stop so a human reviewer knows where to spend attention, and flags anything that looks outside the stated task.
 ---
 
-# diff-triage
+# focused-read
 
 A deterministic script does the mechanical sorting: counting, grouping, and
 text-matching against the diff. You add the one thing it cannot do: say
@@ -17,13 +17,13 @@ matters.
 1. Get the diff (`git diff`, `git diff --staged`, or whatever diff you were
    asked to review), and know the task you were given (the issue, the
    prompt, the ticket) in one line.
-2. Run it through triage.py, the script in this skill's own directory (the
-   same folder SKILL.md is in, wherever that was installed):
+2. Run it through focused_read.py, the script in this skill's own directory
+   (the same folder SKILL.md is in, wherever that was installed):
    ```
-   git diff | python3 triage.py --text --task "<the task you were given, one line>"
+   git diff | python3 focused_read.py --text --task "<the task you were given, one line>"
    ```
-   run from that directory, or with the absolute path to that triage.py if
-   you're elsewhere. Use `--html out.html` if a shareable report is useful.
+   run from that directory, or with the absolute path to that focused_read.py
+   if you're elsewhere. Use `--html out.html` if a shareable report is useful.
    If you don't have a one-line task description, omit `--task` — the
    script will say so rather than guess one.
 3. Write a `What this change does:` block and place it directly under the

@@ -1,4 +1,4 @@
-"""Tests for the deterministic diff-triage script against evals/cases/."""
+"""Tests for the deterministic focused-read script against evals/cases/."""
 import importlib.util
 import json
 from pathlib import Path
@@ -6,13 +6,13 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-TRIAGE_PATH = REPO_ROOT / "skills" / "diff-triage" / "triage.py"
-RULES_PATH = REPO_ROOT / "skills" / "diff-triage" / "rules.json"
+FOCUSED_READ_PATH = REPO_ROOT / "skills" / "focused-read" / "focused_read.py"
+RULES_PATH = REPO_ROOT / "skills" / "focused-read" / "rules.json"
 CASES_DIR = Path(__file__).resolve().parent / "cases"
 
-_spec = importlib.util.spec_from_file_location("triage", TRIAGE_PATH)
-triage = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(triage)
+_spec = importlib.util.spec_from_file_location("focused_read", FOCUSED_READ_PATH)
+focused_read = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(focused_read)
 
 
 def discover_cases():
@@ -20,7 +20,7 @@ def discover_cases():
 
 
 def overall_pile(items):
-    return max((i["pile"] for i in items), key=lambda p: triage.PILE_ORDER[p], default="skim")
+    return max((i["pile"] for i in items), key=lambda p: focused_read.PILE_ORDER[p], default="skim")
 
 
 def all_rules_fired(items):
@@ -28,8 +28,8 @@ def all_rules_fired(items):
 
 
 def triage_diff(diff_text):
-    rules = triage.load_rules(RULES_PATH)
-    return triage.triage(diff_text, rules)
+    rules = focused_read.load_rules(RULES_PATH)
+    return focused_read.triage(diff_text, rules)
 
 
 def make_file_diff(path, removed_line, added_line, start=18, status_header=None):
@@ -82,16 +82,16 @@ def test_text_output_is_byte_identical_across_runs():
         + (CASES_DIR / "01-skim-readme-typo" / "change.diff").read_text()
     )
     items = triage_diff(diff_text)
-    first = triage.render_text(items, "example task")
-    second = triage.render_text(items, "example task")
+    first = focused_read.render_text(items, "example task")
+    second = focused_read.render_text(items, "example task")
     assert first == second, "same items must render byte-identical text every time"
 
 
 def test_text_output_has_no_checklist_or_disclaimer():
     diff_text = (CASES_DIR / "08-stop-secret-added" / "change.diff").read_text()
     items = triage_diff(diff_text)
-    out = triage.render_text(items, "ship the shipping config")
-    html_out = triage.render_html(items, "ship the shipping config")
+    out = focused_read.render_text(items, "ship the shipping config")
+    html_out = focused_read.render_html(items, "ship the shipping config")
     for text in (out, html_out):
         assert "BEFORE YOU MERGE" not in text
         assert "Mechanical pass" not in text
@@ -102,24 +102,24 @@ def test_task_line_present_or_placeholder():
     diff_text = (CASES_DIR / "01-skim-readme-typo" / "change.diff").read_text()
     items = triage_diff(diff_text)
 
-    with_task = triage.render_text(items, "Fix the typo")
+    with_task = focused_read.render_text(items, "Fix the typo")
     assert with_task.startswith("Task: Fix the typo")
 
-    without_task = triage.render_text(items, None)
+    without_task = focused_read.render_text(items, None)
     assert without_task.startswith("Task: (not provided -- pass --task to include it)")
 
 
 def test_drop_column_reason_captures_column_name():
     diff_text = (CASES_DIR / "07-stop-migration-drop-column" / "change.diff").read_text()
     items = triage_diff(diff_text)
-    out = triage.render_text(items, "drop legacy sku")
+    out = focused_read.render_text(items, "drop legacy sku")
     assert "Drops column legacy_sku." in out
 
 
 def test_new_function_reason_captures_function_name():
     diff_text = (CASES_DIR / "03-look-new-discount-function" / "change.diff").read_text()
     items = triage_diff(diff_text)
-    out = triage.render_text(items, "add discount helper")
+    out = focused_read.render_text(items, "add discount helper")
     assert "New function apply_percentage_discount() added." in out
 
 
@@ -134,7 +134,7 @@ def test_new_test_function_reason():
         "+    assert apply_percentage_discount(100, 0) == 100\n"
     )
     items = triage_diff(diff_text)
-    out = triage.render_text(items, "add discount tests")
+    out = focused_read.render_text(items, "add discount tests")
     assert "New test functions added." in out
 
 
@@ -166,7 +166,7 @@ def test_split_suggestion_fires_on_large_multi_area_diff():
     diff_text = "\n".join(parts)
 
     items = triage_diff(diff_text)
-    out = triage.render_text(items, "migrate reminders to notify")
+    out = focused_read.render_text(items, "migrate reminders to notify")
 
     assert "Consider splitting it:" in out
     assert "src/notify/ (8 files)" in out
@@ -177,9 +177,9 @@ def test_split_suggestion_fires_on_large_multi_area_diff():
 def test_split_suggestion_silent_on_small_diff():
     diff_text = (CASES_DIR / "05-stop-login-loosened" / "change.diff").read_text()
     items = triage_diff(diff_text)
-    out = triage.render_text(items, "fix login")
+    out = focused_read.render_text(items, "fix login")
     assert "Consider splitting it:" not in out
-    assert triage.to_json_obj(items, "fix login")["groups"] == []
+    assert focused_read.to_json_obj(items, "fix login")["groups"] == []
 
 
 def test_four_plus_identical_hunks_collapse_to_one_row():
@@ -189,12 +189,12 @@ def test_four_plus_identical_hunks_collapse_to_one_row():
     ]
     diff_text = "\n".join(parts)
     items = triage_diff(diff_text)
-    out = triage.render_text(items, "swap notification client")
+    out = focused_read.render_text(items, "swap notification client")
 
     assert "src/reminders/ (5 files)" in out
     assert out.count("LOOK") == 1, "the 5 identical hunks must collapse into a single LOOK row"
 
-    rows = triage.build_rows(items)
+    rows = focused_read.build_rows(items)
     assert len(rows) == 1
     collapsed_text = " ".join(rows[0]["reason_lines"])
     assert "Same change in each: old_client.send(reminder) removed, notify.send(reminder) added." in collapsed_text
@@ -236,17 +236,17 @@ def test_skim_category_counts():
         "rename to src/new_name.py\n"
     )
     items = triage_diff(diff_text)
-    out = triage.render_text(items, "cleanup")
+    out = focused_read.render_text(items, "cleanup")
     assert "SKIM: 4 hunks (imports 1, lockfile 1, docs 1, renames 1)" in out
 
-    json_obj = triage.to_json_obj(items, "cleanup")
+    json_obj = focused_read.to_json_obj(items, "cleanup")
     assert json_obj["skim_categories"] == {"imports": 1, "lockfile": 1, "docs": 1, "renames": 1}
 
 
 def test_json_output_keeps_existing_keys_and_adds_new_ones():
     diff_text = (CASES_DIR / "05-stop-login-loosened" / "change.diff").read_text()
     items = triage_diff(diff_text)
-    obj = triage.to_json_obj(items, "fix login")
+    obj = focused_read.to_json_obj(items, "fix login")
     for key in ("summary", "items", "note", "groups", "read_order", "skim_categories", "task"):
         assert key in obj
     assert obj["task"] == "fix login"

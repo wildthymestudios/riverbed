@@ -2,9 +2,9 @@
 """Sort the hunks of a unified diff into Skim, Look, and Stop piles.
 
 Usage:
-    git diff | python triage.py
-    python triage.py path/to.diff --text --task "Migrate reminders to notify"
-    python triage.py path/to.diff --html out.html
+    git diff | python focused_read.py
+    python focused_read.py path/to.diff --text --task "Migrate reminders to notify"
+    python focused_read.py path/to.diff --html out.html
 
 Standard library only. See rules.json for the rules this script applies,
 and SKILL.md for how an agent is expected to use the output. Everything
@@ -567,9 +567,9 @@ def render_html(items, task=None):
 
     return (
         "<!doctype html><html><head><meta charset=\"utf-8\">"
-        "<title>diff-triage report</title></head>"
+        "<title>focused-read report</title></head>"
         '<body style="font-family:sans-serif;max-width:60em;margin:2em auto;line-height:1.5;">'
-        "<h1>diff-triage report</h1>"
+        "<h1>focused-read report</h1>"
         f"<p>{html.escape(_task_line(task))}</p>"
         f"{groups_html}"
         f"{rows_html}"

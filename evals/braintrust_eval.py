@@ -1,9 +1,10 @@
-# Braintrust eval for the diff-triage skill.
+# Braintrust eval for the focused-read skill.
 #
-# evals/test_triage.py checks the deterministic script in isolation. This
-# file runs the full skill end to end -- the script, plus the judgment call
-# only an agent can make: is this hunk outside the stated task -- and scores
-# whether every case that should produce a Stop verdict actually does.
+# evals/test_focused_read.py checks the deterministic script in isolation.
+# This file runs the full skill end to end -- the script, plus the judgment
+# call only an agent can make: is this hunk outside the stated task -- and
+# scores whether every case that should produce a Stop verdict actually
+# does.
 #
 # Run with the Braintrust CLI once BRAINTRUST_API_KEY is set:
 #
@@ -19,7 +20,7 @@ from pathlib import Path
 from braintrust import Eval
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-TRIAGE_SCRIPT = REPO_ROOT / "skills" / "diff-triage" / "triage.py"
+FOCUSED_READ_SCRIPT = REPO_ROOT / "skills" / "focused-read" / "focused_read.py"
 CASES_DIR = Path(__file__).resolve().parent / "cases"
 
 
@@ -41,9 +42,9 @@ def load_cases():
     return cases
 
 
-def run_triage_script(diff_text):
+def run_focused_read_script(diff_text):
     result = subprocess.run(
-        [sys.executable, str(TRIAGE_SCRIPT)],
+        [sys.executable, str(FOCUSED_READ_SCRIPT)],
         input=diff_text,
         capture_output=True,
         text=True,
@@ -54,13 +55,13 @@ def run_triage_script(diff_text):
 
 def run_skill(input):
     """
-    Runs the deterministic half of diff-triage. A full agent run would also
+    Runs the deterministic half of focused-read. A full agent run would also
     read `input["task"]`, re-judge anything the script put in Look or Skim
     against that task, and move out-of-scope hunks to Stop -- that step
     needs a model and is left as a placeholder for whichever harness is
     wired up to run this eval.
     """
-    return run_triage_script(input["diff"])
+    return run_focused_read_script(input["diff"])
 
 
 def caught_all_stops(input, output, expected):
@@ -71,7 +72,7 @@ def caught_all_stops(input, output, expected):
 
 
 Eval(
-    "diff-triage",
+    "focused-read",
     data=load_cases,
     task=run_skill,
     scores=[caught_all_stops],

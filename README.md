@@ -42,19 +42,19 @@ Every skill supports the human doing one or more of three things:
 
 ## What's here now
 
-diff-triage sorts every hunk in a diff into Skim, Look, or Stop, so you know
+focused-read sorts every hunk in a diff into Skim, Look, or Stop, so you know
 where to spend attention before you start reading. It's a comprehension
 skill: it won't tell you if the code is good, just where to look first and
 what you can safely skim.
 
 ```
-git diff | python3 skills/diff-triage/triage.py --text
+git diff | python3 skills/focused-read/focused_read.py --text
 ```
 
 (run from a clone of this repo; it also doubles as a sanity check that the
 script works.)
 
-See `skills/diff-triage/SKILL.md` for how an agent should use it.
+See `skills/focused-read/SKILL.md` for how an agent should use it.
 
 ## Install
 
@@ -79,15 +79,15 @@ on every version):
 claude plugin install riverbed --marketplace wildthymestudios/riverbed
 ```
 
-Once installed, the skill is available as `/riverbed:diff-triage`, and
+Once installed, the skill is available as `/riverbed:focused-read`, and
 Claude will also reach for it on its own when you ask it to triage a diff —
-that comes from the skill's description. It runs triage.py on your
+that comes from the skill's description. It runs focused_read.py on your
 `git diff` and reports what to skim, what to look at, and what to stop on.
 It never approves anything; the call stays yours.
 
 Installed this way the plugin is user-level, so it's available across all
 your projects, no per-project copying. The only requirement is `python3` on
-your PATH; triage.py is standard library only, so there's nothing to
+your PATH; focused_read.py is standard library only, so there's nothing to
 install.
 
 If you'd rather skip the plugin, copy the skill folder straight into your
@@ -95,8 +95,8 @@ Claude Code skills directory instead:
 
 ```
 mkdir -p ~/.claude/skills
-cp -r skills/diff-triage ~/.claude/skills/
-git diff | python3 ~/.claude/skills/diff-triage/triage.py --text
+cp -r skills/focused-read ~/.claude/skills/
+git diff | python3 ~/.claude/skills/focused-read/focused_read.py --text
 ```
 
 ## Articles

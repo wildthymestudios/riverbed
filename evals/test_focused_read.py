@@ -176,6 +176,8 @@ def test_split_suggestion_fires_on_large_multi_area_diff():
     # folded away rather than shown as its own single-file group.
     assert "db/migrations/ (1 file)" not in out
     assert "(1 file)" not in out
+    assert "(root)" not in out
+    assert "plus 1 other file: 0142_reminders.py" in out
     assert all(g["files"] >= 2 for g in obj["groups"])
     assert len(obj["groups"]) == 2
 
@@ -237,6 +239,76 @@ def test_split_grouping_matches_real_project_shape():
     assert all(g["files"] >= 2 for g in obj["groups"]), "no group may have a single file"
     labels = {g["label"] for g in obj["groups"]}
     assert "packages/blindspot/snapshots/" not in labels, "lone snapshot file must be folded, not its own group"
+    assert "(root)" not in out, "a stray that only coarsens to the repo root is not a real area"
+    assert "plus 1 other file: s1.json" in out
+
+
+def test_strays_become_footnote_not_root_group():
+    """engine/src (many files), engine/src/prompts (2 files), and two
+    unrelated strays (a cli test and a changelog) must produce two coherent
+    lettered groups and a "plus N other files" footnote -- never a "(root)"
+    group, and never a stray shown as its own single-file group.
+    """
+    parts = []
+    for i in range(1, 12):
+        parts.append(
+            f"diff --git a/engine/src/f{i}.ts b/engine/src/f{i}.ts\n"
+            f"new file mode 100644\n"
+            f"index 0000000..{i:07x}\n"
+            f"--- /dev/null\n"
+            f"+++ b/engine/src/f{i}.ts\n"
+            f"@@ -0,0 +1,1 @@\n"
+            f"+export const v{i} = {i};\n"
+        )
+    for i in range(1, 3):
+        parts.append(
+            f"diff --git a/engine/src/prompts/p{i}.md b/engine/src/prompts/p{i}.md\n"
+            f"new file mode 100644\n"
+            f"index 0000000..{i + 100:07x}\n"
+            f"--- /dev/null\n"
+            f"+++ b/engine/src/prompts/p{i}.md\n"
+            f"@@ -0,0 +1,1 @@\n"
+            f"+Prompt {i}\n"
+        )
+    parts.append(
+        "diff --git a/cli/test_cli.py b/cli/test_cli.py\n"
+        "new file mode 100644\n"
+        "index 0000000..abc1234\n"
+        "--- /dev/null\n"
+        "+++ b/cli/test_cli.py\n"
+        "@@ -0,0 +1,1 @@\n"
+        "+def test_cli(): pass\n"
+    )
+    parts.append(
+        "diff --git a/CHANGELOG.md b/CHANGELOG.md\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/CHANGELOG.md\n"
+        "+++ b/CHANGELOG.md\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-old entry\n"
+        "+new entry\n"
+    )
+    diff_text = "\n".join(parts)
+
+    items = triage_diff(diff_text)
+    out = focused_read.render_text(items, "ship the cli")
+    obj = focused_read.to_json_obj(items, "ship the cli")
+
+    assert "Consider splitting it:" in out
+    assert "engine/src/ (11 files)" in out
+    assert "engine/src/prompts/ (2 files)" in out
+    assert len(obj["groups"]) == 2
+
+    # the two strays never get their own lettered group...
+    assert "CHANGELOG.md (1 file)" not in out
+    assert "test_cli.py (1 file)" not in out
+    assert "(root)" not in out
+    # ...they land in the footnote instead, sorted and named by basename.
+    assert "plus 2 other files: CHANGELOG.md, test_cli.py" in out
+
+    first = focused_read.render_text(items, "ship the cli")
+    second = focused_read.render_text(items, "ship the cli")
+    assert first == second, "the footnote must render byte-identical text every time"
 
 
 def test_split_groups_never_exceed_four():

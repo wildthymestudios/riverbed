@@ -421,10 +421,28 @@ def _coarsen_groups(file_paths):
     return groups
 
 
-def _file_groups(items):
+def _split_groups(items):
+    """Coherent, multi-file areas (never the repo root) plus the leftover
+    files that only ever coarsen down to the root -- those aren't a real
+    area, so they're reported separately rather than as a "(root)" group.
+    """
     files = {i["file"] for i in items}
     groups = _coarsen_groups(files)
-    return {_dir_label(d): len(fs) for d, fs in groups.items() if len(fs) >= 2}
+    coherent = {_dir_label(d): len(fs) for d, fs in groups.items() if d != "" and len(fs) >= 2}
+    strays = sorted(groups.get("", set()))
+    return coherent, strays
+
+
+def _file_groups(items):
+    coherent, _ = _split_groups(items)
+    return coherent
+
+
+def _strays_line(stray_files):
+    n = len(stray_files)
+    word = "file" if n == 1 else "files"
+    names = ", ".join(sorted(Path(f).name for f in stray_files))
+    return f"plus {n} other {word}: {names}"
 
 
 def _group_letters(n):
@@ -566,7 +584,7 @@ def _should_show_groups(n_files, n_hunks, groups_counts):
 def render_text(items, task=None):
     n_files = len({i["file"] for i in items})
     n_hunks = len(items)
-    groups_counts = _file_groups(items)
+    groups_counts, stray_files = _split_groups(items)
     show_groups = _should_show_groups(n_files, n_hunks, groups_counts)
 
     lines = [_task_line(task), "", _files_hunks_header(n_files, n_hunks, show_groups)]
@@ -575,6 +593,8 @@ def render_text(items, task=None):
         for letter, (label, count) in zip(letters, sorted(groups_counts.items())):
             file_word = "file" if count == 1 else "files"
             lines.append(f"  {letter}. {label} ({count} {file_word})")
+        if stray_files:
+            lines.append(f"  {_strays_line(stray_files)}")
 
     rows = build_rows(items)
     if rows:

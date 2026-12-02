@@ -167,11 +167,97 @@ def test_split_suggestion_fires_on_large_multi_area_diff():
 
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "migrate reminders to notify")
+    obj = focused_read.to_json_obj(items, "migrate reminders to notify")
 
     assert "Consider splitting it:" in out
     assert "src/notify/ (8 files)" in out
-    assert "db/migrations/ (1 file)" in out
     assert "src/reminders/ (19 files)" in out
+    # the lone db/migrations file has no sibling to merge with and gets
+    # folded away rather than shown as its own single-file group.
+    assert "db/migrations/ (1 file)" not in out
+    assert "(1 file)" not in out
+    assert all(g["files"] >= 2 for g in obj["groups"])
+    assert len(obj["groups"]) == 2
+
+
+def test_split_grouping_matches_real_project_shape():
+    """A diff shaped like a real multi-area change (engine source, its
+    tests, prompts, and a lone snapshot) must produce a small number of
+    coherent, multi-file groups -- not one lettered group per directory.
+    """
+    parts = []
+    for i in range(1, 8):
+        parts.append(
+            f"diff --git a/packages/blindspot/engine/f{i}.ts b/packages/blindspot/engine/f{i}.ts\n"
+            f"new file mode 100644\n"
+            f"index 0000000..{i:07x}\n"
+            f"--- /dev/null\n"
+            f"+++ b/packages/blindspot/engine/f{i}.ts\n"
+            f"@@ -0,0 +1,1 @@\n"
+            f"+export const value{i} = {i};\n"
+        )
+    for i in range(1, 6):
+        parts.append(
+            f"diff --git a/packages/blindspot/engine/__tests__/t{i}.ts b/packages/blindspot/engine/__tests__/t{i}.ts\n"
+            f"new file mode 100644\n"
+            f"index 0000000..{i + 100:07x}\n"
+            f"--- /dev/null\n"
+            f"+++ b/packages/blindspot/engine/__tests__/t{i}.ts\n"
+            f"@@ -0,0 +1,1 @@\n"
+            f"+test('case {i}', () => {{}});\n"
+        )
+    for i in range(1, 3):
+        parts.append(
+            f"diff --git a/packages/blindspot/prompts/p{i}.md b/packages/blindspot/prompts/p{i}.md\n"
+            f"new file mode 100644\n"
+            f"index 0000000..{i + 200:07x}\n"
+            f"--- /dev/null\n"
+            f"+++ b/packages/blindspot/prompts/p{i}.md\n"
+            f"@@ -0,0 +1,1 @@\n"
+            f"+Prompt {i}\n"
+        )
+    parts.append(
+        "diff --git a/packages/blindspot/snapshots/s1.json b/packages/blindspot/snapshots/s1.json\n"
+        "new file mode 100644\n"
+        "index 0000000..9999999\n"
+        "--- /dev/null\n"
+        "+++ b/packages/blindspot/snapshots/s1.json\n"
+        "@@ -0,0 +1,1 @@\n"
+        '+{"ok": true}\n'
+    )
+    diff_text = "\n".join(parts)
+
+    items = triage_diff(diff_text)
+    out = focused_read.render_text(items, "refactor blindspot engine")
+    obj = focused_read.to_json_obj(items, "refactor blindspot engine")
+
+    assert "Consider splitting it:" in out
+    assert len(obj["groups"]) > 1, "must produce more than one group"
+    assert len(obj["groups"]) <= 4, "must never show more than four groups"
+    assert all(g["files"] >= 2 for g in obj["groups"]), "no group may have a single file"
+    labels = {g["label"] for g in obj["groups"]}
+    assert "packages/blindspot/snapshots/" not in labels, "lone snapshot file must be folded, not its own group"
+
+
+def test_split_groups_never_exceed_four():
+    parts = []
+    for letter in "ABCDEF":
+        for i in (1, 2):
+            parts.append(
+                f"diff --git a/dir{letter}/f{i}.py b/dir{letter}/f{i}.py\n"
+                f"new file mode 100644\n"
+                f"index 0000000..{ord(letter) * 10 + i:07x}\n"
+                f"--- /dev/null\n"
+                f"+++ b/dir{letter}/f{i}.py\n"
+                f"@@ -0,0 +1,1 @@\n"
+                f"+value = {i}\n"
+            )
+    diff_text = "\n".join(parts)
+
+    items = triage_diff(diff_text)
+    obj = focused_read.to_json_obj(items, "many small dirs")
+    assert len(obj["groups"]) <= 4
+    assert all(g["files"] >= 2 for g in obj["groups"])
 
 
 def test_split_suggestion_silent_on_small_diff():

@@ -11,13 +11,18 @@ and SKILL.md for how an agent is expected to use the output. Everything
 below "N files, M hunks." is deterministic: counting, grouping, and
 text-matching against the diff. Nothing here guesses at intent.
 """
+import sys
+
+if sys.version_info < (3, 8):
+    print("focused-read requires Python 3.8 or newer.", file=sys.stderr)
+    sys.exit(1)
+
 import argparse
 import html
 import json
 import os
 import re
 import string
-import sys
 import textwrap
 from collections import Counter
 from dataclasses import dataclass, field
@@ -358,19 +363,68 @@ def skim_category(item):
     return SKIM_RULE_TO_CATEGORY.get(item.get("rule"), "other")
 
 
-def _group_label(file_path):
-    parent = Path(file_path).parent
-    if str(parent) in ("", "."):
-        return "(root)"
-    return parent.as_posix() + "/"
+MAX_SPLIT_GROUPS = 4
+
+
+def _group_dir(file_path):
+    parent = str(Path(file_path).parent)
+    return "" if parent == "." else parent
+
+
+def _parent_dir(dir_path):
+    if dir_path == "":
+        return None
+    parent = str(Path(dir_path).parent)
+    return "" if parent == "." else parent
+
+
+def _dir_label(dir_path):
+    return "(root)" if dir_path == "" else dir_path.replace(os.sep, "/") + "/"
+
+
+def _coarsen_groups(file_paths):
+    """Group files by directory, merging lone files up into their parent
+    directory until every group has 2+ files (or can't merge further), then
+    rolling up to shallower prefixes if more than MAX_SPLIT_GROUPS remain.
+    """
+    groups = {}
+    for f in sorted(file_paths):
+        groups.setdefault(_group_dir(f), set()).add(f)
+
+    merged = True
+    while merged:
+        merged = False
+        for d in list(groups.keys()):
+            if len(groups[d]) < 2:
+                parent = _parent_dir(d)
+                if parent is None:
+                    continue
+                files = groups.pop(d)
+                groups.setdefault(parent, set()).update(files)
+                merged = True
+                break
+
+    while len(groups) > MAX_SPLIT_GROUPS:
+        promoted = {}
+        any_promoted = False
+        for d, files in groups.items():
+            parent = _parent_dir(d)
+            if parent is None:
+                promoted.setdefault(d, set()).update(files)
+            else:
+                promoted.setdefault(parent, set()).update(files)
+                any_promoted = True
+        groups = promoted
+        if not any_promoted:
+            break
+
+    return groups
 
 
 def _file_groups(items):
-    files_by_label = {}
-    for i in items:
-        label = _group_label(i["file"])
-        files_by_label.setdefault(label, set()).add(i["file"])
-    return {label: len(files) for label, files in files_by_label.items()}
+    files = {i["file"] for i in items}
+    groups = _coarsen_groups(files)
+    return {_dir_label(d): len(fs) for d, fs in groups.items() if len(fs) >= 2}
 
 
 def _group_letters(n):

@@ -42,19 +42,66 @@ Every skill supports the human doing one or more of three things:
 
 ## What's here now
 
-focused-read sorts every hunk in a diff into Skim, Look, or Stop, so you know
-where to spend attention before you start reading. It's a comprehension
-skill: it won't tell you if the code is good, just where to look first and
-what you can safely skim.
+focused-read reads a diff and turns it into a read-in-order report, so you
+know where to spend attention before you start reading. It's a
+comprehension skill: it won't tell you if the code is good, just what to
+read first, what to skim, and roughly how big the change is.
+
+There are two layers:
+
+- The script (`focused_read.py`) does everything deterministic: counting
+  files and hunks, grouping them into a split suggestion when a diff spans
+  several areas, sorting every hunk into Stop (read this), Look (probably
+  read this), or Skim (safe to skip), and printing it all as a fixed report.
+  Nothing here guesses at intent.
+- The one thing the script can't do is say what the change actually does.
+  When run as a skill, the agent adds a short `What this change does:`
+  block, grounded in the files, directly above the script's own output.
+  See `skills/focused-read/SKILL.md` for the exact steps.
+
+Run the script directly to see its half of the report:
 
 ```
-git diff | python3 skills/focused-read/focused_read.py --text
+git diff | python3 skills/focused-read/focused_read.py --text --task "send reminders in batches"
 ```
 
 (run from a clone of this repo; it also doubles as a sanity check that the
 script works.)
 
-See `skills/focused-read/SKILL.md` for how an agent should use it.
+A real run looks like this (the `What this change does:` block is the
+agent's contribution; everything from `3 files, 3 hunks.` down is the
+script's unedited output):
+
+```
+Task: send reminders in batches
+
+What this change does:
+- Drops the no-user assertion and adds send_batch() for batch sending
+  (src/notify/client.py)
+- Exports send_batch from the package (src/notify/__init__.py)
+
+3 files, 3 hunks.
+
+READ IN THIS ORDER
+  1. STOP  src/notify/client.py:10-19   An assertion was removed or changed.
+
+SKIM: 2 hunks (imports 1, docs 1)
+```
+
+On a diff that spans several areas and is large enough to be worth
+splitting, the script adds a lettered list of coherent, multi-file groups
+(folder path plus file count) under a `Consider splitting it:` line. It
+never shows a group with just one file -- a lone file is folded into its
+nearest group with siblings, or left out of the list entirely.
+
+The script never approves anything and never judges code quality; it only
+points at where to look.
+
+## Requirements
+
+Python 3.8 or newer. Standard library only, nothing to install to run the
+script itself. Tests are run with pytest; install it with
+`pip install -r requirements-dev.txt`.
 
 ## Install
 

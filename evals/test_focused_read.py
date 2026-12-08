@@ -113,14 +113,14 @@ def test_drop_column_reason_captures_column_name():
     diff_text = (CASES_DIR / "07-stop-migration-drop-column" / "change.diff").read_text()
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "drop legacy sku")
-    assert "Drops column legacy_sku." in out
+    assert "drops column legacy_sku — lines 1-7" in out
 
 
 def test_new_function_reason_captures_function_name():
     diff_text = (CASES_DIR / "03-look-new-discount-function" / "change.diff").read_text()
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "add discount helper")
-    assert "New function apply_percentage_discount() added." in out
+    assert "new function apply_percentage_discount() added — lines 15-23" in out
 
 
 def test_new_test_function_reason():
@@ -135,7 +135,69 @@ def test_new_test_function_reason():
     )
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "add discount tests")
-    assert "New test functions added." in out
+    assert "new tests — lines 1-2" in out
+
+
+def test_new_file_with_new_function_phrase():
+    diff_text = (
+        "diff --git a/engine/src/lane.ts b/engine/src/lane.ts\n"
+        "new file mode 100644\n"
+        "index 0000000..1111111\n"
+        "--- /dev/null\n"
+        "+++ b/engine/src/lane.ts\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+function runLane(x) {\n"
+        "+  return x;\n"
+    )
+    items = triage_diff(diff_text)
+    out = focused_read.render_text(items, "add commercial lane")
+    assert "new file, new functions — lines 1-2" in out
+
+
+def test_dependency_and_broad_except_phrases():
+    diff_text = (
+        "diff --git a/package.json b/package.json\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/package.json\n"
+        "+++ b/package.json\n"
+        '@@ -5,1 +5,2 @@\n'
+        ' {\n'
+        '+  "left-pad": "1.0.0",\n'
+        "diff --git a/src/handler.py b/src/handler.py\n"
+        "index 3333333..4444444 100644\n"
+        "--- a/src/handler.py\n"
+        "+++ b/src/handler.py\n"
+        "@@ -10,2 +10,4 @@\n"
+        " def handle(x):\n"
+        "     try:\n"
+        "         return risky(x)\n"
+        "+    except:\n"
+        "+        pass\n"
+    )
+    items = triage_diff(diff_text)
+    out = focused_read.render_text(items, "add dependency and catch-all")
+    assert "new dependency — lines 5-6" in out
+    assert "broad exception handler added — lines 10-13" in out
+
+
+def test_stop_file_also_notes_new_function():
+    diff_text = (
+        "diff --git a/src/report.py b/src/report.py\n"
+        "index 5555555..6666666 100644\n"
+        "--- a/src/report.py\n"
+        "+++ b/src/report.py\n"
+        "@@ -20,2 +20,5 @@\n"
+        " def run():\n"
+        "-    assert build_report() is not None\n"
+        "+    assert build_report() is not None, 'oops'\n"
+        "+\n"
+        "+def buildReport():\n"
+        "+    return {}\n"
+    )
+    items = triage_diff(diff_text)
+    out = focused_read.render_text(items, "tighten the report assertion")
+    assert "assertions removed or changed; also adds buildReport()" in out
+    assert out.count("STOP") == 1
 
 
 def test_split_suggestion_fires_on_large_multi_area_diff():
@@ -362,6 +424,149 @@ def test_four_plus_identical_hunks_collapse_to_one_row():
     spot1, spot2 = (Path(f).name for f in files_sorted[1:3])
     assert f"Read {repr_name}:" in collapsed_text
     assert f"spot-check {spot1} and {spot2}." in collapsed_text
+
+
+def test_stop_file_multiple_hunks_same_reason_collapses_to_one_row():
+    diff_text = (
+        "diff --git a/apps/cli/src/stages.test.ts b/apps/cli/src/stages.test.ts\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/apps/cli/src/stages.test.ts\n"
+        "+++ b/apps/cli/src/stages.test.ts\n"
+        "@@ -158,2 +158,2 @@\n"
+        " it('one', () => {\n"
+        "-  expect(a).toBe(true);\n"
+        "+  expect(a).toBe(false);\n"
+        "@@ -178,2 +178,2 @@\n"
+        " it('two', () => {\n"
+        "-  expect(b).toEqual(1);\n"
+        "+  expect(b).toEqual(2);\n"
+        "@@ -455,2 +455,2 @@\n"
+        " it('three', () => {\n"
+        "-  expect(c).toContain('x');\n"
+        "+  expect(c).toContain('y');\n"
+        "@@ -479,2 +479,2 @@\n"
+        " it('four', () => {\n"
+        "-  expect(d).toHaveLength(2);\n"
+        "+  expect(d).toHaveLength(3);\n"
+        "@@ -506,2 +506,2 @@\n"
+        " it('five', () => {\n"
+        "-  expect(e).toMatch(/x/);\n"
+        "+  expect(e).toMatch(/y/);\n"
+    )
+    items = triage_diff(diff_text)
+    out = focused_read.render_text(items, "rewrite five stage assertions")
+    rows = focused_read.build_rows(items)
+
+    assert out.count("STOP") == 1, "five same-reason stop hunks in one file must collapse to one row"
+    assert len(rows) == 1
+    assert rows[0]["pile"] == "stop"
+    collapsed = " ".join(rows[0]["reason_lines"])
+    assert "assertions removed or changed" in collapsed
+    for line in ("158", "178", "455", "479", "506"):
+        assert line in collapsed, f"line {line} must still be listed"
+
+
+def test_mixed_file_with_one_stop_hunk_renders_as_stop():
+    """A file with one STOP hunk and one unrelated LOOK-ish hunk must still
+    render as a single STOP row (the file's pile is its worst hunk)."""
+    diff_text = (
+        "diff --git a/src/mixed.py b/src/mixed.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/mixed.py\n"
+        "+++ b/src/mixed.py\n"
+        "@@ -10,2 +10,2 @@\n"
+        " def check():\n"
+        "-    assert thing() is not None\n"
+        "+    assert thing() is not None, 'changed'\n"
+        "@@ -40,3 +40,3 @@\n"
+        " def other():\n"
+        "-    x = 1\n"
+        "+    x = 2\n"
+        "     return x\n"
+    )
+    items = triage_diff(diff_text)
+    assert {i["pile"] for i in items if i["file"] == "src/mixed.py"} == {"stop", "look"}
+
+    rows = focused_read.build_rows(items)
+    assert len(rows) == 1
+    assert rows[0]["pile"] == "stop"
+    collapsed = " ".join(rows[0]["reason_lines"])
+    assert "10" in collapsed and "40" in collapsed
+
+
+def test_unclassified_files_show_name_and_lines_never_filler():
+    diff_text = (
+        "diff --git a/src/one_hunk.py b/src/one_hunk.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/one_hunk.py\n"
+        "+++ b/src/one_hunk.py\n"
+        "@@ -5,2 +5,2 @@\n"
+        " x = 1\n"
+        "-y = 2\n"
+        "+y = 3\n"
+        "diff --git a/src/two_hunks.py b/src/two_hunks.py\n"
+        "index 3333333..4444444 100644\n"
+        "--- a/src/two_hunks.py\n"
+        "+++ b/src/two_hunks.py\n"
+        "@@ -8,2 +8,2 @@\n"
+        " a = 1\n"
+        "-b = 2\n"
+        "+b = 3\n"
+        "@@ -30,2 +30,2 @@\n"
+        " c = 1\n"
+        "-d = 2\n"
+        "+d = 3\n"
+    )
+    items = triage_diff(diff_text)
+    out = focused_read.render_text(items, "small unclassified edits")
+    html_out = focused_read.render_html(items, "small unclassified edits")
+
+    for text in (out, html_out):
+        assert "No rule matched" not in text
+        assert "read to be safe" not in text.lower()
+
+    assert "src/one_hunk.py" in out
+    assert "lines 5-6" in out
+    assert "src/two_hunks.py   2 hunks — lines 8, 30" in out
+
+
+def test_read_order_byte_identical_for_mixed_fixture():
+    parts = [
+        (
+            "diff --git a/src/mixed.py b/src/mixed.py\n"
+            "index 1111111..2222222 100644\n"
+            "--- a/src/mixed.py\n"
+            "+++ b/src/mixed.py\n"
+            "@@ -10,2 +10,2 @@\n"
+            " def check():\n"
+            "-    assert thing() is not None\n"
+            "+    assert thing() is not None, 'changed'\n"
+            "@@ -40,2 +40,2 @@\n"
+            " def other():\n"
+            "-x = 1\n"
+            "+x = 2\n"
+        ),
+        (
+            "diff --git a/src/plain.py b/src/plain.py\n"
+            "index 5555555..6666666 100644\n"
+            "--- a/src/plain.py\n"
+            "+++ b/src/plain.py\n"
+            "@@ -3,2 +3,2 @@\n"
+            " p = 1\n"
+            "-q = 2\n"
+            "+q = 3\n"
+        ),
+    ]
+    parts.extend(
+        make_file_diff(f"src/reminders/r{i}.py", "old_client.send(reminder)", "notify.send(reminder)")
+        for i in range(1, 6)
+    )
+    diff_text = "\n".join(parts)
+
+    items = triage_diff(diff_text)
+    first = focused_read.render_text(items, "mixed fixture")
+    second = focused_read.render_text(items, "mixed fixture")
+    assert first == second, "the per-file grouped report must render byte-identical text every time"
 
 
 def test_skim_category_counts():

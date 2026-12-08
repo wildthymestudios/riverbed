@@ -318,6 +318,7 @@ def triage(diff_text, rules):
                     "reason": rename_signal.reason,
                     "rule": rename_signal.rule,
                     "signals": [vars(rename_signal)],
+                    "status": f.status,
                     "_hunk": None,
                 }
             )
@@ -332,6 +333,7 @@ def triage(diff_text, rules):
                     "reason": binary_signal.reason,
                     "rule": binary_signal.rule,
                     "signals": [vars(binary_signal)],
+                    "status": f.status,
                     "_hunk": None,
                 }
             )
@@ -346,6 +348,7 @@ def triage(diff_text, rules):
                     "reason": best.reason,
                     "rule": best.rule,
                     "signals": [vars(s) for s in signals],
+                    "status": f.status,
                     "_hunk": h,
                 }
             )
@@ -479,15 +482,116 @@ def find_collapse_groups(looks, min_files=4):
     return groups, used_ids
 
 
-def _row_from_item(item):
-    loc = item["file"] if item["lines"] is None else f'{item["file"]}:{item["lines"]}'
-    start = int(item["lines"].split("-")[0]) if item["lines"] else 0
+NEW_FUNCTION_REASON_RE = re.compile(r"^New function (\w+)\(\) added\.$")
+
+RULE_TO_PHRASE = {
+    "removed_assertion": "assertions removed or changed",
+    "new_test_function": "new tests",
+    "dependency_manifest": "new dependency",
+    "broad_except": "broad exception handler added",
+}
+
+
+def _item_start(item):
+    return int(item["lines"].split("-")[0]) if item["lines"] else 0
+
+
+def _canonical_phrase(item, file_status):
+    rule = item["rule"]
+    if rule == "default":
+        return None
+    if rule == "new_function":
+        if file_status == "added":
+            return "new file, new functions"
+        m = NEW_FUNCTION_REASON_RE.match(item["reason"])
+        if m:
+            return f"new function {m.group(1)}() added"
+        return "new functions added"
+    phrase = RULE_TO_PHRASE.get(rule)
+    if phrase:
+        return phrase
+    reason = item["reason"].rstrip(".")
+    if not reason:
+        return None
+    return reason[0].lower() + reason[1:]
+
+
+def _find_new_function_name(file_items):
+    for it in sorted(file_items, key=_item_start):
+        for sig in it.get("signals", []):
+            if sig["rule"] == "new_function":
+                m = NEW_FUNCTION_REASON_RE.match(sig["reason"])
+                if m:
+                    return m.group(1)
+    return None
+
+
+def _file_group_reason(file_items, file_status):
+    """One pile and one reason phrase for every hunk in a file: the file is
+    STOP if any hunk is STOP, repeated identical reasons collapse into one,
+    and a file with no specific signal falls back to a bare hunk count (or
+    nothing at all for a single unclassified hunk) -- never filler text.
+    """
+    stop_items = [i for i in file_items if i["pile"] == "stop"]
+    look_items = [i for i in file_items if i["pile"] == "look"]
+    file_pile = "stop" if stop_items else "look"
+    primary_items = stop_items if file_pile == "stop" else look_items
+
+    phrases = []
+    for it in sorted(primary_items, key=_item_start):
+        phrase = _canonical_phrase(it, file_status)
+        if phrase and phrase not in phrases:
+            phrases.append(phrase)
+
+    if phrases:
+        reason_text = "; ".join(phrases)
+    elif file_pile == "look" and len(file_items) > 1:
+        reason_text = f"{len(file_items)} hunks"
+    else:
+        reason_text = None
+
+    if file_pile == "stop":
+        extra_name = _find_new_function_name(file_items)
+        if extra_name:
+            clause = f"also adds {extra_name}()"
+            reason_text = f"{reason_text}; {clause}" if reason_text else clause
+
+    return file_pile, reason_text
+
+
+def _lines_clause(file_items):
+    lined = [i for i in file_items if i["lines"]]
+    if not lined:
+        return ""
+    if len(lined) == 1:
+        return f"lines {lined[0]['lines']}"
+    starts = sorted(_item_start(i) for i in lined)
+    return "lines " + ", ".join(str(s) for s in starts)
+
+
+def _row_from_file(file_path, file_items):
+    file_status = file_items[0].get("status", "modified")
+    file_pile, reason_text = _file_group_reason(file_items, file_status)
+    lines_text = _lines_clause(file_items)
+
+    if reason_text and lines_text:
+        composed = f"{reason_text} — {lines_text}"
+    else:
+        composed = reason_text or lines_text
+
     return {
-        "pile": item["pile"],
-        "location": loc,
-        "reason_lines": [item["reason"]],
-        "sort_key": (item["file"], start),
+        "pile": file_pile,
+        "location": file_path,
+        "reason_lines": [composed] if composed else [],
+        "sort_key": (file_path, 0),
     }
+
+
+def _file_rows(remaining_items):
+    by_file = {}
+    for it in remaining_items:
+        by_file.setdefault(it["file"], []).append(it)
+    return [_row_from_file(file_path, file_items) for file_path, file_items in sorted(by_file.items())]
 
 
 def _row_from_group(chosen_items):
@@ -524,10 +628,9 @@ def build_rows(items):
     stops = [i for i in items if i["pile"] == "stop"]
     looks = [i for i in items if i["pile"] == "look"]
     collapsed_groups, used_ids = find_collapse_groups(looks)
-    remaining_looks = [i for i in looks if id(i) not in used_ids]
+    remaining = [i for i in (stops + looks) if id(i) not in used_ids]
 
-    rows = [_row_from_item(i) for i in stops]
-    rows.extend(_row_from_item(i) for i in remaining_looks)
+    rows = _file_rows(remaining)
     rows.extend(_row_from_group(g) for g in collapsed_groups)
 
     stop_rows = sorted((r for r in rows if r["pile"] == "stop"), key=lambda r: r["sort_key"])

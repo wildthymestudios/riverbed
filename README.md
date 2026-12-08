@@ -85,7 +85,8 @@ What this change does:
 3 files, 3 hunks.
 
 READ IN THIS ORDER
-  1. STOP  src/notify/client.py:10-19   An assertion was removed or changed.
+  1. STOP  src/notify/client.py   assertions removed or changed; also adds send_batch() —
+                                  lines 10-16
 
 SKIM: 2 hunks (imports 1, docs 1)
 ```

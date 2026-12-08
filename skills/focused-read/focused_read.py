@@ -441,6 +441,14 @@ def _file_groups(items):
     return coherent
 
 
+def _files_in_read_order(items):
+    """Every file that has at least one Stop or Look hunk ends up shown
+    somewhere in READ IN THIS ORDER -- either its own row, or folded into a
+    cross-file identical-change row. Only Skim-only files are absent.
+    """
+    return {i["file"] for i in items if i["pile"] in ("stop", "look")}
+
+
 def _strays_line(stray_files):
     n = len(stray_files)
     word = "file" if n == 1 else "files"
@@ -696,8 +704,10 @@ def render_text(items, task=None):
         for letter, (label, count) in zip(letters, sorted(groups_counts.items())):
             file_word = "file" if count == 1 else "files"
             lines.append(f"  {letter}. {label} ({count} {file_word})")
-        if stray_files:
-            lines.append(f"  {_strays_line(stray_files)}")
+        read_order_files = _files_in_read_order(items)
+        footnote_files = [f for f in stray_files if f not in read_order_files]
+        if footnote_files:
+            lines.append(f"  {_strays_line(footnote_files)}")
 
     rows = build_rows(items)
     if rows:

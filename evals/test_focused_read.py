@@ -239,9 +239,14 @@ def test_split_suggestion_fires_on_large_multi_area_diff():
     assert "db/migrations/ (1 file)" not in out
     assert "(1 file)" not in out
     assert "(root)" not in out
-    assert "plus 1 other file: 0142_reminders.py" in out
     assert all(g["files"] >= 2 for g in obj["groups"])
     assert len(obj["groups"]) == 2
+    # the only stray, db/migrations/0142_reminders.py, is itself a Stop
+    # hunk, so it already has its own row in READ IN THIS ORDER -- it must
+    # not also be repeated in a "plus N other files" footnote, and since
+    # it was the only stray, the footnote must be omitted entirely.
+    assert "STOP  db/migrations/0142_reminders.py" in out
+    assert "plus" not in out
 
 
 def test_split_grouping_matches_real_project_shape():
@@ -302,14 +307,22 @@ def test_split_grouping_matches_real_project_shape():
     labels = {g["label"] for g in obj["groups"]}
     assert "packages/blindspot/snapshots/" not in labels, "lone snapshot file must be folded, not its own group"
     assert "(root)" not in out, "a stray that only coarsens to the repo root is not a real area"
-    assert "plus 1 other file: s1.json" in out
+    # the lone snapshot is an unclassified Look hunk, so it already gets its
+    # own row in READ IN THIS ORDER -- it must not also show up in a "plus
+    # N other files" footnote, and since it was the only stray, there is no
+    # footnote left to show at all.
+    assert "LOOK  packages/blindspot/snapshots/s1.json" in out
+    assert "plus" not in out
 
 
 def test_strays_become_footnote_not_root_group():
     """engine/src (many files), engine/src/prompts (2 files), and two
     unrelated strays (a cli test and a changelog) must produce two coherent
-    lettered groups and a "plus N other files" footnote -- never a "(root)"
-    group, and never a stray shown as its own single-file group.
+    lettered groups -- never a "(root)" group, and never a stray shown as
+    its own single-file group. The cli test is itself a Look hunk (a new
+    test function), so it earns its own row in READ IN THIS ORDER and must
+    not be repeated in the footnote; only the changelog, which is Skim and
+    so never appears in the read list, remains in the footnote.
     """
     parts = []
     for i in range(1, 12):
@@ -365,12 +378,85 @@ def test_strays_become_footnote_not_root_group():
     assert "CHANGELOG.md (1 file)" not in out
     assert "test_cli.py (1 file)" not in out
     assert "(root)" not in out
-    # ...they land in the footnote instead, sorted and named by basename.
-    assert "plus 2 other files: CHANGELOG.md, test_cli.py" in out
+    # the cli test already has its own row, so it must not also be named in
+    # the footnote -- only the changelog (Skim, never in the read list) is
+    # left, so "other files" drops to singular and names only CHANGELOG.md.
+    assert "LOOK  cli/test_cli.py" in out
+    assert "plus 1 other file: CHANGELOG.md" in out
 
     first = focused_read.render_text(items, "ship the cli")
     second = focused_read.render_text(items, "ship the cli")
     assert first == second, "the footnote must render byte-identical text every time"
+
+
+def test_footnote_excludes_a_file_already_in_the_read_list():
+    """engine/src (coherent group), engine/src/prompts (coherent group),
+    apps/cli/src/stages.test.ts (a Stop hunk, and a stray since it has no
+    sibling in its directory), and CHANGELOG.md (a genuine stray, Skim, no
+    sibling either). stages.test.ts must show up as its own STOP row and
+    must NOT also be named in the footnote; CHANGELOG.md, which never
+    appears in the read list, is the only file left in the footnote.
+    """
+    parts = []
+    for i in range(1, 11):
+        parts.append(
+            f"diff --git a/engine/src/f{i}.ts b/engine/src/f{i}.ts\n"
+            f"new file mode 100644\n"
+            f"index 0000000..{i:07x}\n"
+            f"--- /dev/null\n"
+            f"+++ b/engine/src/f{i}.ts\n"
+            f"@@ -0,0 +1,1 @@\n"
+            f"+export const v{i} = {i};\n"
+        )
+    for i in range(1, 3):
+        parts.append(
+            f"diff --git a/engine/src/prompts/p{i}.md b/engine/src/prompts/p{i}.md\n"
+            f"new file mode 100644\n"
+            f"index 0000000..{i + 100:07x}\n"
+            f"--- /dev/null\n"
+            f"+++ b/engine/src/prompts/p{i}.md\n"
+            f"@@ -0,0 +1,1 @@\n"
+            f"+Prompt {i}\n"
+        )
+    parts.append(
+        "diff --git a/apps/cli/src/stages.test.ts b/apps/cli/src/stages.test.ts\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/apps/cli/src/stages.test.ts\n"
+        "+++ b/apps/cli/src/stages.test.ts\n"
+        "@@ -158,2 +158,2 @@\n"
+        ' it("runs stage one", () => {\n'
+        "-  expect(result.ok).toBe(true);\n"
+        "+  expect(result.ok).toBe(false);\n"
+    )
+    parts.append(
+        "diff --git a/CHANGELOG.md b/CHANGELOG.md\n"
+        "index 3333333..4444444 100644\n"
+        "--- a/CHANGELOG.md\n"
+        "+++ b/CHANGELOG.md\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-old entry\n"
+        "+new entry\n"
+    )
+    diff_text = "\n".join(parts)
+
+    items = triage_diff(diff_text)
+    out = focused_read.render_text(items, "verify footnote dedup")
+
+    assert "Consider splitting it:" in out
+    assert "engine/src/ (10 files)" in out
+    assert "engine/src/prompts/ (2 files)" in out
+    assert "STOP  apps/cli/src/stages.test.ts" in out
+    # the footnote names only CHANGELOG.md -- if stages.test.ts had leaked
+    # back in, this line would instead read "plus 2 other files: ...".
+    assert "plus 1 other file: CHANGELOG.md" in out
+
+    # the never-miss-a-stop invariant holds even though the file is also a
+    # stray that got excluded from the footnote.
+    assert focused_read.PILE_ORDER[overall_pile(items)] >= focused_read.PILE_ORDER["stop"]
+
+    first = focused_read.render_text(items, "verify footnote dedup")
+    second = focused_read.render_text(items, "verify footnote dedup")
+    assert first == second, "the deduplicated footnote must render byte-identical text every time"
 
 
 def test_split_groups_never_exceed_four():

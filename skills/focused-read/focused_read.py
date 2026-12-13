@@ -32,10 +32,11 @@ PILE_ORDER = {"skim": 0, "look": 1, "stop": 2}
 
 REASON_WRAP_WIDTH = 60
 
-SKIM_CATEGORY_ORDER = ["imports", "formatting", "generated", "lockfile", "docs", "renames", "other"]
+SKIM_CATEGORY_ORDER = ["imports", "comments", "formatting", "generated", "lockfile", "docs", "renames", "other"]
 
 SKIM_RULE_TO_CATEGORY = {
     "import_only": "imports",
+    "comment_only": "comments",
     "formatting_only": "formatting",
     "generated_path": "generated",
     "lockfile": "lockfile",
@@ -56,13 +57,26 @@ DROP_COLUMN_NAME_RES = [
 
 NEW_FUNCTION_NAME_RES = [
     re.compile(r"^\s*(?:async\s+)?def\s+(?!test_)(\w+)\s*\("),
-    re.compile(r"^\s*function\s+(\w+)\s*\("),
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*(\w+)\s*[<(]"),
     re.compile(r"^\s*(?:export\s+)?const\s+(\w+)\s*=\s*(?:async\s*)?\("),
 ]
 NEW_FUNCTION_FALLBACK_RES = [
     re.compile(r"^\s*(?:export\s+)?(?:let|var)\s+\w+\s*=\s*(?:async\s*)?\(.*\)\s*=>"),
     re.compile(r"^\s*\w+\s*:\s*(?:async\s*)?function\s*\("),
 ]
+
+# A line that starts a named definition. Used to say which function or class
+# a hunk changes. Top-level const/let/var only (no indent), so a local
+# variable inside a function is not mistaken for the thing being changed.
+DEFINITION_RES = [
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*(\w+)"),
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+(\w+)"),
+    re.compile(r"^(?:export\s+)?(?:const|let|var)\s+(\w+)\s*[:=]"),
+    re.compile(r"^\s*(?:async\s+)?def\s+(\w+)"),
+    re.compile(r"^func\s+(?:\([^)]*\)\s*)?(\w+)"),
+]
+
+COMMENT_LINE_RE = re.compile(r"^(//|/\*|\*|\*/|#(?!\s*(include|define|if|ifdef|ifndef|else|elif|endif|pragma|import)\b)|<!--|-->)")
 
 IMPORT_LINE_RES = [
     re.compile(r"^import\s+[\w.*]+(\s+as\s+\w+)?$"),
@@ -88,6 +102,8 @@ class Hunk:
     end_line: int
     added: list = field(default_factory=list)
     removed: list = field(default_factory=list)
+    # Every body line in order, as (kind, text) with kind " ", "+" or "-".
+    body: list = field(default_factory=list)
 
 
 @dataclass
@@ -154,18 +170,22 @@ def parse_diff(text):
             new_start = int(hm.group(3))
             new_count = int(hm.group(4)) if hm.group(4) is not None else 1
             i += 1
-            added, removed = [], []
+            added, removed, body = [], [], []
             while i < n and not lines[i].startswith("@@") and not lines[i].startswith("diff --git"):
                 bline = lines[i]
                 if bline.startswith("+") and not bline.startswith("+++"):
                     added.append(bline[1:])
+                    body.append(("+", bline[1:]))
                 elif bline.startswith("-") and not bline.startswith("---"):
                     removed.append(bline[1:])
-                elif bline.startswith("\\ No newline"):
-                    pass
+                    body.append(("-", bline[1:]))
+                elif bline.startswith(" "):
+                    body.append((" ", bline[1:]))
                 i += 1
             end_line = new_start + max(new_count - 1, 0)
-            current.hunks.append(Hunk(header=line, start_line=new_start, end_line=end_line, added=added, removed=removed))
+            current.hunks.append(
+                Hunk(header=line, start_line=new_start, end_line=end_line, added=added, removed=removed, body=body)
+            )
             continue
         i += 1
     if current:
@@ -233,16 +253,37 @@ def detect_new_test_function(hunk, rules):
 
 
 def detect_new_function(hunk):
+    removed_names = {_new_function_name(l) for l in hunk.removed} - {None}
+    names = []
     for line in hunk.added:
-        for pat in NEW_FUNCTION_NAME_RES:
-            m = pat.match(line)
-            if m:
-                return Signal("look", f"New function {m.group(1)}() added.", "new_function")
+        name = _new_function_name(line)
+        if name and name not in removed_names and name not in names:
+            names.append(name)
+    if names:
+        listed = _join_names([f"{n}()" for n in names])
+        noun = "function" if len(names) == 1 else "functions"
+        return Signal("look", f"New {noun} {listed} added.", "new_function")
     for line in hunk.added:
         for pat in NEW_FUNCTION_FALLBACK_RES:
             if pat.match(line):
                 return Signal("look", "New function or logic added.", "new_function")
     return None
+
+
+def _new_function_name(line):
+    for pat in NEW_FUNCTION_NAME_RES:
+        m = pat.match(line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _join_names(names, limit=4):
+    if len(names) > limit:
+        names = names[:limit] + [f"{len(names) - limit} more"]
+    if len(names) == 1:
+        return names[0]
+    return ", ".join(names[:-1]) + " and " + names[-1]
 
 
 def _is_import_line(line):
@@ -259,6 +300,231 @@ def detect_import_only(hunk):
     if all(_is_import_line(l) for l in changed):
         return Signal("skim", "Only import statements changed.", "import_only")
     return None
+
+
+# Comments that tools act on. A hunk that touches one is not comment-only.
+DIRECTIVE_COMMENT_RE = re.compile(
+    r"eslint|@ts-|tslint|prettier-ignore|istanbul|c8 ignore|noqa|type:\s*ignore|pylint|pyright|mypy"
+    r"|nolint|rubocop|go:|#!|-\*-|@flow|@jsx|biome-ignore",
+    re.IGNORECASE,
+)
+
+
+def _is_comment_line(line):
+    return bool(COMMENT_LINE_RE.match(line.strip()))
+
+
+def _is_plain_comment_line(line):
+    return _is_comment_line(line) and not DIRECTIVE_COMMENT_RE.search(line)
+
+
+def detect_comment_only(hunk):
+    changed = [l for l in hunk.added + hunk.removed if l.strip()]
+    if changed and all(_is_plain_comment_line(l) for l in changed):
+        return Signal("skim", "Only comments changed.", "comment_only")
+    return None
+
+
+def _definition_name(line):
+    for pat in DEFINITION_RES:
+        m = pat.match(line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def enclosing_definition(hunk):
+    """The function or class the hunk's first code change sits in, or None.
+
+    Walks the hunk in order and remembers the last definition line it passed.
+    When the hunk shows none before the change, falls back to the function
+    name git puts after the @@ header. Comment and blank lines are skipped
+    when looking for the first change.
+    """
+    last = None
+    for kind, text in hunk.body:
+        name = _definition_name(text)
+        if kind == " ":
+            last = name or last
+            continue
+        if not text.strip() or _is_comment_line(text):
+            continue
+        return name or last or _definition_name(hunk.header.split("@@")[-1].strip())
+    return None
+
+
+IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
+TOKEN_RE = re.compile(r"[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|\S")
+STRING_RE = re.compile(r"\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|`[^`]*`")
+KEYWORDS = frozenset(
+    """
+    abstract and as async await break case catch class const continue def default del do elif else enum
+    except export extends false False finally for from func function if implements import in instanceof
+    interface is lambda let new nil None not null of or pass private protected public raise readonly
+    return self static super switch this throw true True try type typeof undefined var void while with
+    yield
+    """.split()
+)
+JSX_ATTR_RE = re.compile(r"(?<=\s)[\w$-]+=(?=[{\"'])")
+LOCAL_DECL_RE = re.compile(r"^(?:const|let|var)\s+(\[[^\]]*\]|\{[^}]*\}|[\w$]+)\s*(?::[^=]+)?=\s*(?:await\s+)?(.*)$")
+CALL_RE = re.compile(r"^([\w$.]+)\s*\(")
+COND_PREFIX_RE = re.compile(r"^\{?\s*(!?[\w$.]+(?:\(\))?)\s*&&\s*")
+WRAP_OPEN_RES = [
+    re.compile(r"^\{?\s*(!?[\w$.]+(?:\(\))?)\s*&&\s*\(?$"),
+    re.compile(r"^(?:\}\s*else\s+)?if\s*\(\s*(.+?)\s*\)\s*\{?$"),
+    re.compile(r"^(?:el)?if\s+(.+?)\s*:$"),
+]
+WRAP_CLOSE_RE = re.compile(r"^[)}\]]+;?\}?$|^\}\s*else\s*\{$|^else\s*:$")
+
+
+def _code_lines(lines):
+    """Changed lines that are code: stripped, with blank and plain comment lines left out."""
+    return [l.strip() for l in lines if l.strip() and not _is_plain_comment_line(l)]
+
+
+def _identifiers(lines):
+    seen = []
+    for line in lines:
+        # Strings and JSX attribute names (enabled={...}, id="...") are not names the code uses.
+        for ident in IDENT_RE.findall(JSX_ATTR_RE.sub("", STRING_RE.sub('""', line))):
+            if ident not in KEYWORDS and ident not in seen:
+                seen.append(ident)
+    return seen
+
+
+def _subject(name):
+    return name if name else "The code"
+
+
+def describe_identifier_swap(name, removed, added):
+    """Every changed line pairs up with one that differs by a single identifier."""
+    if not removed or len(removed) != len(added):
+        return None
+    swaps = []
+    for old, new in zip(removed, added):
+        if old == new:
+            continue
+        a, b = TOKEN_RE.findall(old), TOKEN_RE.findall(new)
+        if len(a) != len(b):
+            return None
+        diffs = [k for k in range(len(a)) if a[k] != b[k]]
+        if len(diffs) != 1:
+            return None
+        k = diffs[0]
+        if not (IDENT_RE.fullmatch(a[k]) and IDENT_RE.fullmatch(b[k])):
+            return None
+        is_call = k + 1 < len(b) and b[k + 1] == "("
+        swap = (a[k], b[k], is_call)
+        if swap not in swaps:
+            swaps.append(swap)
+    if not swaps:
+        return None
+    parts = [f"{'calls' if call else 'uses'} {new} instead of {old}" for old, new, call in swaps]
+    return f"{_subject(name)} now {'; '.join(parts)}."
+
+
+def describe_wrapped_in_condition(name, removed, added):
+    """Every removed line comes back unchanged, but inside a new condition."""
+    if not removed:
+        return None
+    remaining = list(added)
+    conditions = []
+    for line in removed:
+        if line in remaining:
+            remaining.remove(line)
+            continue
+        host = next((a for a in remaining if line in a), None)
+        if host is None:
+            return None
+        m = COND_PREFIX_RE.match(host)
+        if not m or not host.startswith(m.group(0) + line) and host[len(m.group(0)):].rstrip("}") != line:
+            return None
+        conditions.append(m.group(1))
+        remaining.remove(host)
+    for line in remaining:
+        if WRAP_CLOSE_RE.match(line):
+            continue
+        m = next((pat.match(line) for pat in WRAP_OPEN_RES if pat.match(line)), None)
+        if not m:
+            return None
+        conditions.append(m.group(1))
+    if not conditions:
+        return None
+    unique = []
+    for c in conditions:
+        if c not in unique:
+            unique.append(c)
+    return f"{_subject(name)} puts existing code behind {_join_names(unique)}."
+
+
+def describe_return_changed(name, removed, added):
+    """The only code change is to return lines."""
+    if not removed or not added:
+        return None
+    if not all(re.match(r"^return\b", l) for l in removed + added):
+        return None
+    reason = f"{_subject(name)}'s return value changes"
+    starts = [i for i in _identifiers(added) if i not in _identifiers(removed)]
+    stops = [i for i in _identifiers(removed) if i not in _identifiers(added)]
+    if starts:
+        reason += f"; now uses {_join_names(starts)}"
+    if stops:
+        reason += f"; no longer uses {_join_names(stops)}"
+    return reason + "."
+
+
+def describe_added_locals(name, removed, added):
+    """Only new local variables were added."""
+    if removed or not added:
+        return None
+    parts = []
+    for line in added:
+        m = LOCAL_DECL_RE.match(line.rstrip(";"))
+        if not m:
+            return None
+        call = CALL_RE.match(m.group(2))
+        parts.append(f"{m.group(1)}, from {call.group(1)}()" if call else m.group(1))
+    return f"{_subject(name)} adds {'; '.join(parts)}."
+
+
+def describe_identifiers(name, removed, added):
+    """Fallback: which names the changed code starts and stops using."""
+    starts = [i for i in _identifiers(added) if i not in _identifiers(removed)]
+    stops = [i for i in _identifiers(removed) if i not in _identifiers(added)]
+    if not starts and not stops:
+        return None
+    where = f"Changes {name}" if name else "Changes code"
+    reason = where
+    if starts:
+        reason += f"; starts using {_join_names(starts)}"
+    if stops:
+        reason += f"; stops using {_join_names(stops)}"
+    return reason + "."
+
+
+CHANGE_DESCRIBERS = [
+    ("identifier_swap", describe_identifier_swap),
+    ("wrapped_in_condition", describe_wrapped_in_condition),
+    ("return_changed", describe_return_changed),
+    ("added_locals", describe_added_locals),
+    ("changed_identifiers", describe_identifiers),
+]
+
+
+def describe_change(hunk):
+    """A Look signal saying what a hunk no other rule matched does, from its text alone.
+
+    Each describer only answers when it accounts for every changed code line;
+    the first that answers wins. Comment lines are ignored throughout.
+    """
+    name = enclosing_definition(hunk)
+    removed, added = _code_lines(hunk.removed), _code_lines(hunk.added)
+    for rule, describer in CHANGE_DESCRIBERS:
+        reason = describer(name, removed, added)
+        if reason:
+            return Signal("look", reason, rule)
+    where = f"Changes {name}" if name else "Changes code"
+    return Signal("look", f"{where}; no rule describes the change.", "default")
 
 
 def detect_formatting_only(hunk):
@@ -299,8 +565,11 @@ def classify_hunk(file_diff, hunk, rules):
     imp = detect_import_only(hunk)
     if imp:
         signals.append(imp)
+    comment = detect_comment_only(hunk)
+    if comment:
+        signals.append(comment)
     if not signals:
-        signals.append(Signal("look", "No rule matched -- read to be safe.", "default"))
+        signals.append(describe_change(hunk))
     best = max(signals, key=lambda s: PILE_ORDER[s.pile])
     return best, signals
 
@@ -554,14 +823,22 @@ def render_rows(rows):
     return lines
 
 
-def _skim_line(skims):
+def _skim_header(skims):
     n = len(skims)
-    hunk_word = "hunk" if n == 1 else "hunks"
-    if not skims:
-        return f"SKIM: 0 {hunk_word}"
+    return f"SKIM: {n} {'hunk' if n == 1 else 'hunks'}"
+
+
+def _skim_categories(skims):
+    """(category, count) pairs in SKIM_CATEGORY_ORDER, empty categories left out."""
     cats = Counter(skim_category(i) for i in skims)
-    parts = [f"{cat} {cats[cat]}" for cat in SKIM_CATEGORY_ORDER if cats.get(cat)]
-    return f"SKIM: {n} {hunk_word} ({', '.join(parts)})"
+    return [(cat, cats[cat]) for cat in SKIM_CATEGORY_ORDER if cats.get(cat)]
+
+
+def _skim_lines(skims):
+    """The SKIM header, then one indented line per category with its count."""
+    pairs = _skim_categories(skims)
+    width = max((len(cat) for cat, _ in pairs), default=0)
+    return [_skim_header(skims)] + [f"  {cat.ljust(width)}  {count}" for cat, count in pairs]
 
 
 def _task_line(task):
@@ -604,7 +881,7 @@ def render_text(items, task=None):
 
     skims = [i for i in items if i["pile"] == "skim"]
     lines.append("")
-    lines.append(_skim_line(skims))
+    lines.extend(_skim_lines(skims))
     return "\n".join(lines)
 
 
@@ -637,7 +914,10 @@ def render_html(items, task=None):
         rows_html = f"<h2>Read in this order</h2><ol>{li}</ol>"
 
     skims = [i for i in items if i["pile"] == "skim"]
-    skim_text = _skim_line(skims)
+    skim_li = "".join(
+        f"<li>{html.escape(cat)} {count}</li>" for cat, count in _skim_categories(skims)
+    )
+    skim_html = f"<p>{html.escape(_skim_header(skims))}</p>" + (f"<ul>{skim_li}</ul>" if skim_li else "")
 
     return (
         "<!doctype html><html><head><meta charset=\"utf-8\">"
@@ -647,7 +927,7 @@ def render_html(items, task=None):
         f"<p>{html.escape(_task_line(task))}</p>"
         f"{groups_html}"
         f"{rows_html}"
-        f"<p>{html.escape(skim_text)}</p>"
+        f"{skim_html}"
         "</body></html>"
     )
 

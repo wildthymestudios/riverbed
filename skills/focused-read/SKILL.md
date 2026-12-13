@@ -30,17 +30,36 @@ matters.
    `Task:` line the script printed, above the `N files, M hunks.` line.
    This is the only part of the report you produce; everything else is the
    script's own output, unedited.
-   - Read the files well enough to list the distinct things the change
-     does — a short bullet list, not a line-by-line narration.
-   - Every bullet must name the file(s) or path(s) it refers to, so the
-     reviewer can check it against the diff themselves. No bullet without
-     a file reference.
-   - Mark anything that is not part of the stated task with
-     `(not part of the stated task)`. This is the one judgment call in
-     this skill: does this file or change belong to the task you were
-     given? When unsure, mark it anyway — over-flagging costs the reviewer
-     a few seconds; under-flagging costs them a bug they shipped without
-     knowing it was there.
+   The block has two parts, in this order:
+   ```
+   What this change does:
+   - <behaviour change that does the task>
+     - <file>
+     - <file>
+   - ...
+
+   Outside the stated task:
+   - <change that goes beyond the task>
+     - <file>
+   ```
+   - **For the task:** 1 to 4 bullets. One bullet per behaviour change,
+     covering every file involved in it. Don't write one bullet per file.
+     The script already lists the files below your block.
+   - **Outside the stated task:** one bullet per change that doesn't
+     belong to the task you were given. Omit the heading when there are
+     none. This is the one judgment call in this skill. When unsure, list
+     it anyway: over-flagging costs the reviewer a few seconds; under-flagging
+     costs them a bug they shipped without knowing it was there. These
+     bullets are never cut to save space.
+   - Under every bullet, list the file(s) it refers to as indented
+     sub-bullets, one file per line, so the reviewer can check it against
+     the diff. Use the full path as the script prints it. Keep the bullet
+     itself to one sentence with no file names in it.
+   - Don't write bullets for tests, docs or imports. They show up in the
+     script's output. The exception is when they go outside the task,
+     for example a test that was deleted or weakened.
+   - Describe what the code now does, not how. Helper names, test cases
+     and refactor mechanics stay out unless they are the change itself.
    - State only what you can see in the diff. Don't speculate about intent
      or quality, and don't say anything is safe, correct, or good.
 4. Show the human reviewer the rest of the script's output — everything

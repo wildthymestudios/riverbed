@@ -77,9 +77,13 @@ script's unedited output):
 Task: send reminders in batches
 
 What this change does:
-- Drops the no-user assertion and adds send_batch() for batch sending
-  (src/notify/client.py)
-- Exports send_batch from the package (src/notify/__init__.py)
+- Adds send_batch() for sending reminders in batches, exported from the package
+  - src/notify/client.py
+  - src/notify/__init__.py
+
+Outside the stated task:
+- Drops the assertion that a user is present
+  - src/notify/client.py
 
 3 files, 3 hunks.
 
@@ -87,7 +91,9 @@ READ IN THIS ORDER
   1. STOP  src/notify/client.py   assertions removed or changed; also adds send_batch() —
                                   lines 10-16
 
-SKIM: 2 hunks (imports 1, docs 1)
+SKIM: 2 hunks
+  imports  1
+  docs     1
 ```
 
 ## Requirements

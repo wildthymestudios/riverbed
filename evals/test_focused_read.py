@@ -200,6 +200,50 @@ def test_stop_file_also_notes_new_function():
     assert out.count("STOP") == 1
 
 
+THING_DIFF = (
+    "diff --git a/app/thing.py b/app/thing.py\n"
+    "index 1111111..2222222 100644\n"
+    "--- a/app/thing.py\n"
+    "+++ b/app/thing.py\n"
+    "@@ -1,3 +1,9 @@\n"
+    " class Thing:\n"
+    "+    def alpha(self):\n"
+    "+        return 1\n"
+    "+\n"
+    "+    def beta(self):\n"
+    "+        return 2\n"
+    "+\n"
+    "     def run(self):\n"
+    "         return self.old_call()\n"
+    "@@ -20,3 +26,3 @@ class Widget:\n"
+    "     def render(self):\n"
+    "-        return Draw(self.a)\n"
+    "+        return Paint(self.a)\n"
+)
+
+
+def test_grouped_row_keeps_every_new_function_name():
+    out = " ".join(focused_read.render_text(triage_diff(THING_DIFF), "add alpha and beta").split())
+    assert "new functions alpha() and beta() added" in out
+
+
+def test_grouped_row_keeps_describer_reason_case():
+    out = " ".join(focused_read.render_text(triage_diff(THING_DIFF), "add alpha and beta").split())
+    assert "render now calls Paint instead of Draw" in out
+    assert "paint instead of draw" not in out
+
+
+def test_stop_file_also_notes_several_new_functions():
+    diff_text = THING_DIFF + (
+        "@@ -40,2 +46,2 @@\n"
+        " def helper():\n"
+        "-    assert x == 1\n"
+        "+    assert x == 2\n"
+    )
+    out = " ".join(focused_read.render_text(triage_diff(diff_text), "add alpha and beta").split())
+    assert "assertions removed or changed; also adds alpha() and beta()" in out
+
+
 def test_split_suggestion_fires_on_large_multi_area_diff():
     parts = []
     for i in range(1, 9):
@@ -686,7 +730,13 @@ def test_skim_category_counts():
     )
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "cleanup")
-    assert "SKIM: 4 hunks (imports 1, lockfile 1, docs 1, renames 1)" in out
+    assert out.endswith(
+        "SKIM: 4 hunks\n"
+        "  imports   1\n"
+        "  lockfile  1\n"
+        "  docs      1\n"
+        "  renames   1"
+    )
 
     json_obj = focused_read.to_json_obj(items, "cleanup")
     assert json_obj["skim_categories"] == {"imports": 1, "lockfile": 1, "docs": 1, "renames": 1}
@@ -701,3 +751,139 @@ def test_json_output_keeps_existing_keys_and_adds_new_ones():
     assert obj["task"] == "fix login"
     assert obj["summary"]["stop"] == 1
     assert all("_hunk" not in item for item in obj["items"])
+
+
+def _one_hunk(path, body, header_context=""):
+    return (
+        f"diff --git a/{path} b/{path}\n"
+        f"--- a/{path}\n"
+        f"+++ b/{path}\n"
+        f"@@ -10,5 +10,5 @@ {header_context}\n"
+        + "".join(f"{line}\n" for line in body)
+    )
+
+
+def test_comment_only_hunk_is_skim():
+    diff = _one_hunk("src/a.ts", [" /**", "- * Old wording.", "+ * New wording.", " */", " export function f() {"])
+    items = triage_diff(diff)
+    assert items[0]["pile"] == "skim"
+    assert items[0]["rule"] == "comment_only"
+    assert focused_read.skim_category(items[0]) == "comments"
+
+
+def test_directive_comment_is_not_comment_only():
+    diff = _one_hunk("src/a.ts", [" x();", "-// eslint-disable-next-line no-eval", " eval(s);"])
+    items = triage_diff(diff)
+    assert items[0]["pile"] == "look"
+    assert items[0]["rule"] != "comment_only"
+
+
+def test_commenting_out_code_is_not_comment_only():
+    diff = _one_hunk("src/a.py", ["-    check_auth(user)", "+    # check_auth(user)"])
+    items = triage_diff(diff)
+    assert items[0]["rule"] != "comment_only"
+
+
+def test_new_exported_function_is_named():
+    diff = _one_hunk("src/a.tsx", [" ", "+export function Provider({ children }) {", "+  return children;", "+}"])
+    items = triage_diff(diff)
+    assert items[0]["reason"] == "New function Provider() added."
+
+
+def test_default_reason_names_enclosing_function_from_context():
+    diff = _one_hunk(
+        "src/a.tsx",
+        [" function NextSteps({ id }) {", "-  total = a + b;", "+  total = a - b;"],
+        header_context="function SomethingAbove() {",
+    )
+    items = triage_diff(diff)
+    assert items[0]["reason"] == "Changes NextSteps; no rule describes the change."
+
+
+def test_default_reason_falls_back_to_git_header_context():
+    diff = _one_hunk("src/a.tsx", ["   <div>", "-  {a + b}", "+  {a - b}", "   </div>"], header_context="function NextSteps({ id }) {")
+    items = triage_diff(diff)
+    assert items[0]["reason"] == "Changes NextSteps; no rule describes the change."
+
+
+def test_default_reason_names_changed_top_level_const():
+    diff = _one_hunk("src/route.ts", [" const fail = () => 1;", "-export const POST = a(handler, 1 + 2);", "+export const POST = a(handler, 1 - 2);"])
+    items = triage_diff(diff)
+    assert items[0]["reason"] == "Changes POST; no rule describes the change."
+
+
+def test_default_reason_without_any_definition():
+    diff = _one_hunk("src/a.tsx", ["   <div>", "-  {a + b}", "+  {a - b}", "   </div>"])
+    items = triage_diff(diff)
+    assert items[0]["reason"] == "Changes code; no rule describes the change."
+
+
+def test_identifier_swap_is_described():
+    diff = _one_hunk("src/route.ts", [" const fail = () => 1;", "-export const POST = a(b(handler));", "+export const POST = c(b(handler));"])
+    assert triage_diff(diff)[0]["reason"] == "POST now calls c instead of a."
+
+
+def test_two_token_change_is_not_a_swap():
+    diff = _one_hunk("src/route.ts", ["-export const POST = a(handler, 1);", "+export const POST = c(handler, 2);"])
+    item = triage_diff(diff)[0]
+    assert item["rule"] != "identifier_swap"
+
+
+def test_wrapped_in_jsx_condition_is_described():
+    diff = _one_hunk(
+        "src/a.tsx",
+        [
+            " function NextSteps() {",
+            "-  <button>",
+            "-  Go",
+            "-  </button>",
+            "+  {enabled && (",
+            "+    <button>",
+            "+    Go",
+            "+    </button>",
+            "+  )}",
+            "-  <div id=\"p\">{open && <Panel />}</div>",
+            "+  {enabled && <div id=\"p\">{open && <Panel />}</div>}",
+        ],
+    )
+    item = triage_diff(diff)[0]
+    assert item["rule"] == "wrapped_in_condition"
+    assert item["reason"] == "NextSteps puts existing code behind enabled."
+
+
+def test_wrapped_in_python_if_is_described():
+    diff = _one_hunk("src/a.py", [" def send(user):", "-    deliver(user)", "+    if user.active:", "+        deliver(user)"])
+    item = triage_diff(diff)[0]
+    assert item["reason"] == "send puts existing code behind user.active."
+
+
+def test_wrap_plus_extra_code_is_not_called_a_wrap():
+    diff = _one_hunk("src/a.py", [" def send(user):", "-    deliver(user)", "+    if user.active:", "+        deliver(user)", "+    log(user)"])
+    item = triage_diff(diff)[0]
+    assert item["rule"] != "wrapped_in_condition"
+
+
+def test_return_change_is_described_without_jsx_attribute_names():
+    diff = _one_hunk(
+        "src/layout.tsx",
+        [" export default function Layout({ children }) {", "-  return children", "+  return <Provider enabled={isOn()}>{children}</Provider>"],
+    )
+    item = triage_diff(diff)[0]
+    assert item["reason"] == "Layout's return value changes; now uses Provider and isOn."
+
+
+def test_added_local_is_described():
+    diff = _one_hunk("src/a.tsx", [" function NextSteps() {", "+  const enabled = useFlag();", "   const [open, setOpen] = useState(false);"])
+    assert triage_diff(diff)[0]["reason"] == "NextSteps adds enabled, from useFlag()."
+
+
+def test_fallback_lists_names_started_and_stopped():
+    diff = _one_hunk("src/a.py", [" def total(items):", "-    return sum(items)", "+    s = 0", "+    for i in items:", "+        s += price(i)", "+    return s"])
+    item = triage_diff(diff)[0]
+    assert item["rule"] == "changed_identifiers"
+    assert item["reason"] == "Changes total; starts using s, i and price; stops using sum."
+
+
+def test_every_new_function_in_a_hunk_is_named():
+    diff = _one_hunk("src/a.ts", [" ", "+function a() {}", "+export function b() {}", "+export const c = () => 1;"])
+    assert triage_diff(diff)[0]["reason"] == "New functions a(), b() and c() added."

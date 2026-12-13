@@ -93,6 +93,8 @@ class Signal:
     pile: str
     reason: str
     rule: str
+    # Every name the reason is about, uncapped (the reason text may say "and N more").
+    names: list = field(default_factory=list)
 
 
 @dataclass
@@ -262,7 +264,7 @@ def detect_new_function(hunk):
     if names:
         listed = _join_names([f"{n}()" for n in names])
         noun = "function" if len(names) == 1 else "functions"
-        return Signal("look", f"New {noun} {listed} added.", "new_function")
+        return Signal("look", f"New {noun} {listed} added.", "new_function", names)
     for line in hunk.added:
         for pat in NEW_FUNCTION_FALLBACK_RES:
             if pat.match(line):
@@ -494,6 +496,9 @@ def describe_identifiers(name, removed, added):
     if not starts and not stops:
         return None
     where = f"Changes {name}" if name else "Changes code"
+    if len(starts) + len(stops) > MAX_LISTED_IDENTIFIERS:
+        # That many new names is prose (JSX text, prompt strings), not code.
+        return f"{where}." if name else None
     reason = where
     if starts:
         reason += f"; starts using {_join_names(starts)}"
@@ -501,6 +506,11 @@ def describe_identifiers(name, removed, added):
         reason += f"; stops using {_join_names(stops)}"
     return reason + "."
 
+
+MAX_LISTED_IDENTIFIERS = 6
+
+# Files whose lines are data, not code: the describers would read values as names.
+DATA_FILE_RE = re.compile(r"\.(json|ya?ml|toml|csv|tsv|xml|ini|lock|snap|svg)$", re.IGNORECASE)
 
 CHANGE_DESCRIBERS = [
     ("identifier_swap", describe_identifier_swap),
@@ -514,12 +524,15 @@ CHANGE_DESCRIBERS = [
 DESCRIBER_RULES = frozenset(rule for rule, _ in CHANGE_DESCRIBERS)
 
 
-def describe_change(hunk):
+def describe_change(hunk, path=""):
     """A Look signal saying what a hunk no other rule matched does, from its text alone.
 
     Each describer only answers when it accounts for every changed code line;
-    the first that answers wins. Comment lines are ignored throughout.
+    the first that answers wins. Comment lines are ignored throughout. Data
+    files (JSON, YAML, ...) get no description.
     """
+    if DATA_FILE_RE.search(path):
+        return Signal("look", "Data changed.", "default")
     name = enclosing_definition(hunk)
     removed, added = _code_lines(hunk.removed), _code_lines(hunk.added)
     for rule, describer in CHANGE_DESCRIBERS:
@@ -572,7 +585,7 @@ def classify_hunk(file_diff, hunk, rules):
     if comment:
         signals.append(comment)
     if not signals:
-        signals.append(describe_change(hunk))
+        signals.append(describe_change(hunk, file_diff.path))
     best = max(signals, key=lambda s: PILE_ORDER[s.pile])
     return best, signals
 
@@ -804,32 +817,84 @@ def _canonical_phrase(item, file_status):
     return reason[0].lower() + reason[1:]
 
 
-def _find_new_function_name(file_items):
-    for it in sorted(file_items, key=_item_start):
+# "Changes NAME; ..." or "Changes NAME." from describe_identifiers / the default.
+CHANGES_NAME_RE = re.compile(r"^Changes (?!code\b)([\w$.]+)[;.]")
+SPECIFIC_DESCRIBER_RULES = frozenset({"identifier_swap", "wrapped_in_condition", "return_changed", "added_locals"})
+NAMES_PER_PHRASE = 3
+
+
+def _new_function_names(items):
+    names = []
+    for it in sorted(items, key=_item_start):
         for sig in it.get("signals", []):
-            if sig["rule"] == "new_function":
-                m = NEW_FUNCTION_REASON_RE.match(sig["reason"])
-                if m:
-                    return m.group(2)
-    return None
+            if sig["rule"] != "new_function":
+                continue
+            for name in sig.get("names", []):
+                if name not in names:
+                    names.append(name)
+    return names
+
+
+def _is_test_path(path):
+    return bool(re.search(r"(^|/)(test_[^/]*\.py|[^/]*_test\.py|[^/]*\.(test|spec)\.[jt]sx?|__tests__/[^/]*)$", path))
 
 
 def _file_group_reason(file_items, file_status):
-    """One pile and one reason phrase for every hunk in a file: the file is
-    STOP if any hunk is STOP, repeated identical reasons collapse into one,
-    and a file with no specific signal falls back to a bare hunk count (or
-    nothing at all for a single unclassified hunk) -- never filler text.
+    """One pile and one short reason for every hunk in a file.
+
+    The file is STOP if any hunk is STOP. The reason has at most one phrase of
+    each kind, in this order: rule phrases (assertions removed, new dependency,
+    ...), specific describer phrases (identifier swapped, wrapped in a
+    condition, ...), new functions, the functions or constants changed, new
+    tests. Names are merged across hunks and capped. A test file's helper
+    functions are not listed; "new tests" covers them. A file with nothing to
+    say falls back to a hunk count, or to nothing for a single hunk.
     """
     stop_items = [i for i in file_items if i["pile"] == "stop"]
     look_items = [i for i in file_items if i["pile"] == "look"]
     file_pile = "stop" if stop_items else "look"
     primary_items = stop_items if file_pile == "stop" else look_items
+    path = file_items[0]["file"]
+    is_test = _is_test_path(path)
 
-    phrases = []
+    rule_phrases, specific, changed, new_tests = [], [], [], False
     for it in sorted(primary_items, key=_item_start):
-        phrase = _canonical_phrase(it, file_status)
-        if phrase and phrase not in phrases:
-            phrases.append(phrase)
+        rule = it["rule"]
+        if rule == "new_test_function":
+            new_tests = True
+        elif rule == "new_function":
+            continue
+        elif rule in SPECIFIC_DESCRIBER_RULES:
+            phrase = it["reason"].rstrip(".")
+            if phrase not in specific:
+                specific.append(phrase)
+        elif rule in DESCRIBER_RULES or rule == "default":
+            m = CHANGES_NAME_RE.match(it["reason"])
+            if m and m.group(1) not in changed:
+                changed.append(m.group(1))
+        else:
+            phrase = _canonical_phrase(it, file_status)
+            if phrase and phrase not in rule_phrases:
+                rule_phrases.append(phrase)
+    if file_pile == "look":
+        new_tests = new_tests or any(i["rule"] == "new_test_function" for i in look_items)
+
+    phrases = list(rule_phrases) + specific
+    new_names = [] if is_test else _new_function_names(file_items)
+    if file_status == "added":
+        if new_names:
+            phrases.append("new file, new functions")
+        elif not phrases and not new_tests:
+            phrases.append("new file")
+    elif new_names:
+        noun = "function" if len(new_names) == 1 else "functions"
+        listed = _join_names([f"{n}()" for n in new_names], limit=NAMES_PER_PHRASE)
+        phrases.append(f"{'also adds' if file_pile == 'stop' else 'new ' + noun} {listed}" + ("" if file_pile == "stop" else " added"))
+    changed = [n for n in changed if n not in new_names]
+    if changed and file_status != "added":
+        phrases.append(f"changes {_join_names(changed, limit=NAMES_PER_PHRASE)}")
+    if new_tests and "new tests" not in phrases:
+        phrases.append("new tests")
 
     if phrases:
         reason_text = "; ".join(phrases)
@@ -837,13 +902,6 @@ def _file_group_reason(file_items, file_status):
         reason_text = f"{len(file_items)} hunks"
     else:
         reason_text = None
-
-    if file_pile == "stop":
-        extra_name = _find_new_function_name(file_items)
-        if extra_name:
-            clause = f"also adds {extra_name}"
-            reason_text = f"{reason_text}; {clause}" if reason_text else clause
-
     return file_pile, reason_text
 
 

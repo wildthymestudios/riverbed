@@ -887,3 +887,57 @@ def test_fallback_lists_names_started_and_stopped():
 def test_every_new_function_in_a_hunk_is_named():
     diff = _one_hunk("src/a.ts", [" ", "+function a() {}", "+export function b() {}", "+export const c = () => 1;"])
     assert triage_diff(diff)[0]["reason"] == "New functions a(), b() and c() added."
+
+
+def _hunk_at(start, body, header_context=""):
+    return f"@@ -{start},5 +{start},5 @@ {header_context}\n" + "".join(f"{line}\n" for line in body)
+
+
+def _file(path, *hunks, new=False):
+    head = f"diff --git a/{path} b/{path}\n" + ("new file mode 100644\n" if new else "")
+    return head + f"--- a/{path}\n+++ b/{path}\n" + "".join(hunks)
+
+
+def _row(diff_text):
+    rows = focused_read.build_rows(triage_diff(diff_text))
+    return " ".join(rows[0]["reason_lines"])
+
+
+def test_grouped_row_merges_changed_names_across_hunks():
+    diff = _file(
+        "src/a.ts",
+        _hunk_at(10, [" function alpha() {", "-  x(a);", "+  x(a, extra);"]),
+        _hunk_at(40, [" function beta() {", "-  y(b);", "+  y(b, more);"]),
+        _hunk_at(80, [" function alpha2() {", "-  z(c);", "+  z(c, again);"]),
+        _hunk_at(120, [" function gamma() {", "-  w(d);", "+  w(d, still);"]),
+    )
+    assert _row(diff) == "changes alpha, beta, alpha2 and 1 more — lines 10, 40, 80, 120"
+
+
+def test_grouped_row_caps_new_function_names():
+    body = [" "] + [f"+function f{i}() {{}}" for i in range(6)]
+    diff = _file("src/a.ts", _hunk_at(10, body))
+    assert _row(diff).startswith("new functions f0(), f1(), f2() and 3 more added")
+
+
+def test_test_file_helpers_are_not_listed():
+    diff = _file(
+        "src/a.test.ts",
+        _hunk_at(10, [" ", "+function helper() {}", "+it('works', () => {", "+  expect(helper()).toBe(1);", "+});"]),
+    )
+    assert _row(diff) == "new tests — lines 10-14"
+
+
+def test_prose_is_not_listed_as_names():
+    words = "Shown to the visitor with a note that says the report was flagged for review"
+    diff = _file("src/page.tsx", _hunk_at(10, [" export function Page() {", "-  <p>Old</p>", f"+  <p>{words}</p>"]))
+    item = triage_diff(diff)[0]
+    assert item["reason"] == "Changes Page."
+    assert _row(diff) == "changes Page — lines 10-14"
+
+
+def test_data_file_gets_no_description():
+    diff = _file("cases/x.json", _hunk_at(1, ["+{", '+  "name": "Red Star Cafe",', '+  "text": "A customer searching"', "+}"]), new=True)
+    item = triage_diff(diff)[0]
+    assert "starts using" not in item["reason"]
+    assert _row(diff) == "new file — lines 1-5"

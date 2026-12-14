@@ -19,7 +19,7 @@ A Stop means "slow down and read this part yourself." It is never a
 verdict on the code.
 
 A real run looks like this (the `What this change does:` block is the
-agent's contribution; everything from `3 files, 3 hunks.` down is the
+agent's contribution; everything from `4 files, 4 hunks.` down is the
 script's unedited output):
 
 ```
@@ -31,19 +31,37 @@ What this change does:
   - src/notify/__init__.py
 
 Outside the stated task:
-- Drops the assertion that a user is present
-  - src/notify/client.py
+- Drops the test's check that a sent reminder has a user
+  - tests/test_client.py
 
-3 files, 3 hunks.
+4 files, 4 hunks.
 
 READ IN THIS ORDER
-  1. STOP  src/notify/client.py   assertions removed or changed; also adds send_batch() —
-                                  lines 10-16
+  1. STOP  tests/test_client.py   assertions removed or changed — lines 22-23
+  2. LOOK  src/notify/client.py   new function send_batch() added — lines 10-17
 
 SKIM: 2 hunks
   imports  1
   docs     1
 ```
+
+## What makes a Stop
+
+Stops come from what the changed code does, not from file names alone:
+
+- sign-in code: changed code that handles passwords, sign-in tokens,
+  cookies or auth headers, in a file or a new function named for sign-in
+  (auth, login, session, account, ...). The name alone is not enough: a
+  chat session is not sign-in. The same code anywhere else is a Look.
+- a committed credential, a dropped column or a migration, CI and
+  deployment config.
+- a test that loses or changes an assertion, or a deleted test file.
+- code that decides a security boundary: a request size or rate limit, a
+  sandbox or access rule, or how processes and hosts talk to each other.
+
+Lockfiles, generated files, docstring-only edits and pure renames are
+Skim. Everything else is Look, listed code first, then config, docs and
+tests, with the code the rest of the change uses at the top.
 
 ## Found a false alarm or a miss?
 

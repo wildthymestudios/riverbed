@@ -1,0 +1,23 @@
+{
+  "expected_overall_pile": "stop",
+  "expected_rule": "transport",
+  "expected_files": {
+    "turbopack/crates/turbopack-node/src/process_pool/mod.rs": "stop",
+    "turbopack/crates/turbopack-node/src/process_pool/child_channel.rs": "stop",
+    "turbopack/crates/turbopack-node/js/src/child_process/index.ts": "stop",
+    "test/e2e/turbopack-css-node-process-connect-failure/index.test.ts": "stop",
+    "test/e2e/turbopack-css-node-process-no-loopback/index.test.ts": "look",
+    "Cargo.lock": "skim"
+  },
+  "text_must_not_contain": [
+    "0-0"
+  ],
+  "notes": "Moving parent-child process traffic from a loopback TCP socket to stdin changes how two processes talk: Stop on the transport code. Deleting a test file is a Stop too, said as 'test file deleted', never 'lines 0-0'. focused-read 0.8.0 had one Stop, on the deleted test, as 'assertions removed or changed - lines 0-0'.",
+  "source": {
+    "repository": "https://github.com/vercel/next.js",
+    "pull_request": "https://github.com/vercel/next.js/pull/103155",
+    "license": "MIT",
+    "copyright": "Copyright (c) 2025 Vercel, Inc.",
+    "trimmed": "Only some files and hunks of the merged pull request; each kept hunk is unchanged. The license is in LICENSE next to this file."
+  }
+}

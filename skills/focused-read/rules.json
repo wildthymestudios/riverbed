@@ -1,20 +1,17 @@
 {
-  "_comment": "focused-read's rules, in the same sections and order as focused_read.py. Every rule has a name, the pile it puts a hunk in, the reason the reviewer sees, and why it belongs in that pile. A rule with path matches the file's path, and one with content matches the hunk's changed lines; any other rule is read by the detector of the same name in focused_read.py. When several path rules match one file, the first in precedence wins; content rules report in precedence order.",
+  "_comment": "focused-read's rules, in the same sections and order as focused_read.py. Every rule has a name and a one-line why. A rule that gives one result has a pile and a reason; one that gives several lists them under outcomes, each named as it appears in a report's rule field. A rule with path matches the file's path, and one with content matches the hunk's changed lines; the detector in that rule's section of focused_read.py reads the rest. When several path rules match one file, the first in precedence wins; content rules report in precedence order. Words and pairs match the words of a name split on camelCase, snake_case and kebab-case, so accessToken is access + token.",
   "precedence": [
     "secrets_file",
-    "ci_config",
-    "infra_config",
+    "deploy_config",
     "migration",
-    "auth_module",
     "payments_module",
     "dependency_manifest",
     "lockfile",
-    "generated_path",
+    "generated",
     "docs",
-    "test_file",
+    "tests",
     "delete_data",
-    "broad_except",
-    "auth_content"
+    "broad_except"
   ],
   "secrets": {
     "about": "A credential in a diff is leaked the moment it is pushed: always Stop.",
@@ -35,67 +32,19 @@
         "config_file_pattern": "(?i)\\.(ya?ml|json|toml|ini|cfg|conf|properties|sh|bash|zsh)$|(^|/)\\.env(\\..+)?$|\\.env$",
         "min_value_length": 8,
         "known_prefixes": [
-          {
-            "label": "sk-ant-",
-            "pattern": "sk-ant-[A-Za-z0-9_\\-]*",
-            "real_min_length": 40
-          },
-          {
-            "label": "sk-",
-            "pattern": "sk-(?!ant-)[A-Za-z0-9_\\-]{17,}",
-            "real_min_length": 20
-          },
-          {
-            "label": "sk_live_",
-            "pattern": "[sr]k_live_[A-Za-z0-9]*",
-            "real_min_length": 20
-          },
-          {
-            "label": "ghp_",
-            "pattern": "ghp_[A-Za-z0-9]*",
-            "real_min_length": 30
-          },
-          {
-            "label": "gho_",
-            "pattern": "gho_[A-Za-z0-9]*",
-            "real_min_length": 30
-          },
-          {
-            "label": "github_pat_",
-            "pattern": "github_pat_[A-Za-z0-9_]*",
-            "real_min_length": 40
-          },
-          {
-            "label": "AKIA",
-            "pattern": "AKIA[0-9A-Z]{16}",
-            "real_min_length": 20
-          },
-          {
-            "label": "xoxb-",
-            "pattern": "xoxb-[A-Za-z0-9\\-]*",
-            "real_min_length": 30
-          },
-          {
-            "label": "xoxp-",
-            "pattern": "xoxp-[A-Za-z0-9\\-]*",
-            "real_min_length": 30
-          },
-          {
-            "label": "private key",
-            "pattern": "-----BEGIN [A-Z ]*PRIVATE KEY-----",
-            "real_min_length": 0
-          }
+          {"label": "sk-ant-", "pattern": "sk-ant-[A-Za-z0-9_\\-]*", "real_min_length": 40},
+          {"label": "sk-", "pattern": "sk-(?!ant-)[A-Za-z0-9_\\-]{17,}", "real_min_length": 20},
+          {"label": "sk_live_", "pattern": "[sr]k_live_[A-Za-z0-9]*", "real_min_length": 20},
+          {"label": "ghp_", "pattern": "ghp_[A-Za-z0-9]*", "real_min_length": 30},
+          {"label": "gho_", "pattern": "gho_[A-Za-z0-9]*", "real_min_length": 30},
+          {"label": "github_pat_", "pattern": "github_pat_[A-Za-z0-9_]*", "real_min_length": 40},
+          {"label": "AKIA", "pattern": "AKIA[0-9A-Z]{16}", "real_min_length": 20},
+          {"label": "xoxb-", "pattern": "xoxb-[A-Za-z0-9\\-]*", "real_min_length": 30},
+          {"label": "xoxp-", "pattern": "xoxp-[A-Za-z0-9\\-]*", "real_min_length": 30},
+          {"label": "private key", "pattern": "-----BEGIN [A-Z ]*PRIVATE KEY-----", "real_min_length": 0}
         ],
-        "fake_markers": [
-          "test",
-          "fake",
-          "dummy",
-          "example",
-          "placeholder",
-          "minted",
-          "xxx"
-        ],
-        "_comment": "Read by detect_secret in focused_read.py. A named value is a credential only when it is a quoted string literal, or unquoted in a config/data file. Known key prefixes count anywhere. Values with a fake marker, or far shorter than a real key of their prefix, go to Look."
+        "fake_markers": ["test", "fake", "dummy", "example", "placeholder", "minted", "xxx"],
+        "_comment": "A named value is a credential only when it is a quoted string literal, or unquoted in a config/data file. Known key prefixes count anywhere. Values with a fake marker, or far shorter than a real key of their prefix, go to Look."
       }
     ]
   },
@@ -103,43 +52,39 @@
     "about": "Sign-in code decides who gets in. A mistake there locks people out or lets the wrong people in.",
     "rules": [
       {
-        "name": "auth_module",
-        "pile": "stop",
-        "reason": "Sign-in module.",
-        "why": "A file named for sign-in holds sign-in code.",
-        "path": "(^|/)[^/]*(?i:auth|login|session|identity|credential|permission)[^/]*\\.(py|js|jsx|ts|tsx|go|rb|java)$"
-      },
-      {
-        "name": "auth_definition",
-        "pile": "stop",
-        "reason": "Sign-in code.",
-        "why": "A new function, class or type named for sign-in is new sign-in code.",
-        "words": [
-          "auth",
-          "authn",
-          "authz",
-          "oauth",
-          "login",
-          "session",
-          "sessions",
-          "identity",
-          "credential",
-          "credentials",
-          "permission",
-          "permissions",
-          "authenticate",
-          "authentication"
+        "name": "sign_in",
+        "why": "What the code handles decides sign-in, not what the file is called: a chat session is not a login session.",
+        "outcomes": {
+          "auth_definition": ["stop", "Sign-in code."],
+          "auth_module": ["stop", "Sign-in module."],
+          "auth_content": ["look", "Touches sign-in."]
+        },
+        "_comment": "Changed code that handles credentials (content_words and content_pairs, in names or in one-word strings such as a header name) is worth a Look in any code file outside docs and examples. It is a Stop when product code also names sign-in: a new definition or the file named with a name_words or ambiguous word (auth_definition, then auth_module). A name with no credential content is nothing. Pairs here need their words next to each other, in order.",
+        "name_words": [
+          "auth", "authn", "authz", "oauth", "reauth", "login", "logout", "signin", "signout", "signon",
+          "sso", "password", "passwd", "credential", "credentials", "authenticate", "authentication",
+          "authenticator", "authorize", "authorization", "jwt", "oidc", "saml",
+          "session", "sessions", "identity", "identities", "account", "accounts"
+        ],
+        "name_pairs": [[["sign", "log"], ["in", "out", "on"]]],
+        "content_words": [
+          "password", "passwd", "passphrase", "credential", "credentials", "login", "logout", "signin",
+          "signout", "oauth", "auth", "authn", "authz", "reauth", "authenticate", "authenticated",
+          "authentication", "authorize", "authorized", "unauthorized", "authorization", "bearer", "cookie",
+          "cookies", "jwt", "oidc", "saml", "sso", "csrf", "xsrf", "apikey"
+        ],
+        "content_pairs": [
+          [["api"], ["key", "keys"]],
+          [
+            [
+              "access", "refresh", "id", "identity", "session", "auth", "bearer", "csrf", "xsrf", "api", "oauth",
+              "jwt", "login", "security"
+            ],
+            ["token", "tokens"]
+          ],
+          [["sign", "log"], ["in", "out"]],
+          [["set"], ["cookie"]]
         ]
-      },
-      {
-        "name": "auth_content",
-        "pile": "look",
-        "reason": "Touches sign-in.",
-        "why": "Auth headers, OIDC and API keys in code are close to sign-in; worth a Look, not a Stop.",
-        "content": "(?i)oidc|federation|authorization|bearer|api[_-]?key",
-        "target": "both",
-        "exclude_path": "(?i)\\.(md|rst|txt|json|ya?ml|toml|lock|ini|cfg|conf|properties|xml|csv|tsv|env)$|(^|/)\\.env(\\..+)?$",
-        "code_only": true
       }
     ]
   },
@@ -170,29 +115,80 @@
       }
     ]
   },
+  "limits_and_protections": {
+    "about": "Code that decides a security boundary: how much a caller may send, what a sandboxed or less trusted caller may reach, and how processes and hosts talk to each other. Product code only. Timeouts are left out: a timeout change is too often unrelated to security to stop on.",
+    "decision_pattern": "(^|[^\\w$.])(if|elif|while|unless|when|match|case|assert|raise|throw|return)\\b|&&|\\|\\||\\s\\?\\s|[!=]==?|\\s[<>]=?\\s|\\.(some|every|includes|has|contains|startsWith|endsWith)\\(|\\bnot\\s|\\bis\\s|\\bin\\s|[:=]\\s*-?\\d",
+    "rules": [
+      {
+        "name": "request_limits",
+        "pile": "stop",
+        "reason": "Request limits.",
+        "why": "A limit on request size, rate or connections is what keeps one caller from exhausting a server.",
+        "needs_decision": true,
+        "words": ["quota", "throttle", "throttling", "ratelimit", "ratelimiter"],
+        "pairs": [
+          [
+            ["max", "maximum", "limit", "limits", "limiter", "quota"],
+            ["body", "payload", "upload", "uploads", "request", "requests", "rate", "connections", "concurrency"]
+          ]
+        ]
+      },
+      {
+        "name": "access_rules",
+        "pile": "stop",
+        "reason": "Sandbox or access rules.",
+        "why": "Sandbox, permission and allow/deny rules decide what code or a caller may reach.",
+        "needs_decision": true,
+        "words": [
+          "permission", "permissions", "allowlist", "denylist", "blocklist", "whitelist", "blacklist", "acl",
+          "acls", "privilege", "privileges", "chroot", "seccomp", "csp", "cors"
+        ],
+        "pairs": [
+          [
+            ["sandbox", "sandboxed", "sandboxing"],
+            [
+              "policy", "policies", "config", "path", "paths", "rule", "rules", "deny", "denied", "denial",
+              "allow", "allowed", "grant", "grants", "escape", "permissions"
+            ]
+          ],
+          [
+            ["denied", "deny", "denial", "allowed", "allow", "grant", "granted", "blocked"],
+            [
+              "path", "paths", "dir", "dirs", "directory", "directories", "root", "roots", "origin", "origins",
+              "host", "hosts", "domain", "domains", "url", "urls"
+            ]
+          ]
+        ]
+      },
+      {
+        "name": "transport",
+        "pile": "stop",
+        "reason": "Process or network transport.",
+        "why": "Changing how processes or hosts connect changes who can reach them and what can be read on the way.",
+        "needs_decision": false,
+        "words": ["tcp", "udp", "socket", "sockets", "loopback", "ipc", "tls", "ssl", "mtls"],
+        "pairs": [],
+        "unless_words": ["web", "websocket", "websockets"]
+      }
+    ]
+  },
   "tests": {
     "about": "A weakened test hides bugs; a new test is worth reading; other test edits are routine.",
     "rules": [
       {
-        "name": "removed_assertion",
-        "pile": "stop",
-        "reason": "An assertion was removed or changed.",
-        "why": "A test that asserts less can pass while the code is wrong.",
-        "pattern": "^\\s*assert\\b|assert\\s*\\(|assert\\.\\w|self\\.assert\\w+\\(|expect\\s*\\(|\\.toBe\\b|\\.toEqual\\b|\\.toThrow\\b|\\.toHaveLength\\b|\\.toHaveBeen\\w*|\\.not\\.|\\.toMatch\\b|\\.toContain\\b|\\.resolves\\b|\\.rejects\\b"
-      },
-      {
-        "name": "test_function",
-        "pile": "stop when deleted, look when added",
-        "reason": "A test function was deleted. / New test functions added.",
-        "why": "A deleted test is lost coverage; a new one shows what the change claims to do.",
-        "pattern": "^\\s*(def test_\\w+|it\\(|test\\(|func Test\\w+)"
-      },
-      {
-        "name": "test_file",
+        "name": "tests",
         "pile": "skim",
         "reason": "Test file.",
-        "why": "Other test edits follow the code they test.",
-        "path": "(^|/)(test_.*\\.py|.*_test\\.py|.*\\.test\\.[jt]sx?|.*\\.spec\\.[jt]sx?)$"
+        "why": "A test that asserts less or is deleted can pass while the code is wrong; a new one shows what the change claims; other test edits follow the code.",
+        "path": "(^|/)(tests?|__tests__|specs?|testing)/|(^|/|[._-])(?i:tests?|specs?)[._-][^/]*$|[a-z0-9](Tests?|Spec)[._-][^/]*$",
+        "outcomes": {
+          "removed_assertion": ["stop", "An assertion was removed or changed."],
+          "removed_test_function": ["stop", "A test function was deleted."],
+          "deleted_test_file": ["stop", "Test file deleted."],
+          "new_test_function": ["look", "New test functions added."]
+        },
+        "function_pattern": "^\\s*(def test_\\w+|(async\\s+)?fn test_\\w+|#\\[([\\w:]+::)?test\\]|it\\(|test\\(|describe\\(|func Test\\w+|@Test\\b)",
+        "assert_pattern": "^\\s*assert\\b|assert\\s*\\(|assert\\.\\w|self\\.assert\\w+\\(|expect\\s*\\(|\\.toBe\\b|\\.toEqual\\b|\\.toThrow\\b|\\.toHaveLength\\b|\\.toHaveBeen\\w*|\\.not\\.|\\.toMatch\\b|\\.toContain\\b|\\.resolves\\b|\\.rejects\\b"
       }
     ]
   },
@@ -200,18 +196,11 @@
     "about": "Build, deploy and dependency changes reach every environment at once.",
     "rules": [
       {
-        "name": "ci_config",
+        "name": "deploy_config",
         "pile": "stop",
-        "reason": "CI workflow configuration.",
-        "why": "CI workflows run with the repository's secrets.",
-        "path": "(^|/)\\.github/workflows/.*\\.ya?ml$"
-      },
-      {
-        "name": "infra_config",
-        "pile": "stop",
-        "reason": "Deployment/infrastructure configuration.",
-        "why": "Deployment config changes what runs in production.",
-        "path": "(^|/)(Dockerfile|docker-compose\\.ya?ml|\\.circleci/config\\.ya?ml|Jenkinsfile)$"
+        "reason": "CI or deployment configuration.",
+        "why": "CI runs with the repository's secrets, and deployment config changes what runs in production.",
+        "path": "(^|/)\\.github/workflows/.*\\.ya?ml$|(^|/)(Dockerfile|docker-compose\\.ya?ml|\\.circleci/config\\.ya?ml|Jenkinsfile)$"
       },
       {
         "name": "dependency_manifest",
@@ -236,21 +225,22 @@
     ]
   },
   "skim": {
-    "about": "Changes a reviewer can skim: produced by tools, or prose.",
+    "about": "Changes a reviewer can skim: produced by tools, or prose. Only a committed credential outranks a lockfile or generated file.",
     "rules": [
       {
         "name": "lockfile",
         "pile": "skim",
-        "reason": "Lockfile, auto-generated.",
+        "reason": "Lockfile, generated by a package manager.",
         "why": "A package manager writes lockfiles; the manifest is where to look.",
-        "path": "(^|/)(package-lock\\.json|yarn\\.lock|pnpm-lock\\.ya?ml|Gemfile\\.lock|poetry\\.lock|Cargo\\.lock)$"
+        "path": "(^|/)([^/]*[.-]lock(\\.(json|ya?ml))?|[^/]*\\.lockb|[^/]*\\.lockfile|go\\.sum|npm-shrinkwrap\\.json)$"
       },
       {
-        "name": "generated_path",
+        "name": "generated",
         "pile": "skim",
-        "reason": "Generated or vendored path.",
-        "why": "Generated and vendored files come from somewhere else in the repo.",
-        "path": "(^|/)(dist|build|generated|vendor|node_modules)/"
+        "reason": "Generated or vendored file.",
+        "why": "Generated and vendored files come from somewhere else; review the source they come from.",
+        "path": "(^|/)(dist|build|generated|__generated__|vendor|node_modules)/|\\.(min\\.(js|css)|pb\\.go|g\\.dart)$|_pb2(_grpc)?\\.pyi?$|\\.generated\\.[^/]+$",
+        "marker": "@generated|DO NOT EDIT|Code generated .* DO NOT EDIT|auto-generated|autogenerated"
       },
       {
         "name": "docs",

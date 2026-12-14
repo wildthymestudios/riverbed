@@ -1,0 +1,15 @@
+{
+  "expected_overall_pile": "look",
+  "expected_rule": "new_test_function",
+  "read_order_starts_with": [
+    "turbopack/crates/turbo-tasks-macros/src/func.rs"
+  ],
+  "notes": "A new-feature pull request where everything is Look. The order should still help: the macro and runtime code first (func.rs, the biggest change, which the rest uses), then the tests and their expected compiler output. focused-read 0.8.0 listed the files alphabetically, tests first.",
+  "source": {
+    "repository": "https://github.com/vercel/next.js",
+    "pull_request": "https://github.com/vercel/next.js/pull/103188",
+    "license": "MIT",
+    "copyright": "Copyright (c) 2025 Vercel, Inc.",
+    "trimmed": "Only some files and hunks of the merged pull request; each kept hunk is unchanged. The license is in LICENSE next to this file."
+  }
+}

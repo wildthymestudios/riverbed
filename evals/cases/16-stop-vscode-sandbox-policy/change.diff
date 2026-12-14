@@ -1,0 +1,711 @@
+diff --git a/src/vs/platform/agentHost/node/copilot/sandboxConfigForSdk.ts b/src/vs/platform/agentHost/node/copilot/sandboxConfigForSdk.ts
+index 0572fa3df0cd59..ea18ccc2290843 100644
+--- a/src/vs/platform/agentHost/node/copilot/sandboxConfigForSdk.ts
++++ b/src/vs/platform/agentHost/node/copilot/sandboxConfigForSdk.ts
+@@ -6,6 +6,7 @@
+ import { homedir } from 'os';
+ import { posix, win32 } from '../../../../base/common/path.js';
+ import { OperatingSystem } from '../../../../base/common/platform.js';
++import { normalizePath } from '../../../../base/common/resources.js';
+ import { URI } from '../../../../base/common/uri.js';
+ import { AgentSandboxEnabledValue, type IAgentSandboxMaskedCredentials, normalizeSandboxFileSystemPath } from '../../../sandbox/common/settings.js';
+ import { AgentHostSandboxKey, type ISandboxConfigValue } from '../../common/sandboxConfigSchema.js';
+@@ -140,6 +141,7 @@ export function buildSandboxConfigForSdk(
+ 	attachedPaths?: ISandboxAttachedPaths,
+ 	extensionHome?: URI,
+ 	additionalWorkingDirectories?: readonly string[],
++	extraDeniedPaths?: readonly string[],
+ ): SandboxConfig | undefined {
+ 	const enabledRaw = sandbox?.[AgentHostSandboxKey.Enabled];
+ 	if (enabledRaw !== AgentSandboxEnabledValue.On) {
+@@ -148,10 +150,31 @@ export function buildSandboxConfigForSdk(
+ 
+ 	const os = toOperatingSystem(platform);
+ 	const { denied, readonly, readwrite } = resolveUserPaths(sandbox, os, getExtensionSandboxDefaults(platform, extensionHome), managedPolicy, additionalWorkingDirectories);
++	for (const path of extraDeniedPaths ?? []) {
++		const raw = normalizeSandboxFileSystemPath(path, os);
++		const p = escapeSandboxPolicyPath(normalizePathForPlatform(raw, os));
++		const comparable = normalizeComparableConcretePath(raw, os);
++		if (![...denied].some(existing => normalizeComparablePolicyPath(existing, os) === comparable)) {
++			denied.add(p);
++		}
++		for (const existing of readonly) {
++			if (normalizeComparablePolicyPath(existing, os) === comparable) {
++				readonly.delete(existing);
++			}
++		}
++		for (const existing of readwrite) {
++			if (normalizeComparablePolicyPath(existing, os) === comparable) {
++				readwrite.delete(existing);
++			}
++		}
++	}
+ 	// User denies win over host-generated read grants; existing read/write grants are preserved.
+ 	for (const path of managedPolicy?.readonlyPaths !== undefined ? [] : extraReadonlyPaths ?? []) {
+ 		const p = normalizeSandboxFileSystemPath(path, os);
+-		if (!denied.has(p) && !readonly.has(p) && !readwrite.has(p)) {
++		const comparable = normalizeComparableConcretePath(p, os);
++		if (![...denied].some(existing => normalizeComparablePolicyPath(existing, os) === comparable)
++			&& ![...readonly].some(existing => normalizeComparablePolicyPath(existing, os) === comparable)
++			&& ![...readwrite].some(existing => normalizeComparablePolicyPath(existing, os) === comparable)) {
+ 			readonly.add(p);
+ 		}
+ 	}
+@@ -258,6 +281,118 @@ export function resolveAttachedPathGrants(
+ 	return partitionAttachedPaths(os, sandbox, resolveUserPaths(sandbox, os, getExtensionSandboxDefaults(platform, extensionHome), managedPolicy), managedPolicy, attachedPaths);
+ }
+ 
++/**
++ * Checks whether the effective sandbox policy blocks reading `sourceUri` (or its canonical symlink
++ * target). Returns the normalized blocked path for `sourceUri` when blocked, or `undefined` when
++ * readable or when sandboxing is off.
++ *
++ * When a readable root (such as `/var/folders/...` on macOS) itself passes through a symlink, that
++ * root is canonicalized alongside `sourceUri` so legitimate files inside symlinked roots stay
++ * readable while symlinks escaping to a denied or non-allowlisted target are blocked.
++ */
++export async function resolveBlockedSourcePath(
++	platform: NodeJS.Platform,
++	sandbox: ISandboxConfigValue | undefined,
++	managedPolicy: ISessionSandboxPolicy | undefined,
++	attachedPaths: ISandboxAttachedPaths | undefined,
++	sourceUri: URI,
++	resolveRealPath: (path: string) => Promise<string>,
++	extensionHome?: URI,
++	env?: Readonly<Record<string, string | undefined>>,
++): Promise<string | undefined> {
++	if (sandbox?.[AgentHostSandboxKey.Enabled] !== AgentSandboxEnabledValue.On) {
++		return undefined;
++	}
++	const os = toOperatingSystem(platform);
++	const userPaths = resolveUserPaths(
++		sandbox,
++		os,
++		getExtensionSandboxDefaults(platform, extensionHome),
++		managedPolicy,
++		attachedPaths?.additionalWorkingDirectories,
++		env,
++	);
++	const sourcePath = normalizePathForPlatform(normalizeSandboxFileSystemPath(toSandboxFileSystemPath(normalizePath(sourceUri), platform), os), os);
++
++	const primaryWorkingDirectories = attachedPaths?.workingDirectory && (sandbox?.[AgentHostSandboxKey.AddCurrentWorkingDirectory] ?? true)
++		? [normalizeSandboxFileSystemPath(attachedPaths.workingDirectory, os)]
++		: [];
++	const expandedReadableRoots = [
++		...[...userPaths.readonly, ...userPaths.readwrite].map(root => expandSandboxPolicyPath(root, os, env)),
++		...primaryWorkingDirectories,
++	];
++	const expandedDeniedRoots = [...userPaths.denied].map(denied => expandSandboxPolicyPath(denied, os, env));
++
++	if (expandedDeniedRoots.some(denied => isConcretePathEqualOrInside(sourcePath, denied, os))) {
++		return sourcePath;
++	}
++	const lexicalContainingRoots = expandedReadableRoots.filter(root => isConcretePathEqualOrInside(sourcePath, root, os));
++	if (lexicalContainingRoots.length === 0 && managedPolicy?.readonlyPaths !== undefined) {
++		return sourcePath;
++	}
++
++	let canonicalRaw: string;
++	try {
++		canonicalRaw = await resolveRealPath(sourceUri.fsPath);
++	} catch {
++		return sourcePath;
++	}
++	const canonicalPath = normalizePathForPlatform(normalizeSandboxFileSystemPath(toSandboxFileSystemPath(normalizePath(URI.file(canonicalRaw)), platform), os), os);
++	const sameAsSource = normalizeComparableConcretePath(canonicalPath, os) === normalizeComparableConcretePath(sourcePath, os);
++
++	if (!sameAsSource && expandedDeniedRoots.some(denied => isConcretePathEqualOrInside(canonicalPath, denied, os))) {
++		return sourcePath;
++	}
++	for (const expandedDenied of expandedDeniedRoots) {
++		if (!isAbsolutePathForPlatform(expandedDenied, os)) {
++			continue;
++		}
++		try {
++			const canonicalDenied = await resolveRealPath(URI.file(expandedDenied).fsPath);
++			const canonicalDeniedPath = normalizePathForPlatform(normalizeSandboxFileSystemPath(toSandboxFileSystemPath(normalizePath(URI.file(canonicalDenied)), platform), os), os);
++			if (isConcretePathEqualOrInside(canonicalPath, canonicalDeniedPath, os)) {
++				return sourcePath;
++			}
++		} catch {
++			// Denied path may not exist on disk; lexical check above still applies.
++		}
++	}
++
++	if (sameAsSource || managedPolicy?.readonlyPaths === undefined) {
++		return undefined;
++	}
++	if (expandedReadableRoots.some(root => isConcretePathEqualOrInside(canonicalPath, root, os))) {
++		return undefined;
++	}
++	for (const expandedRoot of lexicalContainingRoots) {
++		if (!isAbsolutePathForPlatform(expandedRoot, os)) {
++			continue;
++		}
++		try {
++			const canonicalRoot = await resolveRealPath(URI.file(expandedRoot).fsPath);
++			const canonicalRootPath = normalizePathForPlatform(normalizeSandboxFileSystemPath(toSandboxFileSystemPath(normalizePath(URI.file(canonicalRoot)), platform), os), os);
++			if (isConcretePathEqualOrInside(canonicalPath, canonicalRootPath, os)) {
++				return undefined;
++			}
++		} catch {
++			// Unresolvable root cannot confirm canonical containment.
++		}
++	}
++	return sourcePath;
++}
++
++/** Whether concrete `path` equals or is inside any policy entry in `policyPaths`. */
++export function isPathInSandboxPolicyList(
++	platform: NodeJS.Platform,
++	path: string,
++	policyPaths: readonly string[],
++	env?: Readonly<Record<string, string | undefined>>,
++): boolean {
++	const os = toOperatingSystem(platform);
++	const comparablePath = normalizeComparableConcretePath(normalizeSandboxFileSystemPath(path, os), os);
++	return policyPaths.some(entry => isComparableEqualOrInside(comparablePath, normalizeComparablePolicyPath(entry, os, env), os));
++}
++
+ interface IResolvedUserPaths {
+ 	readonly denied: Set<string>;
+ 	readonly readonly: Set<string>;
+@@ -282,6 +417,7 @@ function resolveUserPaths(
+ 	extensionReadwritePaths: readonly string[],
+ 	managedPolicy: ISessionSandboxPolicy | undefined,
+ 	additionalWorkingDirectories?: readonly string[],
++	env?: Readonly<Record<string, string | undefined>>,
+ ): IResolvedUserPaths {
+ 	const fs = sandbox?.[AgentHostSandboxKey.UserConfiguredPaths];
+ 	const denied = new Set((fs?.deniedPaths ?? []).map(path => normalizeSandboxFileSystemPath(path, os)));
+@@ -302,7 +438,11 @@ function resolveUserPaths(
+ 	if (managedPolicy?.readwritePaths === undefined) {
+ 		for (const path of extensionReadwritePaths) {
+ 			const p = normalizeSandboxFileSystemPath(path, os);
+-			if (![...denied, ...readonly].some(root => isEqualOrInside(p, root, os) || isEqualOrInside(root, p, os))) {
++			const comparableP = normalizeComparableConcretePath(p, os);
++			if (![...denied, ...readonly].some(root => {
++				const comparableRoot = normalizeComparablePolicyPath(root, os, env);
++				return isComparableEqualOrInside(comparableP, comparableRoot, os) || isComparableEqualOrInside(comparableRoot, comparableP, os);
++			})) {
+ 				readwrite.add(p);
+ 			}
+ 		}
+@@ -310,9 +450,11 @@ function resolveUserPaths(
+ 			if (!path) {
+ 				continue;
+ 			}
+-			const p = escapeSandboxPolicyPath(normalizePathForPlatform(normalizeSandboxFileSystemPath(path, os), os));
+-			if (![...denied, ...readonly].some(root => isEqualOrInside(p, root, os))
+-				&& ![...readwrite].some(existing => normalizeComparablePath(p, os) === normalizeComparablePath(existing, os))) {
++			const raw = normalizeSandboxFileSystemPath(path, os);
++			const p = escapeSandboxPolicyPath(normalizePathForPlatform(raw, os));
++			const comparableP = normalizeComparableConcretePath(raw, os);
++			if (![...denied, ...readonly].some(root => isComparableEqualOrInside(comparableP, normalizeComparablePolicyPath(root, os, env), os))
++				&& ![...readwrite].some(existing => comparableP === normalizeComparablePolicyPath(existing, os, env))) {
+ 				readwrite.add(p);
+ 			}
+ 		}
+@@ -326,6 +468,7 @@ function partitionAttachedPaths(
+ 	userPaths: IResolvedUserPaths,
+ 	managedPolicy: ISessionSandboxPolicy | undefined,
+ 	attachedPaths: ISandboxAttachedPaths | undefined,
++	env?: Readonly<Record<string, string | undefined>>,
+ ): ISandboxAttachedPathGrants {
+ 	const granted: string[] = [];
+ 	const blocked: string[] = [];
+@@ -336,15 +479,17 @@ function partitionAttachedPaths(
+ 	const workingDirectories = [
+ 		...(attachedPaths.workingDirectory && (sandbox?.[AgentHostSandboxKey.AddCurrentWorkingDirectory] ?? true) ? [attachedPaths.workingDirectory] : []),
+ 		...attachedPaths.additionalWorkingDirectories ?? [],
+-	].map(path => normalizeSandboxFileSystemPath(path, os));
+-	const writable = [...userPaths.readwrite, ...workingDirectories];
+-	const readable = [...userPaths.readonly, ...writable];
++	].map(path => normalizeComparableConcretePath(normalizeSandboxFileSystemPath(path, os), os));
++	const comparableDenied = [...userPaths.denied].map(path => normalizeComparablePolicyPath(path, os, env));
++	const comparableWritable = [...[...userPaths.readwrite].map(path => normalizeComparablePolicyPath(path, os, env)), ...workingDirectories];
++	const comparableReadable = [...[...userPaths.readonly].map(path => normalizeComparablePolicyPath(path, os, env)), ...comparableWritable];
+ 	for (const path of new Set(attachedPaths.paths.map(path => normalizePathForPlatform(normalizeSandboxFileSystemPath(path, os), os)))) {
+-		if ([...userPaths.denied].some(denied => isEqualOrInside(path, denied, os))) {
++		const comparablePath = normalizeComparableConcretePath(path, os);
++		if (comparableDenied.some(denied => isComparableEqualOrInside(comparablePath, denied, os))) {
+ 			blocked.push(path);
+-		} else if (readable.some(root => isEqualOrInside(path, root, os))) {
++		} else if (comparableReadable.some(root => isComparableEqualOrInside(comparablePath, root, os))) {
+ 			continue;
+-		} else if (writable.some(root => isEqualOrInside(root, path, os))) {
++		} else if (comparableWritable.some(root => isComparableEqualOrInside(root, comparablePath, os))) {
+ 			containsWritable.push(path);
+ 		} else if (managedPolicy?.readonlyPaths !== undefined) {
+ 			blocked.push(path);
+@@ -370,20 +515,103 @@ function normalizePathForPlatform(path: string, os: OperatingSystem): string {
+ 	return result;
+ }
+ 
+-/** Normalizes a path for comparison under `os`, expanding a leading `~` to the Agent Host user's home. */
+-function normalizeComparablePath(value: string, os: OperatingSystem): string {
++function isAbsolutePathForPlatform(path: string, os: OperatingSystem): boolean {
++	return os === OperatingSystem.Windows ? win32.isAbsolute(path) : posix.isAbsolute(path);
++}
++
++/**
++ * Expands runtime sandbox policy path syntax (`~`, escaped `$$`, `${VAR}`, `${VAR:-default}`, and
++ * `$VAR`) in a single pass so escaped `$$` produces a literal `$` without triggering variable
++ * expansion. Windows `%VAR%` syntax is intentionally not expanded, matching the Copilot runtime's
++ * policy resolver (so concrete filenames like `%USERNAME%.png` remain literal).
++ */
++function expandSandboxPolicyPath(value: string, os: OperatingSystem, env?: Readonly<Record<string, string | undefined>>): string {
++	const envSource = env ?? process.env;
++	const findEnv = (name: string): string | undefined => {
++		const direct = envSource[name];
++		if (direct !== undefined) {
++			return direct;
++		}
++		if (os === OperatingSystem.Windows) {
++			const upper = name.toUpperCase();
++			for (const [key, val] of Object.entries(envSource)) {
++				if (key.toUpperCase() === upper && val !== undefined) {
++					return val;
++				}
++			}
++		}
++		return undefined;
++	};
++	const lookupEnv = (name: string): string | undefined => {
++		const found = findEnv(name);
++		if (found !== undefined && found.length > 0) {
++			return found;
++		}
++		if (os === OperatingSystem.Windows) {
++			const upper = name.toUpperCase();
++			if (upper === 'HOME') {
++				const userProfile = findEnv('USERPROFILE');
++				return userProfile !== undefined && userProfile.length > 0 ? userProfile : homedir();
++			}
++			if (upper === 'USERPROFILE') {
++				return homedir();
++			}
++		} else if (name === 'HOME') {
++			return homedir();
++		}
++		return undefined;
++	};
++
++	const pattern = /\$\$|\$\{(?<braced>[A-Za-z_][A-Za-z0-9_]*)(?::-(?<fallback>[^}]*))?\}|\$(?<bare>[A-Za-z_][A-Za-z0-9_]*)/g;
++
++	const expandedVars = value.replace(pattern, (match, ...args) => {
++		if (match === '$$') {
++			return '$';
++		}
++		const groups = args[args.length - 1] as { braced?: string; fallback?: string; bare?: string } | undefined;
++		const name = groups?.braced ?? groups?.bare;
++		if (!name) {
++			return match;
++		}
++		const resolved = lookupEnv(name);
++		if (resolved !== undefined) {
++			return resolved;
++		}
++		if (groups?.fallback !== undefined && groups.fallback.length > 0) {
++			return groups.fallback;
++		}
++		return match;
++	});
++
++	const normalized = normalizeSandboxFileSystemPath(expandedVars, os);
+ 	const separator = os === OperatingSystem.Windows ? '\\' : '/';
+-	const expanded = value === '~' || value.startsWith(`~${separator}`) ? normalizeSandboxFileSystemPath(homedir(), os) + value.slice(1) : value;
+-	const result = normalizePathForPlatform(expanded, os);
++	if (normalized === '~' || normalized.startsWith(`~${separator}`)) {
++		const home = env ? (lookupEnv('HOME') ?? homedir()) : homedir();
++		return normalizeSandboxFileSystemPath(home, os) + normalized.slice(1);
++	}
++	return normalized;
++}
++
++/** Normalizes a concrete filesystem path for comparison under `os` without expanding policy variables. */
++function normalizeComparableConcretePath(value: string, os: OperatingSystem): string {
++	const result = normalizePathForPlatform(value, os);
+ 	return os === OperatingSystem.Linux ? result : result.toLowerCase();
+ }
+ 
+-/** Whether `path` is `root` or inside it; `~` refers to the Agent Host user's home. */
+-function isEqualOrInside(path: string, root: string, os: OperatingSystem): boolean {
++/** Expands policy syntax and normalizes a sandbox policy path for comparison under `os`. */
++function normalizeComparablePolicyPath(value: string, os: OperatingSystem, env?: Readonly<Record<string, string | undefined>>): string {
++	return normalizeComparableConcretePath(expandSandboxPolicyPath(value, os, env), os);
++}
++
++/** Whether already-normalized comparable `path` equals or is inside `root`. */
++function isComparableEqualOrInside(path: string, root: string, os: OperatingSystem): boolean {
+ 	const separator = os === OperatingSystem.Windows ? '\\' : '/';
+-	const p = normalizeComparablePath(path, os);
+-	const r = normalizeComparablePath(root, os);
+-	return p === r || p.startsWith(r.endsWith(separator) ? r : r + separator);
++	return path === root || path.startsWith(root.endsWith(separator) ? root : root + separator);
++}
++
++/** Whether concrete `path` equals or is inside concrete `root`. */
++function isConcretePathEqualOrInside(path: string, root: string, os: OperatingSystem): boolean {
++	return isComparableEqualOrInside(normalizeComparableConcretePath(path, os), normalizeComparableConcretePath(root, os), os);
+ }
+ 
+ /**
+diff --git a/src/vs/platform/agentHost/common/sandboxPathGrant.ts b/src/vs/platform/agentHost/common/sandboxPathGrant.ts
+index 80bf9cf176f0f6..8ec1a45651ff79 100644
+--- a/src/vs/platform/agentHost/common/sandboxPathGrant.ts
++++ b/src/vs/platform/agentHost/common/sandboxPathGrant.ts
+@@ -14,11 +14,12 @@ export const SAVE_WORKSPACE_SANDBOX_PATH = 'save-workspace-sandbox-path';
+ export const SESSION_SANDBOX_PATHS_CHANGED = 'sandboxPaths';
+ export const SESSION_SANDBOX_PATHS_KEY = 'agentHost.sandboxPaths';
+ 
+-/** Personal filesystem additions and exact read-only upgrades owned by one session. */
++/** Personal filesystem additions, exact read-only upgrades, and denied snapshot paths owned by one session. */
+ export interface ISessionSandboxPaths {
+ 	readonly readonlyPaths: readonly string[];
+ 	readonly readwritePaths: readonly string[];
+ 	readonly removedReadonlyPaths: readonly string[];
++	readonly deniedPaths?: readonly string[];
+ }
+ 
+ /** The filesystem policy edit offered by the runtime on a pending sandbox escalation. */
+@@ -63,10 +64,16 @@ export function parseSessionSandboxPaths(raw: string | undefined): ISessionSandb
+ 	const paths = isObject(value) ? value as Partial<ISessionSandboxPaths> : undefined;
+ 	if (!paths || !Array.isArray(paths.readonlyPaths) || !paths.readonlyPaths.every(path => typeof path === 'string')
+ 		|| !Array.isArray(paths.readwritePaths) || !paths.readwritePaths.every(path => typeof path === 'string')
+-		|| !Array.isArray(paths.removedReadonlyPaths) || !paths.removedReadonlyPaths.every(path => typeof path === 'string')) {
++		|| !Array.isArray(paths.removedReadonlyPaths) || !paths.removedReadonlyPaths.every(path => typeof path === 'string')
++		|| (paths.deniedPaths !== undefined && (!Array.isArray(paths.deniedPaths) || !paths.deniedPaths.every(path => typeof path === 'string')))) {
+ 		throw new Error(localize('invalidSessionSandboxPaths', "Invalid persisted session sandbox paths"));
+ 	}
+-	return { readonlyPaths: paths.readonlyPaths, readwritePaths: paths.readwritePaths, removedReadonlyPaths: paths.removedReadonlyPaths };
++	return {
++		readonlyPaths: paths.readonlyPaths,
++		readwritePaths: paths.readwritePaths,
++		removedReadonlyPaths: paths.removedReadonlyPaths,
++		...(paths.deniedPaths?.length ? { deniedPaths: paths.deniedPaths } : {}),
++	};
+ }
+ 
+ export function applySessionSandboxPathGrant(current: ISessionSandboxPaths, grant: ISandboxPathGrant): ISessionSandboxPaths {
+@@ -75,6 +82,19 @@ export function applySessionSandboxPathGrant(current: ISessionSandboxPaths, gran
+ 		readonlyPaths: paths.readonlyPaths ?? [],
+ 		readwritePaths: paths.readwritePaths ?? [],
+ 		removedReadonlyPaths: [...new Set([...current.removedReadonlyPaths, ...grant.removedReadonlyPaths ?? []])],
++		...(current.deniedPaths?.length ? { deniedPaths: current.deniedPaths } : {}),
++	};
++}
++
++/** Records an escaped concrete filesystem path as denied for this session. */
++export function applySessionSandboxPathDeny(current: ISessionSandboxPaths, path: string): ISessionSandboxPaths {
++	const escaped = path.replace(/\$/g, () => '$$');
++	if (current.deniedPaths?.includes(escaped)) {
++		return current;
++	}
++	return {
++		...current,
++		deniedPaths: [...(current.deniedPaths ?? []), escaped],
+ 	};
+ }
+ 
+@@ -88,10 +108,14 @@ export function removeSandboxReadonlyPaths(current: ISessionSandboxPaths, paths:
+ /** Composes personal grants before managed lists are applied by the sandbox settings resolver. */
+ export function resolveSessionSandboxPaths(paths: IAgentSandboxUserConfiguredPaths | undefined, session: ISessionSandboxPaths, os: OperatingSystem): IAgentSandboxUserConfiguredPaths {
+ 	const removed = new Set(session.removedReadonlyPaths.map(path => normalizeSandboxFileSystemPath(path, os)));
++	const deniedPaths = session.deniedPaths?.length
++		? [...new Set([...(paths?.deniedPaths ?? []), ...session.deniedPaths])]
++		: paths?.deniedPaths;
+ 	return {
+ 		...paths,
+ 		readonlyPaths: [...new Set([...(paths?.readonlyPaths ?? []), ...session.readonlyPaths])]
+ 			.filter(path => !removed.has(normalizeSandboxFileSystemPath(path, os))),
+ 		readwritePaths: [...new Set([...(paths?.readwritePaths ?? []), ...session.readwritePaths])],
++		...(deniedPaths !== undefined ? { deniedPaths } : {}),
+ 	};
+ }
+diff --git a/src/vs/platform/agentHost/node/sessionSandboxPathService.ts b/src/vs/platform/agentHost/node/sessionSandboxPathService.ts
+index 7e4022ce38c592..869e0d99ccd751 100644
+--- a/src/vs/platform/agentHost/node/sessionSandboxPathService.ts
++++ b/src/vs/platform/agentHost/node/sessionSandboxPathService.ts
+@@ -8,7 +8,7 @@ import { OperatingSystem } from '../../../base/common/platform.js';
+ import { URI } from '../../../base/common/uri.js';
+ import { createDecorator } from '../../instantiation/common/instantiation.js';
+ import { IAgentHostSessionStateStore, SessionStateMirrorFlush } from '../common/agentHostSessionStateStore.js';
+-import { applySessionSandboxPathGrant, ISandboxPathGrant, ISessionSandboxPaths, parseSessionSandboxPaths, removeSandboxReadonlyPaths, SESSION_SANDBOX_PATHS_KEY } from '../common/sandboxPathGrant.js';
++import { applySessionSandboxPathDeny, applySessionSandboxPathGrant, ISandboxPathGrant, ISessionSandboxPaths, parseSessionSandboxPaths, removeSandboxReadonlyPaths, SESSION_SANDBOX_PATHS_KEY } from '../common/sandboxPathGrant.js';
+ import { IAgentConfigurationService } from './agentConfigurationService.js';
+ 
+ export const ISessionSandboxPathService = createDecorator<ISessionSandboxPathService>('sessionSandboxPathService');
+@@ -18,6 +18,8 @@ export interface ISessionSandboxPathService {
+ 	load(session: URI): Promise<void>;
+ 	/** Publishes a runtime-approved grant immediately; the returned promise tracks its persistence. */
+ 	grant(session: URI, grant: ISandboxPathGrant): Promise<void>;
++	/** Publishes a concrete denied path immediately and persists it so resumed sessions keep it blocked. */
++	denyPath(session: URI, path: string, excludeChat?: string): Promise<void>;
+ 	/** Removes only the session read-only entries superseded by a runtime-approved User grant. */
+ 	removeReadonlyPaths(session: URI, paths: readonly string[], os: OperatingSystem): Promise<void>;
+ }
+@@ -50,6 +52,16 @@ export class SessionSandboxPathService implements ISessionSandboxPathService {
+ 		return this._save(session, paths);
+ 	}
+ 
++	async denyPath(session: URI, path: string, excludeChat?: string): Promise<void> {
++		await this.load(session);
++		const current = this._configurationService.getSessionSandboxPaths(session.toString()) ?? parseSessionSandboxPaths(undefined);
++		const updated = applySessionSandboxPathDeny(current, path);
++		if (updated === current) {
++			return;
++		}
++		return this._save(session, updated, excludeChat);
++	}
++
+ 	async removeReadonlyPaths(session: URI, paths: readonly string[], os: OperatingSystem): Promise<void> {
+ 		const current = this._configurationService.getSessionSandboxPaths(session.toString());
+ 		if (!current || !paths.length) {
+@@ -62,8 +74,8 @@ export class SessionSandboxPathService implements ISessionSandboxPathService {
+ 		return this._save(session, updated);
+ 	}
+ 
+-	private _save(session: URI, paths: ISessionSandboxPaths): Promise<void> {
+-		this._configurationService.setSessionSandboxPaths(session.toString(), paths);
++	private _save(session: URI, paths: ISessionSandboxPaths, excludeChat?: string): Promise<void> {
++		this._configurationService.setSessionSandboxPaths(session.toString(), paths, excludeChat);
+ 		return this._sequencer.queue(session.toString(), async () => {
+ 			await this._stateStore.update(session, SESSION_SANDBOX_PATHS_KEY, previous => {
+ 				// Do not overwrite corrupt metadata; save the full live delta so a later grant can recover an earlier failed save.
+diff --git a/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts b/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
+index e55f79e4f3e070..eb9ac0d13547a1 100644
+--- a/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
++++ b/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
+@@ -84,7 +84,7 @@ import { CopilotConnectorToolName } from '../../common/copilotConnectorToolNames
+ import { resolveCopilotConfigSlashCommandOnSend } from '../../common/copilotConfigSlashCommands.js';
+ import { STREAMING_TOOL_DISPLAY_INTERVAL_MS, streamingToolDisplayText } from '../../common/streamingToolCallDisplay.js';
+ import { isAgentFeedbackAnnotationsAttachment, renderAgentFeedbackAnnotationsAttachment } from '../../common/meta/agentFeedbackAttachments.js';
+-import { isHostSnapshotAttachment, readHostSnapshotAttachmentMeta } from '../../common/meta/agentSnapshotAttachmentMeta.js';
++import { isHostSnapshotAttachment, readAttachmentSourceUri, readHostSnapshotAttachmentMeta } from '../../common/meta/agentSnapshotAttachmentMeta.js';
+ import { ISessionDatabase, ISessionDataService, MAX_TERMINAL_OUTPUT_BYTES } from '../../common/sessionDataService.js';
+ import { IAgentHostOTelService } from '../../common/otel/agentHostOTelService.js';
+ import { BackgroundWorkKind, ConfirmationOptionKind, MessageAttachmentKind, ToolCallContributorKind, type BackgroundWork, type FileEdit, type MessageAttachment, type MessageResourceAttachment, type ModelSelection, type SystemNotificationResponsePart, type ToolCallContributor, type ToolDefinition } from '../../common/state/protocol/state.js';
+@@ -8086,8 +8086,8 @@ export class CopilotAgentSession extends Disposable {
+ 	 * on steering) rather than the attachment, because the runtime drops a file
+ 	 * attachment's `displayName` for text snapshots.
+ 	 */
+-	private _attachmentReminder(attachments: readonly MessageAttachment[] | undefined, readonlySnapshotPaths?: readonly string[]): string | undefined {
+-		const parts = [this._snapshotReadonlyReminder(attachments, readonlySnapshotPaths), this._sandboxBlockedAttachmentReminder(attachments)].filter(isDefined);
++	private _attachmentReminder(attachments: readonly MessageAttachment[] | undefined, readonlySnapshotPaths?: readonly string[], extraBlockedPaths?: readonly string[]): string | undefined {
++		const parts = [this._snapshotReadonlyReminder(attachments, readonlySnapshotPaths), this._sandboxBlockedAttachmentReminder(attachments, extraBlockedPaths)].filter(isDefined);
+ 		return parts.length ? parts.join('\n\n') : undefined;
+ 	}
+ 
+@@ -8096,8 +8096,9 @@ export class CopilotAgentSession extends Disposable {
+ 	 * outside a managed read-only list), so the model tells the user the policy blocks
+ 	 * them instead of asking the user to change a policy they may not control.
+ 	 */
+-	private _sandboxBlockedAttachmentReminder(attachments: readonly MessageAttachment[] | undefined): string | undefined {
+-		const { blocked, containsWritable } = this._sandbox.getUnreadableAttachments(attachments);
++	private _sandboxBlockedAttachmentReminder(attachments: readonly MessageAttachment[] | undefined, extraBlockedPaths?: readonly string[]): string | undefined {
++		const { blocked: attachedBlocked, containsWritable } = this._sandbox.getUnreadableAttachments(attachments);
++		const blocked = extraBlockedPaths?.length ? [...new Set([...attachedBlocked, ...extraBlockedPaths])] : attachedBlocked;
+ 		if (!blocked.length && !containsWritable.length) {
+ 			return undefined;
+ 		}
+@@ -8811,11 +8815,20 @@ export class CopilotAgentSession extends Disposable {
+ 			if (entry?.readonlySnapshotPath) {
+ 				readonlySnapshotPaths.push(entry.readonlySnapshotPath);
+ 			}
++			if (entry?.blockedSourcePath) {
++				blockedSourcePaths.push(entry.blockedSourcePath);
++			}
++			if (entry?.sandboxConfigDirty) {
++				sandboxConfigDirty = true;
++			}
++			if (entry?.requireSandboxDenial) {
++				requireSandboxDenial = true;
++			}
+ 		}
+ 		if (sdkAttachments?.length) {
+ 			this._logService.trace(`[Copilot:${this.sessionId}] Attachments: ${JSON.stringify(sdkAttachments.map(attachment => ({ type: attachment.type })))}`);
+ 		}
+-		return { attachments: sdkAttachments.length ? sdkAttachments : undefined, completionReferences, readonlySnapshotPaths };
++		return { attachments: sdkAttachments.length ? sdkAttachments : undefined, completionReferences, readonlySnapshotPaths, blockedSourcePaths, sandboxConfigDirty, requireSandboxDenial };
+ 	}
+ 
+ 	getMcpSkillCommandNames(): ReadonlySet<string> {
+@@ -8895,6 +8921,43 @@ export class CopilotAgentSession extends Disposable {
+ 		const displayName = attachment.label ?? path;
+ 		const isSnapshot = isHostSnapshotAttachment(attachment);
+ 
++		// When a host snapshot originated from a real host file (such as an attached disk image or a
++		// dirty saved editor), enforce the sandbox policy on that backing file path so client-embedded
++		// files cannot bypass managed `readonlyPaths` or `deniedPaths` (#353150).
++		if (isSnapshot && this._sandbox.isEnabled()) {
++			const sourceUri = readAttachmentSourceUri(attachment);
++			if (sourceUri) {
++				const blockedSourcePath = await this._sandbox.getBlockedSourcePath(sourceUri, this._realpath);
++				if (blockedSourcePath) {
++					let sandboxConfigDirty = false;
++					let requireSandboxDenial = false;
++					if (await this._isWithinSessionAttachmentDirectory(uri)) {
++						const readableBeforeDeny = !this._sandbox.isPathUnreadable(uri);
++						const deleted = await this._deleteBlockedSnapshotCopy(uri);
++						const added = await this._sandbox.addDeniedSnapshotPath(uri);
++						sandboxConfigDirty = added;
++						requireSandboxDenial = !deleted && readableBeforeDeny;
++					}
++					const sourcePath = this._sdkAttachmentPath(sourceUri);
++					return {
++						sdkAttachment: { type: 'file' as const, path: sourcePath, displayName: attachment.label ?? sourcePath },
++						blockedSourcePath,
++						sandboxConfigDirty,
++						requireSandboxDenial,
++					};
++				}
++			}
++		}
++
++		// Never inline, copy into virtualSessionFs, or read selections from a snapshot copy that was
++		// previously denied because its backing host file was blocked by sandbox policy (#353150).
++		if (this._sandbox.isEnabled() && this._sandbox.isDeniedSnapshotPath(uri)) {
++			return {
++				sdkAttachment: { type: 'file' as const, path, displayName },
++				blockedSourcePath: path,
++			};
++		}
++
+ 		// Verified host-created snapshots are delivered inline as `blob` attachments only when the
+ 		// effective sandbox policy makes the session attachments folder unreadable, so the runtime's
+ 		// sandbox filesystem gate does not withhold user-supplied bytes without affecting normal
+diff --git a/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts b/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+index 15704e9acdfac7..15d1538e581579 100644
+--- a/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
++++ b/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+@@ -20,7 +20,7 @@ import { LRUCache, ResourceMap, ResourceSet } from '../../../../../../base/commo
+ import { Schemas } from '../../../../../../base/common/network.js';
+ import { equals } from '../../../../../../base/common/objects.js';
+ import { autorun, autorunPerKeyedItem, constObservable, derived, derivedOpts, IObservable, IReader, ISettableObservable, observableFromEvent, observableSignal, observableSignalFromEvent, observableValue, transaction, waitForState } from '../../../../../../base/common/observable.js';
+-import { extUriBiasedIgnorePathCase, isEqual } from '../../../../../../base/common/resources.js';
++import { extUriBiasedIgnorePathCase, isEqual, isEqualAuthority } from '../../../../../../base/common/resources.js';
+ import { StopWatch } from '../../../../../../base/common/stopwatch.js';
+ import { AgentHostFirstResponseTiming, nextRendererRootInvocationOrdinal, type AgentHostFirstResponseClassification, type AgentHostFirstResponseOutcome, type IAgentHostFirstResponseEvent } from './agentHostFirstResponseTelemetry.js';
+ import { AgentHostSteeringMessageHandoff } from './agentHostSteeringMessageHandoff.js';
+@@ -54,6 +54,7 @@ import { isCopilotAgentHostProvider, isCopilotAgentHostSessionType } from '../..
+ import { isCustomizationEnabled } from '../../../../../../platform/agentHost/common/customizationEnablement.js';
+ import { findDeepestContainingWorkingDirectory } from '../../../../../../platform/agentHost/common/agentHostWorkingDirectories.js';
+ import { AgentHostElementAttachmentDisplayKind, getElementAttachmentCorrelationId, toElementAttachmentMeta } from '../../../../../../platform/agentHost/common/meta/agentElementAttachments.js';
++import { toAttachmentSourceUriMeta } from '../../../../../../platform/agentHost/common/meta/agentSnapshotAttachmentMeta.js';
+ import { AgentFeedbackAttachmentDisplayKind, AgentFeedbackAttachmentMetadataKey } from '../../../../../../platform/agentHost/common/meta/agentFeedbackAttachments.js';
+ import { BrowserViewAttachmentDisplayKind, BrowserViewAttachmentMetadataKey } from '../../../../../../platform/agentHost/common/meta/browserViewAttachments.js';
+ import {
+@@ -8837,6 +8838,8 @@ export class AgentHostSessionHandler extends Disposable implements IChatSessionC
+ 			return undefined;
+ 		}
+ 		const selection = this._entrySelection(v);
++		const sourceUri = this._toHostSourceFileUri(uri);
++		const meta = sourceUri ? { ...v._meta, ...toAttachmentSourceUriMeta(sourceUri) } : v._meta;
+ 		const attachment: MessageEmbeddedResourceAttachment = {
+ 			type: MessageAttachmentKind.EmbeddedResource,
+ 			label: v.name,
+@@ -8850,8 +8853,8 @@ export class AgentHostSessionHandler extends Disposable implements IChatSessionC
+ 		if (range) {
+ 			attachment.range = range;
+ 		}
+-		if (v._meta) {
+-			attachment._meta = v._meta;
++		if (meta) {
++			attachment._meta = meta;
+ 		}
+ 		return attachment;
+ 	}
+@@ -9321,11 +9324,34 @@ export class AgentHostSessionHandler extends Disposable implements IChatSessionC
+ 		return attachment;
+ 	}
+ 
++	/**
++	 * Maps a client-space URI to the host-space `file:` URI it represents when the resource lives
++	 * on the Agent Host's own filesystem, or `undefined` for client-only, virtual, or other-host
++	 * resources. Maps the original URI directly (without worktree rebasing) because embedded bytes
++	 * come from that original file, and allows UNC `file:` authorities on local hosts while keeping
++	 * authority matching strict for remote mappings (#353150).
++	 */
++	private _toHostSourceFileUri(uri: URI): URI | undefined {
++		const hostFileRoot = this._config.connection.resourceUris.fromAgentHost(URI.file('/'));
++		if (uri.scheme !== hostFileRoot.scheme) {
++			return undefined;
++		}
++		const isLocalFileMapping = hostFileRoot.scheme === Schemas.file && !hostFileRoot.authority;
++		if (!isLocalFileMapping && !isEqualAuthority(uri.authority, hostFileRoot.authority)) {
++			return undefined;
++		}
++		const hostUri = this._config.connection.resourceUris.toAgentHost(uri);
++		return hostUri.scheme === Schemas.file && hostUri.path.length > 1 ? hostUri : undefined;
++	}
++
+ 	private _toImageAttachment(v: IImageVariableEntry, sessionResource: URI, range?: MessageAttachment['range']): MessageAttachment | undefined {
+ 		const buffer = coerceImageBuffer(v.value);
+ 		if (buffer) {
+ 			// The bytes are authoritative: attached images often omit `mimeType`, and unresized ones keep their original encoding.
+ 			const contentType = detectImageMimeType(buffer) ?? v.mimeType ?? 'image/png';
++			const refUri = !v.isPasted ? v.references?.find(r => URI.isUri(r.reference))?.reference : undefined;
++			const sourceUri = URI.isUri(refUri) ? this._toHostSourceFileUri(refUri) : undefined;
++			const meta = sourceUri ? { ...v._meta, ...toAttachmentSourceUriMeta(sourceUri) } : v._meta;
+ 			const attachment: MessageAttachment = {
+ 				type: MessageAttachmentKind.EmbeddedResource,
+ 				label: v.name,
+@@ -9336,8 +9362,8 @@ export class AgentHostSessionHandler extends Disposable implements IChatSessionC
+ 			if (range) {
+ 				attachment.range = range;
+ 			}
+-			if (v._meta) {
+-				attachment._meta = v._meta;
++			if (meta) {
++				attachment._meta = meta;
+ 			}
+ 			return attachment;
+ 		}
+diff --git a/src/vs/platform/agentHost/test/common/sandboxPathGrant.test.ts b/src/vs/platform/agentHost/test/common/sandboxPathGrant.test.ts
+index ae737aa6000f3c..c9d6c7d7406d7d 100644
+--- a/src/vs/platform/agentHost/test/common/sandboxPathGrant.test.ts
++++ b/src/vs/platform/agentHost/test/common/sandboxPathGrant.test.ts
+@@ -7,7 +7,7 @@ import assert from 'assert';
+ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
+ import { OperatingSystem } from '../../../../base/common/platform.js';
+ import { readToolCallMeta, toToolCallMeta } from '../../common/meta/agentToolCallMeta.js';
+-import { applySandboxPathGrant, applySessionSandboxPathGrant, parseSessionSandboxPaths, resolveSessionSandboxPaths } from '../../common/sandboxPathGrant.js';
++import { applySandboxPathGrant, applySessionSandboxPathDeny, applySessionSandboxPathGrant, parseSessionSandboxPaths, resolveSessionSandboxPaths } from '../../common/sandboxPathGrant.js';
+ 
+ suite('Sandbox path grants', () => {
+ 	ensureNoDisposablesAreLeakedInTestSuite();
+@@ -70,8 +70,32 @@ suite('Sandbox path grants', () => {
+ 		});
+ 	});
+ 
++	test('session denied snapshot paths escape dollars, survive grants, and compose into deniedPaths', () => {
++		let session = parseSessionSandboxPaths(undefined);
++		session = applySessionSandboxPathDeny(session, '/session/attachments/id/$secret.png');
++		session = applySessionSandboxPathDeny(session, '/session/attachments/id/$secret.png');
++		session = applySessionSandboxPathGrant(session, { path: '/read', access: 'read' });
++		const roundTripped = parseSessionSandboxPaths(JSON.stringify(session));
++		assert.deepStrictEqual({
++			roundTripped,
++			resolved: resolveSessionSandboxPaths({ deniedPaths: ['/confidential'] }, roundTripped, OperatingSystem.Linux),
++		}, {
++			roundTripped: {
++				readonlyPaths: ['/read'],
++				readwritePaths: [],
++				removedReadonlyPaths: [],
++				deniedPaths: ['/session/attachments/id/$$secret.png'],
++			},
++			resolved: {
++				readonlyPaths: ['/read'],
++				readwritePaths: [],
++				deniedPaths: ['/confidential', '/session/attachments/id/$$secret.png'],
++			},
++		});
++	});
++
+ 	test('invalid stored session paths fail explicitly', () => {
+-		for (const raw of ['null', '{}', '{"readonlyPaths":[1],"readwritePaths":[],"removedReadonlyPaths":[]}']) {
++		for (const raw of ['null', '{}', '{"readonlyPaths":[1],"readwritePaths":[],"removedReadonlyPaths":[]}', '{"readonlyPaths":[],"readwritePaths":[],"removedReadonlyPaths":[],"deniedPaths":[1]}']) {
+ 			assert.throws(() => parseSessionSandboxPaths(raw), /Invalid persisted session sandbox paths/);
+ 		}
+ 	});

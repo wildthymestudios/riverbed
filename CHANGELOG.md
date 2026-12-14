@@ -7,8 +7,65 @@ All notable changes to Riverbed are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-14
+
+focused-read on large codebases it hasn't seen. Trial runs on six merged
+pull requests from microsoft/vscode, fastapi/fastapi and vercel/next.js
+turned up false Stops, missed Stops and an unhelpful reading order. All six
+are now eval cases. The fixes follow a few rules of thumb rather than one
+rule per finding: what the code does decides, a name is only a hint;
+comments, docstrings and prose in strings are never code; a file a tool
+wrote is Skim. rules.json has 16 rules, down from 18, each with a one-line
+`why`, in the same sections as focused_read.py.
+
+### Added
+
+- focused-read: Stops on code that decides a security boundary: request
+  limits (`request_limits`), sandbox and access rules (`access_rules`), and
+  transport between processes or hosts (`transport`). Limits and access
+  rules stop only on a changed line that decides something or sets a
+  number, so passing a setting along stays Look. Timeouts are left out on
+  purpose. Product code only.
+- focused-read: a reading order. Within Stop and Look: code, then config,
+  docs and tests; code the rest of the change uses comes first, then bigger
+  changes. Lists of six rows or more say so under READ IN THIS ORDER.
+- focused-read: a deleted test file with tests in it stops as "test file
+  deleted". A new file among the tests is "new tests".
+- focused-read: eval cases 15 to 20, trimmed from the six pull requests
+  (MIT, with their licenses). Cases can now also name per-file piles, rules
+  that must not fire, text the report must not contain, and the first rows
+  of the reading order.
+
 ### Changed
 
+- focused-read: sign-in is decided by what the changed code handles:
+  passwords, sign-in tokens (access, refresh, id, session), cookies, auth
+  headers, API keys. That is a Stop in a file or new function named for
+  sign-in (auth, login, session, account, ...) and a Look anywhere else. A
+  name alone is nothing, so a chat session is not sign-in. The three
+  sign-in rules (`auth_module`, `auth_definition`, `auth_content`) are one
+  rule, `sign_in`; its results keep those names.
+- focused-read: assertions count only in test files. They are compared as
+  whole statements, old against new: a changed line inside a multi-line
+  assertion counts, an assertion that comes back unchanged (moved or
+  re-indented) does not, and comments never do. The three test rules are
+  one rule, `tests`.
+- focused-read: test files are recognised in any language and layout:
+  `tests/`, `test/`, `__tests__/`, `spec/` directories, and `x_test`,
+  `x.test`, `xTest`, `x.spec` names. Rust, Go, Java and `describe(` tests
+  are recognised as new tests.
+- focused-read: docstrings, comments and prose in strings are not code. A
+  hunk that only changes docstrings is Skim, and names in docstrings or
+  comments never show up in a row. In Python, rows no longer take a name
+  from git's hunk header, which is often a code sample in a docstring.
+- focused-read: every lockfile is Skim (uv.lock, bun.lockb, go.sum, and any
+  `*.lock` or `*-lock.json`), and so is a generated file: a generated path
+  such as `__generated__/` or `*_pb2.py`, or a "generated" comment at its
+  top (one rule, `generated`). Only a committed credential outranks them.
+- focused-read: `ci_config` and `infra_config` are one rule,
+  `deploy_config`.
+- focused-read: a deleted file, or a hunk that leaves no lines, has no line
+  range instead of "lines 0-0".
 - The fake keys in the evals are labelled as fake, and a test fails if any
   other token-shaped string is committed.
 - The `focused-read` and `size-check` checks run on `pull_request` instead of
@@ -149,5 +206,6 @@ All notable changes to Riverbed are listed here. The format follows
   with its own marketplace, under PolyForm Noncommercial 1.0.0.
 - diff-triage catches rewritten assertions and prints a fixed text report.
 
-[Unreleased]: https://github.com/wildthymestudios/riverbed/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/wildthymestudios/riverbed/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/wildthymestudios/riverbed/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/wildthymestudios/riverbed/releases/tag/v0.8.0

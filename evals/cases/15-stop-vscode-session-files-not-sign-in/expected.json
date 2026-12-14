@@ -1,0 +1,31 @@
+{
+  "expected_overall_pile": "stop",
+  "expected_rule": "removed_assertion",
+  "expected_files": {
+    "src/vs/workbench/contrib/chat/common/chatSessionsService.ts": "look",
+    "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts": "look",
+    "src/vs/workbench/contrib/chat/common/sessionObserver/chatSessionObserver.ts": "look",
+    "src/vs/workbench/contrib/chat/browser/sessionObserver/sessionObserver.contribution.ts": "look",
+    "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts": "look",
+    "src/vs/workbench/contrib/chat/browser/remoteAgentHost/cloudSandboxTaskSessionRegistration.ts": "look",
+    "src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts": "look",
+    "src/vs/platform/agentHost/test/node/copilotNextActionPrediction.test.ts": "stop",
+    "pnpm-lock.yaml": "skim"
+  },
+  "not_expected_rules": [
+    "auth_module",
+    "auth_definition",
+    "access_rules"
+  ],
+  "text_must_not_contain": [
+    "sign-in"
+  ],
+  "notes": "Chat sessions and agent sessions are not sign-in. focused-read 0.8.0 stopped on every file with 'session' in its name (12 of its 16 Stops on the full pull request). None of these hunks handle passwords, tokens, cookies or auth headers, so they are Look. chatWidget.ts reads a sandbox toggle for a placeholder: not a sandbox rule. The one Stop is real: copilotNextActionPrediction.test.ts drops assert.strictEqual(bridge.beforeSend(...), undefined) checks.",
+  "source": {
+    "repository": "https://github.com/microsoft/vscode",
+    "pull_request": "https://github.com/microsoft/vscode/pull/353412",
+    "license": "MIT",
+    "copyright": "Copyright (c) 2015 - present Microsoft Corporation",
+    "trimmed": "Only some files and hunks of the merged pull request; each kept hunk is unchanged. The license is in LICENSE next to this file."
+  }
+}

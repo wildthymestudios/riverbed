@@ -1,0 +1,359 @@
+diff --git a/fastapi/_body_limit.py b/fastapi/_body_limit.py
+new file mode 100644
+index 0000000000000..fb388e7f7751c
+--- /dev/null
++++ b/fastapi/_body_limit.py
+@@ -0,0 +1,101 @@
++from fastapi.exception_handlers import http_exception_handler
++from starlette.exceptions import HTTPException
++from starlette.middleware import body_limit
++from starlette.middleware.body_limit import (
++    MAX_BODY_SIZE_SCOPE_KEY,
++    RequestBodyLimitMiddleware,
++)
++from starlette.requests import Request
++from starlette.types import ASGIApp, Message, Receive, Scope, Send
++
++# Starlette has no public exception types for these two middleware signals.
++# Unknown exceptions must keep their normal handling.
++_response_sent = getattr(body_limit, "_RequestBodyLimitResponseSent", ())
++_body_limit_errors = tuple(
++    cls
++    for cls in (getattr(body_limit, "_RequestBodyTooLarge", None), _response_sent)
++    if cls
++)
++
++
++def validate_max_body_size(max_body_size: int | None) -> None:
++    if max_body_size is None:
++        return
++    if (
++        isinstance(max_body_size, bool)
++        or not isinstance(max_body_size, int)
++        or max_body_size < 0
++    ):
++        raise ValueError("max_body_size must be a non-negative integer or None")
++
++
++def get_body_size_limit(*limits: int | None) -> int | None:
++    for limit in limits:
++        if limit is not None:
++            return limit
++    return None
++
++
++def get_body_limit_error(exc: Exception) -> Exception | None:
++    if isinstance(exc, ExceptionGroup):
++        # Middleware can read the body and start the response in concurrent tasks.
++        # Only unwrap a group if every error belongs to the body limiter.
++        _, other = exc.split(_body_limit_errors)
++        if other is not None:
++            return None
++        # If Starlette already sent the 413, let it finish that response.
++        exc = exc.subgroup(_response_sent) or exc
++        while isinstance(exc, ExceptionGroup):
++            exc = exc.exceptions[0]
++    return exc if isinstance(exc, _body_limit_errors) else None
++
++
++def wrap_app_with_body_limit(app: ASGIApp, max_body_size: int | None) -> ASGIApp:
++    if max_body_size is None:
++        return app
++    return RequestBodyLimitMiddleware(
++        _BodyLimitExceptionMiddleware(app), max_body_size=max_body_size
++    )
++
++
++class _BodyLimitExceptionMiddleware:
++    def __init__(self, app: ASGIApp) -> None:
++        self.app = app
++
++    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
++        try:
++            await self.app(scope, receive, send)
++        except ExceptionGroup as exc:
++            if scope["type"] == "http" and (error := get_body_limit_error(exc)):
++                raise error from exc
++            raise
++
++
++class AppBodyLimitMiddleware:
++    def __init__(self, app: ASGIApp, max_body_size: int | None) -> None:
++        self.app = wrap_app_with_body_limit(app, max_body_size)
++
++    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
++        if MAX_BODY_SIZE_SCOPE_KEY not in scope:
++            await self.app(scope, receive, send)
++            return
++
++        # A mounted app shares the parent's byte counter. Starlette leaves
++        # errors to the parent, but our ServerErrorMiddleware would send a 500
++        # before they got there.
++        started = False
++
++        async def send_response(message: Message) -> None:
++            nonlocal started
++            if message["type"] == "http.response.start":
++                started = True
++            await send(message)
++
++        try:
++            await self.app(scope, receive, send_response)
++        except Exception as exc:
++            error = get_body_limit_error(exc)
++            if started or not isinstance(error, HTTPException):
++                raise
++            response = await http_exception_handler(Request(scope, receive), error)
++            await response(scope, receive, send)
+diff --git a/fastapi/routing.py b/fastapi/routing.py
+index a3f8043c9e326..4ee2551407727 100644
+--- a/fastapi/routing.py
++++ b/fastapi/routing.py
+@@ -44,6 +44,12 @@
+ from annotated_doc import Doc
+ from anyio.abc import ObjectReceiveStream
+ from fastapi import params
++from fastapi._body_limit import (
++    get_body_limit_error,
++    get_body_size_limit,
++    validate_max_body_size,
++    wrap_app_with_body_limit,
++)
+ from fastapi._compat import (
+     ModelField,
+     Undefined,
+@@ -493,6 +501,10 @@ async def app(request: Request) -> Response:
+             # If a middleware raises an HTTPException, it should be raised again
+             raise
+         except Exception as e:
++            if MAX_BODY_SIZE_SCOPE_KEY in request.scope and (
++                error := get_body_limit_error(e)
++            ):
++                raise error from e
+             http_error = HTTPException(
+                 status_code=400, detail="There was an error parsing the body"
+             )
+@@ -1044,6 +1057,7 @@ def _populate_api_route_state(
+     ),
+     strict_content_type: bool | DefaultPlaceholder = Default(True),
+     stream_item_type: Any | None = None,
++    max_body_size: int | None = None,
+ ) -> None:
+     route.path = path
+     route.endpoint = endpoint
+@@ -1065,6 +1079,8 @@ def _populate_api_route_state(
+     route.openapi_extra = openapi_extra
+     route.generate_unique_id_function = generate_unique_id_function
+     route.strict_content_type = strict_content_type
++    validate_max_body_size(max_body_size)
++    route.max_body_size = max_body_size
+     route.tags = tags or []
+     route.responses = responses or {}
+     route.name = get_name(endpoint) if name is None else name
+@@ -1272,8 +1290,11 @@ def __init__(
+             openapi_extra=openapi_extra,
+             generate_unique_id_function=generate_unique_id_function,
+             strict_content_type=strict_content_type,
++            max_body_size=max_body_size,
++        )
++        self.app = wrap_app_with_body_limit(
++            request_response(self.get_route_handler()), max_body_size
+         )
+-        self.app = request_response(self.get_route_handler())
+ 
+     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+         route = cast(_APIRouteLike, self)
+@@ -1524,12 +1557,18 @@ def from_api_route(
+                 include_context.strict_content_type,
+             ),
+             stream_item_type=route.stream_item_type,
++            max_body_size=get_body_size_limit(
++                route.max_body_size, include_context.max_body_size
++            ),
+         )
+         # Build once per inclusion context, just as APIRoute does for direct routes.
+         # Integrations may wrap dependant.call while constructing the handler.
+         token = _effective_route_context_var.set(context)
+         try:
+-            context.app = request_response(original_route.get_route_handler())
++            context.app = wrap_app_with_body_limit(
++                request_response(original_route.get_route_handler()),
++                context.max_body_size,
++            )
+         finally:
+             _effective_route_context_var.reset(token)
+         return context
+@@ -2606,6 +2675,11 @@ def __init__(
+             redirect_slashes=redirect_slashes,
+             default=default,
+             lifespan=lifespan_context,
++            middleware=(
++                [Middleware(wrap_app_with_body_limit, max_body_size=max_body_size)]
++                if max_body_size is not None
++                else None
++            ),
+         )
+         if prefix:
+             assert prefix.startswith("/"), "A path prefix must start with '/'"
+@@ -3022,6 +3100,22 @@ def add_api_route(
+         generate_unique_id_function: Callable[[APIRoute], str]
+         | DefaultPlaceholder = Default(generate_unique_id),
+         strict_content_type: bool | DefaultPlaceholder = Default(True),
++        max_body_size: Annotated[
++            int | None,
++            Doc(
++                """
++                Maximum total HTTP request body size in bytes, including files and
++                multipart overhead.
++
++                A more specific configured limit overrides the enclosing default.
++                `None` inherits that default, or leaves the body unlimited when no
++                limit is configured. `0` allows only an empty body.
++
++                Read more in the
++                [FastAPI docs for Request Body Limits](https://fastapi.tiangolo.com/advanced/request-body-limits/).
++                """
++            ),
++        ] = None,
+     ) -> None:
+         route_class = route_class_override or self.route_class
+         responses = responses or {}
+diff --git a/fastapi/applications.py b/fastapi/applications.py
+index 07790d591f1d4..0108e4f09c3e9 100644
+--- a/fastapi/applications.py
++++ b/fastapi/applications.py
+@@ -6,6 +6,7 @@
+ 
+ from annotated_doc import Doc
+ from fastapi import routing
++from fastapi._body_limit import AppBodyLimitMiddleware
+ from fastapi.datastructures import Default, DefaultPlaceholder
+ from fastapi.exception_handlers import (
+     http_exception_handler,
+@@ -867,7 +868,24 @@ class Item(BaseModel):
+                 """
+             ),
+         ] = True,
++        max_body_size: Annotated[
++            int | None,
++            Doc(
++                """
++                Maximum total HTTP request body size in bytes, including files and
++                multipart overhead.
++
++                A more specific configured limit overrides the enclosing default.
++                `None` inherits that default, or leaves the body unlimited when no
++                limit is configured. `0` allows only an empty body.
++
++                Read more in the
++                [FastAPI docs for Request Body Limits](https://fastapi.tiangolo.com/advanced/request-body-limits/).
++                """
++            ),
++        ] = None,
+     ) -> None:
++        self.max_body_size = max_body_size
+         self.debug = debug
+         self.title = title
+         self.summary = summary
+@@ -1046,6 +1065,7 @@ def build_middleware_stack(self) -> ASGIApp:
+             [
+                 Middleware(ServerErrorMiddleware, handler=error_handler, debug=debug),
+                 Middleware(ExceptionTelemetryMiddleware),
++                Middleware(AppBodyLimitMiddleware, max_body_size=self.max_body_size),
+             ]
+             + self.user_middleware
+             + [
+@@ -2056,6 +2143,7 @@ def read_items():
+             callbacks=callbacks,
+             openapi_extra=openapi_extra,
+             generate_unique_id_function=generate_unique_id_function,
++            max_body_size=max_body_size,
+         )
+ 
+     def put(
+diff --git a/docs_src/request_body_limits/tutorial001.py b/docs_src/request_body_limits/tutorial001.py
+new file mode 100644
+index 0000000000000..191a6901d6dbe
+--- /dev/null
++++ b/docs_src/request_body_limits/tutorial001.py
+@@ -0,0 +1,22 @@
++from fastapi import APIRouter, FastAPI, UploadFile
++
++app = FastAPI(max_body_size=1 * 1024 * 1024)
++uploads = APIRouter(prefix="/uploads", max_body_size=100 * 1024 * 1024)
++
++
++@app.post("/items")
++def create_item(item: dict):
++    return item
++
++
++@uploads.post("/")
++def upload(file: UploadFile):
++    return {"filename": file.filename, "size": file.size}
++
++
++@uploads.post("/small", max_body_size=10 * 1024 * 1024)
++def small_upload(file: UploadFile):
++    return {"filename": file.filename, "size": file.size}
++
++
++app.include_router(uploads)
+diff --git a/pyproject.toml b/pyproject.toml
+index 4fbe20a26b8c0..ad2c497cd528a 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -42,7 +42,7 @@ classifiers = [
+     "Topic :: Internet :: WWW/HTTP",
+ ]
+ dependencies = [
+-    "starlette>=0.46.0",
++    "starlette>=1.6.0",
+     "anyio>=4.1.0",
+     "pydantic>=2.9.0",
+     "typing-extensions>=4.8.0",
+diff --git a/uv.lock b/uv.lock
+index 49a4a5403657e..c4f862e8673f4 100644
+--- a/uv.lock
++++ b/uv.lock
+@@ -943,7 +943,7 @@ requires-dist = [
+     { name = "python-multipart", marker = "extra == 'standard'", specifier = ">=0.0.18" },
+     { name = "python-multipart", marker = "extra == 'standard-no-fastapi-cloud-cli'", specifier = ">=0.0.18" },
+     { name = "pyyaml", marker = "extra == 'all'", specifier = ">=5.3.1" },
+-    { name = "starlette", specifier = ">=0.46.0" },
++    { name = "starlette", specifier = ">=1.6.0" },
+     { name = "typing-extensions", specifier = ">=4.8.0" },
+     { name = "typing-inspection", specifier = ">=0.4.2" },
+     { name = "uvicorn", extras = ["standard"], marker = "extra == 'all'", specifier = ">=0.12.0" },
+diff --git a/tests/test_tutorial/test_request_body_limits.py b/tests/test_tutorial/test_request_body_limits.py
+new file mode 100644
+index 0000000000000..a9988e7f370ce
+--- /dev/null
++++ b/tests/test_tutorial/test_request_body_limits.py
+@@ -0,0 +1,26 @@
++import pytest
++from fastapi.testclient import TestClient
++
++from docs_src.request_body_limits.tutorial001 import app
++
++client = TestClient(app)
++
++
++def test_item():
++    response = client.post("/items", json={"name": "Plumbus"})
++    assert response.status_code == 200
++    assert response.json() == {"name": "Plumbus"}
++
++
++@pytest.mark.parametrize("path", ["/uploads/", "/uploads/small"])
++def test_upload(path):
++    # Larger than the application default, within both upload limits.
++    contents = b"x" * (1024 * 1024 + 1)
++    response = client.post(path, files={"file": ("example.txt", contents)})
++    assert response.status_code == 200
++    assert response.json() == {"filename": "example.txt", "size": len(contents)}
++
++
++def test_item_limit():
++    response = client.post("/items", content=b"x" * (1024 * 1024 + 1))
++    assert response.status_code == 413

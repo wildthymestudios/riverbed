@@ -5,7 +5,7 @@ Thanks for helping. Riverbed gets better from real code it hasn't seen yet, so y
 ## What helps most, in order
 
 1. **A false alarm or a miss.** Open an issue with the "False alarm or miss" form. Pick the tool from the list, then give the input (for example a diff, or a trimmed piece of it), what the tool said, and what it should have said.
-2. **A test case.** Turn that report into a case in `evals/cases/`: a `change.diff`, a `task.txt` and an `expected.json`. Copy an existing case to see the shape. Test cases are the easiest contributions to review, and they're how the rules improve.
+2. **A test case.** Turn that report into a case in `evals/cases/`: a `change.diff`, a `task.txt` and an `expected.json`. Copy an existing case to see the shape. `expected.json` can also name the pile of each file, rules that must not fire, text the report must not contain, and the first rows of the reading order: see the top of `evals/test_focused_read.py`. A case from another project's code needs a license that allows it: keep its LICENSE file in the case folder and name the source in `expected.json`, as cases 15 to 20 do. Test cases are the easiest contributions to review, and they're how the rules improve.
 3. **A rule fix.** Change `skills/focused-read/rules.json` or `focused_read.py`, and include a test case that fails before your fix and passes after it.
 4. **Anything bigger:** open an issue first, so we can agree it fits before you spend time on it.
 

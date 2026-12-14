@@ -678,13 +678,14 @@ def classify_file_path(path, rules):
 
 def classify_hunk_content(hunk, rules, path=""):
     """A Signal for every content rule in rules.json whose pattern matches the
-    hunk's changed lines (target: added, removed or both).
+    hunk's changed code (target: added, removed or both; see Hunk.code_view),
+    so a pattern in a comment or docstring does not count.
 
     Example: an added "except:" line matches broad_except (Look).
     """
     signals = []
-    added_text = "\n".join(hunk.added)
-    removed_text = "\n".join(hunk.removed)
+    added_text = "\n".join(hunk.added_code)
+    removed_text = "\n".join(hunk.removed_code)
     texts = {"added": added_text, "removed": removed_text, "both": added_text + "\n" + removed_text}
     for r in rules["content_rules"]:
         if re.search(r["content"], texts[r.get("target", "added")], re.MULTILINE):
@@ -741,7 +742,9 @@ def detect_secret(hunk, path, rules):
     identifier never counts. Known key prefixes (sk-ant-, ghp_, AKIA, ...)
     count anywhere, quoted or not. Judged by the value alone: a value holding
     a fake marker (test, example, ...) or far shorter than a real key of its
-    prefix is a test value.
+    prefix is a test value. Unlike every other rule, this reads the raw added
+    lines, comments and docstrings included: a key in a comment is leaked all
+    the same.
 
     Example: password = "correct horse battery staple" is a Stop;
     password = settings.DB_PASSWORD is nothing; "sk-ant-x" is a test value.
@@ -886,13 +889,14 @@ DROP_COLUMN_NAME_RES = [
 
 
 def detect_drop_column(hunk):
-    """Stop when added lines drop a database column: SQL DROP COLUMN, Django
+    """Stop when added code drops a database column: SQL DROP COLUMN, Django
     RemoveField, Rails remove_column, Knex/TypeORM removeColumn. Names the
-    column when it can.
+    column when it can. Reads Hunk.code_view, so a comment or docstring that
+    mentions dropping a column is not a Stop; SQL in a string literal is code.
 
-    Example: ALTER TABLE orders DROP COLUMN legacy_sku -> "Drops column legacy_sku."
+    Example: run("ALTER TABLE orders DROP COLUMN legacy_sku") -> "Drops column legacy_sku."
     """
-    added_text = "\n".join(hunk.added)
+    added_text = "\n".join(hunk.added_code)
     if not DROP_COLUMN_TRIGGER_RE.search(added_text):
         return None
     for pat in DROP_COLUMN_NAME_RES:
@@ -1104,9 +1108,9 @@ def detect_new_function(hunk):
 
     Example: "+def apply_discount(total):" -> "New function apply_discount() added."
     """
-    removed_names = {_new_function_name(l) for l in hunk.removed} - {None}
+    removed_names = {_new_function_name(l) for l in hunk.removed_code} - {None}
     names = []
-    added = [t for i, (k, t) in enumerate(hunk.body) if k == "+" and i not in hunk.prose]
+    added = hunk.added_code
     for line in added:
         name = _new_function_name(line)
         if name and name not in removed_names and name not in names:
@@ -1330,7 +1334,8 @@ def describe_change(hunk, path=""):
 
 
 def detect_import_only(hunk):
-    """Skim when every changed line is an import (or blank).
+    """Skim when every changed line is an import (or blank). Reads raw lines:
+    it asks whether anything other than imports changed.
 
     Example: "-import os" "+import os, sys".
     """
@@ -1356,6 +1361,7 @@ def detect_comment_only(hunk):
 
 def detect_formatting_only(hunk):
     """Skim when the changed lines are the same once whitespace is stripped.
+    Reads raw lines: a comment change is not a formatting change.
 
     Example: a block re-indented from 2 spaces to 4.
     """

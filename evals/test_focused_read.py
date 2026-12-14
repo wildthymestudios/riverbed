@@ -1376,6 +1376,7 @@ def test_lockfiles_and_generated_files_are_skim():
     item = triage_diff(diff)[0]
     assert item["pile"] == "skim" and item["rule"] == "generated"
     # A committed key in a lockfile still stops.
+    # This is fake: not a real token, made up for this test.
     key = "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"
     assert triage_diff(_one_hunk("yarn.lock", [f"+  resolved https://{key}@npm.example.org/x"]))[0]["pile"] == "stop"
 
@@ -1633,6 +1634,27 @@ def test_a_binary_lockfile_is_skim():
     item = triage_diff(diff)[0]
     assert item["pile"] == "skim" and item["rule"] == "lockfile", item
 
+
+def test_drop_column_reads_code_not_comments_or_docstrings():
+    diff = _one_hunk("app/models.py", [
+        '+def migrate():',
+        '+    """Example: ALTER TABLE orders DROP COLUMN legacy_sku"""',
+        '+    # Later we may DROP COLUMN legacy_sku too.',
+        '+    return None',
+    ])
+    assert "drop_column" not in {r for _, r in _signals(diff)}
+    diff = _one_hunk("app/models.ts", ["+  // ALTER TABLE orders DROP COLUMN legacy_sku", "+  return null;"])
+    assert "drop_column" not in {r for _, r in _signals(diff)}
+    diff = _one_hunk("app/models.py", ["+    run('ALTER TABLE orders DROP COLUMN legacy_sku')"])
+    assert ("stop", "drop_column") in _signals(diff)
+
+
+def test_content_rules_read_code_not_comments():
+    diff = _one_hunk("app/cleanup.py", ["+    # never DELETE FROM users here", "+    return None"])
+    assert "delete_data" not in {r for _, r in _signals(diff)}
+    diff = _one_hunk("app/cleanup.py", ["+    db.execute('DELETE FROM users')"])
+    assert ("stop", "delete_data") in _signals(diff)
+
 # Token-shaped strings that secret scanners look for, by family. Written in
 # syntax both Python and git grep -E (POSIX extended) read the same way.
 TOKEN_FAMILIES = {
@@ -1644,6 +1666,7 @@ TOKEN_FAMILIES = {
 
 # The only token-shaped strings allowed in the repo. Each is fake, and labelled
 # fake where it is used. Add a new one here only with that label beside it.
+FAKE_LABEL = "This is fake: not a real token, made up for this test."
 KNOWN_FAKE_TOKENS = {
     "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7",  # This is fake: not a real token, made up for this test.
     "AKIAJ7QX2LM9VRT4WZ8N",  # This is fake: not a real token, made up for this test.
@@ -1659,11 +1682,19 @@ def test_no_unlabelled_token_shaped_strings_in_repo():
         cwd=str(REPO_ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     assert result.returncode in (0, 1), result.stderr.decode()
-    found = []
+    found, unlabelled = [], []
     # Each match is "<path>\0<line>\0<value>\n"; a path may itself hold a newline.
     for m in re.finditer(rb"([^\0]*)\0([0-9]+)\0([^\n]*)\n", result.stdout):
         name, line, value = (part.decode("utf-8", errors="replace") for part in m.groups())
         if value not in KNOWN_FAKE_TOKENS:
             family = next(f for f, pat in TOKEN_FAMILIES.items() if re.fullmatch(pat, value))
             found.append(f"{name}:{line} ({family})")
+        elif name.endswith(".py"):
+            # In code, the label sits on the line or the line above. (An eval case's
+            # change.diff keeps it in expected.json, so the detector reads a bare key.)
+            lines = (REPO_ROOT / name).read_text().splitlines()
+            n = int(line) - 1
+            if not any(FAKE_LABEL in l for l in lines[max(n - 1, 0):n + 1]):
+                unlabelled.append(f"{name}:{line}")
     assert not found, "token-shaped strings that are not known fakes: " + ", ".join(found)
+    assert not unlabelled, "known fake tokens without the fake label: " + ", ".join(unlabelled)

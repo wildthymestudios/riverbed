@@ -1,0 +1,29 @@
+{
+  "expected_overall_pile": "look",
+  "expected_rule": "comment_only",
+  "expected_files": {
+    "fastapi/dependencies/utils.py": "look",
+    "fastapi/routing.py": "look",
+    "uv.lock": "skim"
+  },
+  "not_expected_rules": [
+    "removed_assertion"
+  ],
+  "text_must_not_contain": [
+    "decorator",
+    "on_event",
+    "and will",
+    "assertions removed",
+    "read_items",
+    "changes Item",
+    "changes will"
+  ],
+  "notes": "fastapi/dependencies/utils.py moves two assert isinstance(...) runtime checks inside an if: not a test, and not a removed assertion. Docstring-only hunks (Doc(\"\"\"...\"\"\") text in applications.py, param_functions.py and routing.py) are Skim, and names in them (decorator, will) stay out of the rows. uv.lock is a lockfile: Skim. applications.py's rows name no function: git's hunk header there is a code sample from a docstring above the hunk (class Item, def read_items), so in Python only definitions the hunk itself shows are named.",
+  "source": {
+    "repository": "https://github.com/fastapi/fastapi",
+    "pull_request": "https://github.com/fastapi/fastapi/pull/16891",
+    "license": "MIT",
+    "copyright": "Copyright (c) 2018 Sebastián Ramírez",
+    "trimmed": "Only some files and hunks of the merged pull request; each kept hunk is unchanged. The license is in LICENSE next to this file."
+  }
+}

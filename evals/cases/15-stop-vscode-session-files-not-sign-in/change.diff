@@ -1,0 +1,551 @@
+diff --git a/src/vs/workbench/contrib/chat/common/chatSessionsService.ts b/src/vs/workbench/contrib/chat/common/chatSessionsService.ts
+index 0eb4eac4970381..43d283e7e0f776 100644
+--- a/src/vs/workbench/contrib/chat/common/chatSessionsService.ts
++++ b/src/vs/workbench/contrib/chat/common/chatSessionsService.ts
+@@ -714,6 +714,9 @@ export interface IChatSessionContentProvider {
+ 	 */
+ 	provideChatInputCompletions?(sessionResource: URI, params: IChatInputCompletionsParams, token: CancellationToken): Promise<IChatInputCompletionsResult | undefined>;
+ 
++	/** Optional. Asks for a suggestion for the session's input now: whether one is on offer once the request settled. */
++	requestInputSuggestion?(sessionResource: URI): Promise<boolean | undefined>;
++
+ 	/**
+ 	 * Optional. Trigger characters that, when typed in the chat input,
+ 	 * SHOULD cause the workbench to issue a `provideChatInputCompletions`
+@@ -1158,6 +1161,9 @@ export interface IChatSessionsService {
+ 	 */
+ 	provideChatInputCompletions(sessionResource: URI, params: IChatInputCompletionsParams, token: CancellationToken): Promise<IChatInputCompletionsResult | undefined>;
+ 
++	/** Asks the session's content provider for a suggestion for its input now. `undefined` when it offers none on request. */
++	requestInputSuggestion(sessionResource: URI): Promise<boolean | undefined>;
++
+ 	/**
+ 	 * Trigger characters announced by the content provider for the given
+ 	 * session type. Used to dynamically register Monaco completion
+diff --git a/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts b/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
+index e55f79e4f3e070..29fa0bedbe0a6d 100644
+--- a/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
++++ b/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts
+@@ -8440,9 +8440,8 @@ export class CopilotAgentSession extends Disposable {
+ 					const sdkPrompt = this._withPromptContextFallback(prompt);
+ 					const sent = sdkPrompt !== prompt ? { prompt: sdkPrompt, displayPrompt: displayPrompt ?? prompt } : { prompt, ...(displayPrompt ? { displayPrompt } : {}) };
+ 					// Next Action Prediction counts only a person's messages.
+-					const reported = messageSource === undefined ? this._nextActionPrediction?.beforeSend(nextActionSuggestion) : undefined;
+-					if (reported) {
+-						await reported;
++					if (messageSource === undefined) {
++						this._nextActionPrediction?.beforeSend(nextActionSuggestion);
+ 					}
+ 					return await this._wrapper.session.send({ ...sent, attachments: sdkAttachments?.length ? sdkAttachments : undefined, ...toCopilotMessageSourceOptions(messageSource, sendingTurn?.id) });
+ 				}
+@@ -9092,6 +9091,7 @@ export class CopilotAgentSession extends Disposable {
+ 			wrapper.onNextActionPredictionChanged,
+ 			this._nextActionPredictionOptionsNow().enabled === true,
+ 			this._logService,
++			() => this._nextActionPredictionSync,
+ 		));
+ 		this._wrapperDisposables.add(this._nextActionPredictionHub.register(bridge));
+ 		this._wrapperDisposables.add(wrapper.onUserMessage(e => !e.agentId && bridge.messageRecorded(e.data.messageId)));
+@@ -9198,12 +9198,8 @@ export class CopilotAgentSession extends Disposable {
+ 						this._logService.info(`[Copilot:${this.sessionId}] Steering message was withdrawn or cleared before it was sent: id=${steeringMessage.id}`);
+ 						return undefined;
+ 					}
+-					const reported = messageSource === undefined ? this._nextActionPrediction?.beforeSend(readNextActionSuggestion(steeringMessage.message._meta)) : undefined;
+-					if (reported) {
+-						await reported;
+-						if (this._pendingSteeringFlips.get(steeringMessage.id) !== pending) {
+-							return undefined;
+-						}
++					if (messageSource === undefined) {
++						this._nextActionPrediction?.beforeSend(readNextActionSuggestion(steeringMessage.message._meta));
+ 					}
+ 					const messageId = this._otelService.withTraceContext(traceContext, () => this._wrapper.session.send({
+ 						prompt: steeringPrompt,
+diff --git a/src/vs/workbench/contrib/chat/common/sessionObserver/chatSessionObserver.ts b/src/vs/workbench/contrib/chat/common/sessionObserver/chatSessionObserver.ts
+index a67ccde32dae17..4a0e03c026ea62 100644
+--- a/src/vs/workbench/contrib/chat/common/sessionObserver/chatSessionObserver.ts
++++ b/src/vs/workbench/contrib/chat/common/sessionObserver/chatSessionObserver.ts
+@@ -24,6 +24,8 @@ export interface IChatInputSuggestionQuestionAnswer {
+ export interface IChatInputSuggestion {
+ 	readonly id: string;
+ 	readonly text?: string;
++	/** The user took it with Tab before, as in a window since reloaded: it isn't offered again over an empty input. */
++	readonly taken?: boolean;
+ 	readonly answer?: {
+ 		readonly questionId?: string;
+ 		readonly reviewId?: string;
+@@ -53,6 +55,11 @@ export function suggestedAnswerForQuestion(answer: IChatInputSuggestion['answer'
+ 	return { selectedOptions: answer.selectedOptions, ...(count <= 1 ? { freeform: answer.freeform } : {}) };
+ }
+ 
++/** The option each suggested pick names: the one equal to it, or else the first that is it with a description. */
++export function suggestedOptionLabels(picks: readonly string[] | undefined, labels: readonly string[]): string[] {
++	return (picks ?? []).flatMap(p => labels.find(l => l === p) ?? labels.find(l => l.startsWith(`${p} - `)) ?? []);
++}
++
+ export type ChatInputSuggestionState = 'shown' | 'accepted' | 'rejected';
+ 
+ export interface IChatInputSuggestionEvent {
+@@ -72,11 +79,17 @@ export interface IChatRequestSubmission {
+ export interface IChatInputAnswerSurface extends IDisposable {
+ 	readonly answer: IChatInputSuggestion['answer'];
+ 	readonly onDidChangeAnswer: Event<void>;
+-	reportInteraction(state: 'shown' | 'accepted'): void;
++	/** With the suggestion's `words` the user took into their answer, when they took words. */
++	reportInteraction(state: 'shown' | 'accepted', words?: string): void;
+ 	/** With each question's own answer, in order, when there are several. */
+-	submit(selected: readonly string[], text: string, questions?: readonly { readonly selected: readonly string[]; readonly words: string }[]): void;
++	submit(selected: readonly string[], text: string, questions?: readonly { readonly selected: readonly string[]; readonly words: string; readonly options?: readonly string[] }[]): void;
+ 	/** Offers the question at `index` of the carousel's `count` its suggested words in the answer box of `model`. */
+ 	bindAnswerBox(model: ITextModel, index: number, count: number): IDisposable;
++	/**
++	 * Tells what an answer box that isn't a carousel question's now holds, or with `index` the words question `index` saved,
++	 * so a take of the suggestion's words they no longer start from is forgotten.
++	 */
++	noteWords(words: string, index?: number): void;
+ 	/** Tells that question `index`'s answer box has focus, or with `focused` false that it lost it or went away, which clears the focus only while it is still that question's. */
+ 	focusAnswer(index: number, focused?: boolean): void;
+ }
+@@ -89,10 +102,14 @@ export interface IChatInputSuggestionService {
+ 	getSuggestion(session: URI): IChatInputSuggestion | undefined;
+ 	/** The id of the composer reply the user took with Tab and still holds. */
+ 	getTakenSuggestion(session: URI): string | undefined;
++	/** Shows the composer suggestion `id` the user asked for, also one they took and cleared: whether the input can show it. */
++	showRequested(session: URI, id: string): boolean;
+ 	readonly onDidChangeSuggestions: Event<URI>;
+ 	readonly onDidChangeSuggestionState: Event<IChatInputSuggestionEvent>;
+ 	readonly onDidSubmitRequest: Event<IChatRequestSubmission>;
+ 	claimAnswerSurface(session: URI, kind: 'answer' | 'planDecision', requestId: string | undefined): IChatInputAnswerSurface;
++	/** Whether a question or plan review of the session is open for an answer. */
++	hasAnswerSurface(session: URI): boolean;
+ 	/** The carousel question whose answer box has focus in the session, as its surface tells. */
+ 	getFocusedAnswer(session: URI): { readonly requestId: string; readonly question: number } | undefined;
+ 	readonly onDidChangeFocusedAnswer: Event<URI>;
+@@ -156,6 +173,9 @@ export interface IChatSuggestedRequestService {
+ }
+ 
+ export const NextActionPredictionEnabledSettingId = 'chat.nextActionPrediction.enabled';
++/** Asks Next Action Prediction for a suggestion for the focused chat input now. */
++export const NextActionPredictionSuggestCommandId = 'chat.nextActionPrediction.suggest';
++export const NextActionPredictionSuggestOnRequestSettingId = 'chat.nextActionPrediction.suggest.onRequest';
+ export const NextActionPredictionNotificationsSettingId = 'chat.nextActionPrediction.notifications.enabled';
+ export const NextActionPredictionHarnessAnswerQuestionsSettingId = 'chat.nextActionPrediction.harness.answerQuestions';
+ export const NextActionPredictionHarnessApplySteersSettingId = 'chat.nextActionPrediction.harness.applySteers';
+diff --git a/src/vs/workbench/contrib/chat/browser/sessionObserver/sessionObserver.contribution.ts b/src/vs/workbench/contrib/chat/browser/sessionObserver/sessionObserver.contribution.ts
+index 95a622b41d7d32..fbef30cecf2121 100644
+--- a/src/vs/workbench/contrib/chat/browser/sessionObserver/sessionObserver.contribution.ts
++++ b/src/vs/workbench/contrib/chat/browser/sessionObserver/sessionObserver.contribution.ts
+@@ -6,9 +6,9 @@
+ import { localize } from '../../../../../nls.js';
+ import { ConfigurationScope, Extensions as ConfigurationExtensions, IConfigurationRegistry } from '../../../../../platform/configuration/common/configurationRegistry.js';
+ import { Registry } from '../../../../../platform/registry/common/platform.js';
+-import { NextActionPredictionEnabledSettingId, NextActionPredictionHarnessAnswerQuestionsSettingId, NextActionPredictionHarnessApplySteersSettingId, NextActionPredictionNotificationsSettingId, NextActionPredictionWorkIqSettingId } from '../../common/sessionObserver/chatSessionObserver.js';
++import { NextActionPredictionEnabledSettingId, NextActionPredictionHarnessAnswerQuestionsSettingId, NextActionPredictionHarnessApplySteersSettingId, NextActionPredictionNotificationsSettingId, NextActionPredictionSuggestOnRequestSettingId, NextActionPredictionWorkIqSettingId } from '../../common/sessionObserver/chatSessionObserver.js';
+ import '../agentSessions/agentHost/agentHostNextActionPredictionActions.js';
+-import { AgentHostNextActionPredictionEnabledConfigKey, AgentHostNextActionPredictionEnabledDefault, AgentHostNextActionPredictionHarnessAnswerQuestionsConfigKey, AgentHostNextActionPredictionHarnessApplySteersConfigKey, AgentHostNextActionPredictionWorkIqConfigKey } from '../../../../../platform/agentHost/common/agentHostSchema.js';
++import { AgentHostNextActionPredictionEnabledConfigKey, AgentHostNextActionPredictionEnabledDefault, AgentHostNextActionPredictionHarnessAnswerQuestionsConfigKey, AgentHostNextActionPredictionHarnessApplySteersConfigKey, AgentHostNextActionPredictionSuggestAnswersConfigKey, AgentHostNextActionPredictionSuggestPlanReviewsConfigKey, AgentHostNextActionPredictionSuggestRedraftsConfigKey, AgentHostNextActionPredictionSuggestRepliesConfigKey, AgentHostNextActionPredictionSuggestSteersConfigKey, AgentHostNextActionPredictionWorkIqConfigKey } from '../../../../../platform/agentHost/common/agentHostSchema.js';
+ 
+ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).registerConfiguration({
+ 	id: 'chat',
+@@ -54,5 +54,58 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
+ 			tags: ['experimental', 'advanced'],
+ 			agentHost: { key: AgentHostNextActionPredictionHarnessApplySteersConfigKey },
+ 		},
++		'chat.nextActionPrediction.suggest.replies': {
++			type: 'boolean',
++			description: localize('chat.nextActionPrediction.suggest.replies', "Suggest a reply when the agent hands back. A suggestion you ask for is not affected."),
++			default: true,
++			scope: ConfigurationScope.APPLICATION,
++			tags: ['experimental', 'advanced'],
++			experiment: { mode: 'auto' },
++			agentHost: { key: AgentHostNextActionPredictionSuggestRepliesConfigKey },
++		},
++		'chat.nextActionPrediction.suggest.steers': {
++			type: 'boolean',
++			description: localize('chat.nextActionPrediction.suggest.steers', "Suggest a correction while the agent works. A suggestion you ask for is not affected."),
++			default: true,
++			scope: ConfigurationScope.APPLICATION,
++			tags: ['experimental', 'advanced'],
++			experiment: { mode: 'auto' },
++			agentHost: { key: AgentHostNextActionPredictionSuggestSteersConfigKey },
++		},
++		'chat.nextActionPrediction.suggest.redrafts': {
++			type: 'boolean',
++			description: localize('chat.nextActionPrediction.suggest.redrafts', "Suggest how to continue the message you are typing. A suggestion you ask for is not affected."),
++			default: true,
++			scope: ConfigurationScope.APPLICATION,
++			tags: ['experimental', 'advanced'],
++			experiment: { mode: 'auto' },
++			agentHost: { key: AgentHostNextActionPredictionSuggestRedraftsConfigKey },
++		},
++		'chat.nextActionPrediction.suggest.answers': {
++			type: 'boolean',
++			description: localize('chat.nextActionPrediction.suggest.answers', "Suggest answers to the agent's questions. A suggestion you ask for is not affected."),
++			default: true,
++			scope: ConfigurationScope.APPLICATION,
++			tags: ['experimental', 'advanced'],
++			experiment: { mode: 'auto' },
++			agentHost: { key: AgentHostNextActionPredictionSuggestAnswersConfigKey },
++		},
++		'chat.nextActionPrediction.suggest.planReviews': {
++			type: 'boolean',
++			description: localize('chat.nextActionPrediction.suggest.planReviews', "Suggest a response to the agent's plan. A suggestion you ask for is not affected."),
++			default: true,
++			scope: ConfigurationScope.APPLICATION,
++			tags: ['experimental', 'advanced'],
++			experiment: { mode: 'auto' },
++			agentHost: { key: AgentHostNextActionPredictionSuggestPlanReviewsConfigKey },
++		},
++		[NextActionPredictionSuggestOnRequestSettingId]: {
++			type: 'boolean',
++			description: localize('chat.nextActionPrediction.suggest.onRequest', "Suggest a message when you ask for one with Suggest Next Message. Automatic suggestions are not affected."),
++			default: true,
++			scope: ConfigurationScope.APPLICATION,
++			tags: ['experimental', 'advanced'],
++			experiment: { mode: 'auto' },
++		},
+ 	},
+ });
+diff --git a/src/vs/workbench/contrib/chat/browser/chatSessions/chatSessions.contribution.ts b/src/vs/workbench/contrib/chat/browser/chatSessions/chatSessions.contribution.ts
+index 4292207c5a701b..45c26beb1ed648 100644
+--- a/src/vs/workbench/contrib/chat/browser/chatSessions/chatSessions.contribution.ts
++++ b/src/vs/workbench/contrib/chat/browser/chatSessions/chatSessions.contribution.ts
+@@ -1102,6 +1102,11 @@ export class ChatSessionsService extends Disposable implements IChatSessionsServ
+ 		return provider.provideChatInputCompletions(sessionResource, params, token);
+ 	}
+ 
++	async requestInputSuggestion(sessionResource: URI): Promise<boolean | undefined> {
++		const sessionType = getChatSessionType(sessionResource);
++		return this._contentProviders.get(this._resolveToPrimaryType(sessionType) || sessionType)?.requestInputSuggestion?.(sessionResource);
++	}
++
+ 	resolveChatResponseUri(sessionResource: URI, href: string, kind: 'link' | 'image'): string {
+ 		const sessionType = getChatSessionType(sessionResource);
+ 		const resolvedType = this._resolveToPrimaryType(sessionType) || sessionType;
+diff --git a/src/vs/workbench/contrib/chat/browser/remoteAgentHost/cloudSandboxTaskSessionRegistration.ts b/src/vs/workbench/contrib/chat/browser/remoteAgentHost/cloudSandboxTaskSessionRegistration.ts
+index acc13b33bac38e..cd2769a51136d7 100644
+--- a/src/vs/workbench/contrib/chat/browser/remoteAgentHost/cloudSandboxTaskSessionRegistration.ts
++++ b/src/vs/workbench/contrib/chat/browser/remoteAgentHost/cloudSandboxTaskSessionRegistration.ts
+@@ -73,6 +73,7 @@ export class CloudSandboxTaskSessionRegistration extends Disposable {
+ 			provideChatSessionContent: (resource, token) => routing.open(resource, token),
+ 			resolveChatResponseUri: (resource, href, kind) => routing.handler(resource)?.resolveChatResponseUri?.(resource, href, kind) ?? href,
+ 			provideChatInputCompletions: async (resource, params, token) => routing.handler(resource)?.provideChatInputCompletions?.(resource, params, token),
++			requestInputSuggestion: async resource => routing.handler(resource)?.requestInputSuggestion?.(resource),
+ 			provideChatInputCompletionTriggerCharacters: () => routing.completionTriggerCharacters(),
+ 			onDidChangeChatInputCompletionTriggerCharacters: routing.onDidChangeCompletionTriggerCharacters,
+ 			updateChatSessionMetadata: (resource, metadata) => routing.handler(resource)?.updateChatSessionMetadata?.(resource, metadata) ?? false,
+diff --git a/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts b/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+index f4bb444a2b309e..d4e952c4ff7f00 100644
+--- a/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
++++ b/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts
+@@ -1468,6 +1468,8 @@ export class AgentHostSessionHandler extends Disposable implements IChatSessionC
+ 	private readonly _chatURIsBySessionResource = new ResourceMap<string>();
+ 	private readonly _nextActionPrediction: AgentHostNextActionPrediction | undefined;
+ 	private readonly _nextActionPredictionBindings = this._register(new DisposableResourceMap());
++	/** By session, what sends the input the user just typed now instead of after its debounce. */
++	private readonly _inputFlushes = new ResourceMap<Set<() => unknown>>();
+ 	/** Per-session subscription to chat model pending request changes. */
+ 	private readonly _pendingMessageSubscriptions = this._register(new DisposableResourceMap());
+ 	private readonly _remotePendingMessageProjections = new ResourceSet();
+@@ -1808,6 +1810,28 @@ export class AgentHostSessionHandler extends Disposable implements IChatSessionC
+ 		return !!autoModelId && !!this._languageModelsService.lookupLanguageModel(autoModelId)?.autoModelFusion;
+ 	}
+ 
++	async requestInputSuggestion(sessionResource: URI): Promise<boolean | undefined> {
++		if (!this._nextActionPrediction) {
++			return undefined;
++		}
++		// The runtime suggests from the input the host holds: what the user just typed goes there first.
++		await Promise.all([...this._inputFlushes.get(sessionResource) ?? []].map(flush => flush()));
++		const outcome = await this._nextActionPrediction.suggest(sessionResource);
++		return outcome?.suggestionId !== undefined && this._nextActionPrediction.showRequested(sessionResource, outcome.suggestionId);
++	}
++
++	private _flushOnRequest(sessionResource: URI, flush: () => unknown): IDisposable {
++		const flushes = this._inputFlushes.get(sessionResource) ?? new Set();
++		this._inputFlushes.set(sessionResource, flushes);
++		flushes.add(flush);
++		return toDisposable(() => {
++			flushes.delete(flush);
++			if (!flushes.size && this._inputFlushes.get(sessionResource) === flushes) {
++				this._inputFlushes.delete(sessionResource);
++			}
++		});
++	}
++
+ 	async provideChatInputCompletions(sessionResource: URI, params: IChatInputCompletionsParams, token: CancellationToken): Promise<IChatInputCompletionsResult | undefined> {
+ 		let backendSession: URI;
+ 		if (isUntitledChatSession(sessionResource)) {
+@@ -5891,6 +5915,7 @@ export class AgentHostSessionHandler extends Disposable implements IChatSessionC
+ 			}
+ 			pending.clear();
+ 		}, NEXT_ACTION_PREDICTION_DRAFT_SYNC_DEBOUNCE_MS));
++		store.add(this._flushOnRequest(opts.sessionResource, () => scheduler.flush()));
+ 		carousel.onDidChangeAnswerText = (questionId, text) => {
+ 			if (part$.get().response === undefined && this._nextActionPrediction?.isServed(opts.sessionResource)) {
+ 				pending.set(questionId, text);
+@@ -7948,6 +7973,7 @@ export class AgentHostSessionHandler extends Disposable implements IChatSessionC
+ 			const delay = this._nextActionPrediction?.isServed(sessionResource) ? NEXT_ACTION_PREDICTION_DRAFT_SYNC_DEBOUNCE_MS : undefined;
+ 			delayer.trigger(() => syncDraft(state), delay).catch(() => { /* delayer disposed */ });
+ 		}));
++		store.add(this._flushOnRequest(sessionResource, () => delayer.isTriggered() ? delayer.trigger(() => syncDraft(inputModel.state.get()), 0) : undefined));
+ 		store.add(chatSubscription.onDidChange(() => {
+ 			const remoteDraft = readRemoteDraft();
+ 			if (remoteDraft === lastRemoteDraft) {
+diff --git a/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts b/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
+index 44b7aa14be6f7e..745ac31cb90818 100644
+--- a/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
++++ b/src/vs/workbench/contrib/chat/browser/widget/chatWidget.ts
+@@ -86,7 +86,9 @@ import { IChatTodoListService } from '../../common/tools/chatTodoListService.js'
+ import { recoverAttachmentMentions } from '../../common/attachments/chatInlineAttachments.js';
+ import { ChatRequestVariableSet, ChatSessionReferenceVariableId, IChatRequestTranscriptContextVariableEntry, IChatRequestVariableEntry, isPastedTextArtifact, isPromptFileVariableEntry, isPromptTextVariableEntry, isWorkspaceVariableEntry, PromptFileVariableKind, toPromptFileVariableEntry } from '../../common/attachments/chatVariableEntries.js';
+ import { ChatViewModel, IChatResponseViewModel, IChatScheduledRequestEditing, IChatScheduledRequestViewModel, IChatViewModelChangeEvent, isSuggestedRequestVM, isRequestVM, isResponseVM, isScheduledRequestVM } from '../../common/model/chatViewModel.js';
+-import { IChatSuggestedRequestService } from '../../common/sessionObserver/chatSessionObserver.js';
++import { IChatSuggestedRequestService, NextActionPredictionEnabledSettingId, NextActionPredictionSuggestCommandId, NextActionPredictionSuggestOnRequestSettingId } from '../../common/sessionObserver/chatSessionObserver.js';
++import { isCopilotAgentHostProvider } from '../../../../../platform/agentHost/common/agentHostSessionType.js';
++import { IKeybindingService } from '../../../../../platform/keybinding/common/keybinding.js';
+ import { ChatMessageRole, IChatMessage } from '../../common/languageModels.js';
+ import { ChatAgentLocation, ChatConfiguration, ChatModeKind, ChatPermissionLevel, CONTINUE_CHAT_IN_COPILOT_ACTION_ID, getAgentHostSessionResource, IResolvedNewChatSessionType, isLocalChatSessionSubjectToManagedPolicy, managedPolicyRequiresAgentHostMessage, ThinkingDisplayMode } from '../../common/constants.js';
+ import { IManagedSettingsService, requiresCopilotAgentHost } from '../../../../../platform/policy/common/copilotManagedSettings.js';
+@@ -793,9 +795,16 @@ export class ChatWidget extends Disposable implements IChatWidget {
+ 		@IAgentHostPolicyContinuationService private readonly policyContinuationService: IAgentHostPolicyContinuationService,
+ 		@IChatOpenDiagnosticsService private readonly chatOpenDiagnosticsService: IChatOpenDiagnosticsService,
+ 		@IChatSuggestedRequestService private readonly suggestedRequestService: IChatSuggestedRequestService,
++		@IKeybindingService private readonly keybindingService: IKeybindingService,
+ 	) {
+ 		super();
+ 		this.requestParser = instantiationService.createInstance(ChatRequestParser);
++		// The empty input names the key that asks Next Action Prediction for a suggestion, as it is bound now, once the chat has a session.
++		this._register(Event.any(
++			keybindingService.onDidUpdateKeybindings,
++			Event.filter(configurationService.onDidChangeConfiguration, event => event.affectsConfiguration(NextActionPredictionEnabledSettingId) || event.affectsConfiguration(NextActionPredictionSuggestOnRequestSettingId)),
++			Event.filter(contextKeyService.onDidChangeContext, event => event.affectsSome(new Set([ChatContextKeys.chatSessionIsEmpty.key]))),
++		)(() => this._applyInputPlaceholder()));
+ 		this._persistentContentHeight = viewOptions.persistentContentHeight ?? 0;
+ 		this.policyRequiresAgentHost = observableFromEvent(this, Event.any(
+ 			managedSettingsService.onDidChangeManagedSettings,
+@@ -3396,9 +3405,11 @@ export class ChatWidget extends Disposable implements IChatWidget {
+ 			this.renderFollowups();
+ 			this.renderChatSuggestNextWidget();
+ 		}));
+-		// Also when the selected agent's file changes its `argument-hint` in place.
++		// Also when the selected agent's file changes its `argument-hint` in place, or the sandbox toggles
++		// (`bindSandboxPlaceholder` leaves a placeholder that names the suggestion key alone).
+ 		store.add(autorun(reader => {
+ 			input.currentModeObs.read(reader).argumentHint?.read(reader);
++			input.sandboxToggleChecked.read(reader);
+ 			this._applyInputPlaceholder();
+ 		}));
+ 		if (!isInlineEdit) {
+@@ -3950,7 +3961,10 @@ export class ChatWidget extends Disposable implements IChatWidget {
+ 	/** Shows `placeholder` in the input, unless the host supplies its own. */
+ 	private _updateInputPlaceholder(placeholder: string | undefined): void {
+ 		const base = this.viewOptions.inputPlaceholder ?? placeholder;
+-		this.inputEditor?.updateOptions({ placeholder: base && getSandboxPlaceholder(base, this.input.sandboxToggleChecked.get()) });
++		const key = base && isCopilotAgentHostProvider(this._lockedAgent?.agentHostProviderId) && this.configurationService.getValue<boolean>(NextActionPredictionEnabledSettingId) === true
++			&& this.configurationService.getValue<boolean>(NextActionPredictionSuggestOnRequestSettingId) !== false && this._sessionIsEmptyContextKey.get() === false ? this.keybindingService.lookupKeybinding(NextActionPredictionSuggestCommandId)?.getLabel() : undefined;
++		const hinted = base && key ? localize('chat.input.placeholder.suggestHint', "{0} ({1} to suggest)", base, key) : base;
++		this.inputEditor?.updateOptions({ placeholder: hinted && getSandboxPlaceholder(hinted, this.input.sandboxToggleChecked.get()) });
+ 	}
+ 
+ 	private clearEditedSuggestedRequest(input: ChatInputPart): void {
+diff --git a/src/vs/workbench/contrib/chat/test/common/mockChatSessionsService.ts b/src/vs/workbench/contrib/chat/test/common/mockChatSessionsService.ts
+index 4ce5236a77cd65..03ce2dd64ffd17 100644
+--- a/src/vs/workbench/contrib/chat/test/common/mockChatSessionsService.ts
++++ b/src/vs/workbench/contrib/chat/test/common/mockChatSessionsService.ts
+@@ -232,6 +232,10 @@ export class MockChatSessionsService implements IChatSessionsService {
+ 		return provider.provideChatInputCompletions(sessionResource, params, token);
+ 	}
+ 
++	async requestInputSuggestion(sessionResource: URI): Promise<boolean | undefined> {
++		return this.contentProviders.get(getChatSessionType(sessionResource))?.requestInputSuggestion?.(sessionResource);
++	}
++
+ 	resolveChatResponseUri(sessionResource: URI, href: string, kind: 'link' | 'image'): string {
+ 		const sessionType = getChatSessionType(sessionResource);
+ 		return this.contentProviders.get(sessionType)?.resolveChatResponseUri?.(sessionResource, href, kind) ?? href;
+diff --git a/src/vs/platform/agentHost/test/node/copilotNextActionPrediction.test.ts b/src/vs/platform/agentHost/test/node/copilotNextActionPrediction.test.ts
+index 5dc1f3a6bbcae1..ffa2d0376eff2f 100644
+--- a/src/vs/platform/agentHost/test/node/copilotNextActionPrediction.test.ts
++++ b/src/vs/platform/agentHost/test/node/copilotNextActionPrediction.test.ts
+@@ -692,8 +770,8 @@ suite('CopilotNextActionPrediction', () => {
+ 		set('q1', PendingMessageKind.Queued, withNextActionSuggestion(undefined, { id: 's' }));
+ 		set('q2', PendingMessageKind.Steering, withNextActionSuggestion(undefined, { id: 's' }));
+ 		set('q3', PendingMessageKind.Queued, undefined);
++		bridge.beforeSend({ id: 's' });
+ 		assert.deepStrictEqual(session.reports.map(r => [r.suggestionId, r.action]), [['s', 'accepted']]);
+-		assert.strictEqual(bridge.beforeSend({ id: 's' }), undefined);
+ 	});
+ 
+ 	test('a turn the host sends from a take attributes the take to the turn, through the coordinator', async () => {
+@@ -733,17 +811,17 @@ suite('CopilotNextActionPrediction', () => {
+ 		steer('s', 1);
+ 		bridge.report({ suggestionId: 's', action: 'accepted' });
+ 		// A message queued before the edit goes when the turn ends.
+-		await bridge.beforeSend(undefined);
++		bridge.beforeSend(undefined);
+ 		assert.deepStrictEqual(session.reports.map(r => [r.suggestionId, r.action]), [['s', 'accepted'], ['s', 'dismissed']]);
+-		assert.strictEqual(bridge.beforeSend(undefined), undefined);
++		bridge.beforeSend(undefined);
+ 		// The edited steer's own send keeps it, and an edit the window cleared itself isn't ended again.
+ 		steer('s2', 2);
+ 		bridge.report({ suggestionId: 's2', action: 'accepted' });
+-		assert.strictEqual(bridge.beforeSend({ id: 's2' }), undefined);
++		bridge.beforeSend({ id: 's2' });
+ 		steer('s3', 3);
+ 		bridge.report({ suggestionId: 's3', action: 'accepted' });
+ 		bridge.report({ suggestionId: 's3', action: 'dismissed' });
+-		assert.strictEqual(bridge.beforeSend(undefined), undefined);
++		bridge.beforeSend(undefined);
+ 		assert.deepStrictEqual(session.reports.slice(2).map(r => [r.suggestionId, r.action]), [['s2', 'accepted'], ['s3', 'accepted'], ['s3', 'dismissed']]);
+ 	});
+ 
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 3602db420b8e06..cbc5c6a6cb6ce8 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -219,8 +219,8 @@ importers:
+         specifier: ^3.2.13
+         version: 3.2.13(tslib@2.8.1)
+       '@microsoft/copilot-sdk':
+-        specifier: 2.0.12-preview.2
+-        version: 2.0.12-preview.2
++        specifier: 2.0.13-preview.4
++        version: 2.0.13-preview.4
+       '@microsoft/dev-tunnels-connections':
+         specifier: ^1.3.61
+         version: 1.3.61(@microsoft/dev-tunnels-ssh-tcp@3.12.22)(@microsoft/dev-tunnels-ssh@3.12.22)
+@@ -3942,52 +3942,52 @@ packages:
+   '@microsoft/applicationinsights-web-snippet@1.0.1':
+     resolution: {integrity: sha512-2IHAOaLauc8qaAitvWS+U931T+ze+7MNWrDHY47IENP5y2UA0vqJDu67kWZDdpCN1fFC77sfgfB+HV7SrKshnQ==}
+ 
+-  '@microsoft/copilot-sdk-darwin-arm64@2.0.12-preview.2':
+-    resolution: {integrity: sha512-AeKwM4fjnfiobSVOwTyfrWCzYxXCjemfbgzbEi2vmA0TLFHlVeaPOrLmFPhpoVrKwfFkYL6oqgRcxtT2qw7mqg==}
++  '@microsoft/copilot-sdk-darwin-arm64@2.0.13-preview.4':
++    resolution: {integrity: sha512-KaaE5NktgQMwugQio2fDywLzmjC1XbF/Oy6c2k76dLxzfz6C4Pt+2uyusjxnNO7PYy9YF7tYX67ov7PbWwmDog==}
+     cpu: [arm64]
+     os: [darwin]
+ 
+-  '@microsoft/copilot-sdk-darwin-x64@2.0.12-preview.2':
+-    resolution: {integrity: sha512-mOGYRaz0b+QD50Zs8T3c6ntOvjc5cBK5+Ot4pa+zXqRTFtJVCNiuuZxkV6LifbyuwG1W4SJ/GxcEyWUiOlXx3w==}
++  '@microsoft/copilot-sdk-darwin-x64@2.0.13-preview.4':
++    resolution: {integrity: sha512-YzhmK4012N4e9/ImhfV+h/VyEyl4NDRGpxqwDBzvU2p8b/seOdrwBUdlUyHb6yT4grZ3FncYa/TyJn6wBUvldw==}
+     cpu: [x64]
+     os: [darwin]
+ 
+-  '@microsoft/copilot-sdk-linux-arm64@2.0.12-preview.2':
+-    resolution: {integrity: sha512-S3gPpO+beNpDpa7CnwsVUPzJGYjGF4Q4gmZyHH7fygOD+OEAr+Uj6q1qTHN0c1YyJi8+UL3NT2ybFBztYlcpDw==}
++  '@microsoft/copilot-sdk-linux-arm64@2.0.13-preview.4':
++    resolution: {integrity: sha512-hC7dJaMtxS8yIpLubBCMUDOOklelsWsj5xdmXFSOiM1zwTIcw9i5Kg1q8mMyb8VhYQyLQPL47sNU1lUQ6m7EAw==}
+     cpu: [arm64]
+     os: [linux]
+     libc: [glibc]
+ 
+-  '@microsoft/copilot-sdk-linux-x64@2.0.12-preview.2':
+-    resolution: {integrity: sha512-eVG0EZJSx24yuz5epa9qAUgmgf4DFjSxiTdtegXhRp2ix9x+pjR+08oEbWMDK5xSDK7TRRexxs4PyhZ1R+0Anw==}
++  '@microsoft/copilot-sdk-linux-x64@2.0.13-preview.4':
++    resolution: {integrity: sha512-2SM9gFhQpkHeVJbXshvWw7VK2XSIHCTQ1LwLbqiCjk4NgiI6O7P0CRTAHZtKP/1IMcFDA5hWJAPcCkRwHDtPRQ==}
+     cpu: [x64]
+     os: [linux]
+     libc: [glibc]
+ 
+-  '@microsoft/copilot-sdk-linuxmusl-arm64@2.0.12-preview.2':
+-    resolution: {integrity: sha512-UNA2QzHUIl7ImQeo+6gcdo3zcUjMZB1eMB7FkYCt2WEF3y2vWb75xDC44jt7NdNqm9NHqRSIrA4tA6vrWtDJmw==}
++  '@microsoft/copilot-sdk-linuxmusl-arm64@2.0.13-preview.4':
++    resolution: {integrity: sha512-24q4IeNSQI9UIhm6F+zPNcbFD1JPPFohzlEnpqAfnzlhcxTcRzSdCwGemyYIr16hO8cqQXPV5k99VIHwtoNVnw==}
+     cpu: [arm64]
+     os: [linux]
+     libc: [musl]
+ 
+-  '@microsoft/copilot-sdk-linuxmusl-x64@2.0.12-preview.2':
+-    resolution: {integrity: sha512-lJI+3F+R8aTp6uX9eAfJfHPcnZWne2o8dmBVsbJykstlaQpaTGNv/OrV5Wl+qIB54si1j4aQVsr7Umrc9u/PuQ==}
++  '@microsoft/copilot-sdk-linuxmusl-x64@2.0.13-preview.4':
++    resolution: {integrity: sha512-WJk536/iQRx8NOCY6+AAKyFafyFwaDcY+09BBo7seKUboYHk0radwKFFzIetmINvzdUgVwPGQxo1PInLXlruuA==}
+     cpu: [x64]
+     os: [linux]
+     libc: [musl]
+ 
+-  '@microsoft/copilot-sdk-win32-arm64@2.0.12-preview.2':
+-    resolution: {integrity: sha512-x53qbcwT6tIFFxPGY77m1gpRtrn7UmPPkLPCnKoDyeHSOvlYIe3v6WweU63CoRZ1/jUFi5UeqvYuMlwLQqiTPA==}
++  '@microsoft/copilot-sdk-win32-arm64@2.0.13-preview.4':
++    resolution: {integrity: sha512-JZAx1TmCugAMdk7hsS1QY7Yydg+VFa/HeIGnOx5c5zIYlWJeGOczdnQoNCAUTyOnKx4r2b/ZpHhEDr793r2bLw==}
+     cpu: [arm64]
+     os: [win32]
+ 
+-  '@microsoft/copilot-sdk-win32-x64@2.0.12-preview.2':
+-    resolution: {integrity: sha512-6NTBVtB/1q5ogEK/FTE4rZ/jVUj4Sa93fJXdR+2ka4nTJOA3iUlwhRY8oa1bWpBiDPW/eKrFZ2cxVIxwahIOtg==}
++  '@microsoft/copilot-sdk-win32-x64@2.0.13-preview.4':
++    resolution: {integrity: sha512-3vZX5VSAq1TS6cEsBJ5WH7AaxpoLIq3GXDWrDNp4xaIH2Sdk5b6Tdy/TB5/LrY9gJveDCpukDRjSbnciLoh5kw==}
+     cpu: [x64]
+     os: [win32]
+ 
+-  '@microsoft/copilot-sdk@2.0.12-preview.2':
+-    resolution: {integrity: sha512-9FcKQJsjefqZV6wsdqgt0FqxyMA2aZ1TiLI1CETXSdQVNPhrIxzjkkngPSPeV7kPCTzM1Q5pXM0u/cG7D/SOLQ==}
++  '@microsoft/copilot-sdk@2.0.13-preview.4':
++    resolution: {integrity: sha512-G02HsEbp1mm2oLZ3Zjw1/Wk/vSEMUT/St9NwEKQaKRS0587thGK8+CwlBogsoLs70toxk/03uI4TrQ11xUTihA==}
+     engines: {node: ^20.19.0 || >=22.12.0}
+ 
+   '@microsoft/dev-tunnels-connections@1.3.61':
+@@ -14427,45 +14427,45 @@ snapshots:
+ 
+   '@microsoft/applicationinsights-web-snippet@1.0.1': {}
+ 
+-  '@microsoft/copilot-sdk-darwin-arm64@2.0.12-preview.2':
++  '@microsoft/copilot-sdk-darwin-arm64@2.0.13-preview.4':
+     optional: true
+ 
+-  '@microsoft/copilot-sdk-darwin-x64@2.0.12-preview.2':
++  '@microsoft/copilot-sdk-darwin-x64@2.0.13-preview.4':
+     optional: true
+ 
+-  '@microsoft/copilot-sdk-linux-arm64@2.0.12-preview.2':
++  '@microsoft/copilot-sdk-linux-arm64@2.0.13-preview.4':
+     optional: true
+ 
+-  '@microsoft/copilot-sdk-linux-x64@2.0.12-preview.2':
++  '@microsoft/copilot-sdk-linux-x64@2.0.13-preview.4':
+     optional: true
+ 
+-  '@microsoft/copilot-sdk-linuxmusl-arm64@2.0.12-preview.2':
++  '@microsoft/copilot-sdk-linuxmusl-arm64@2.0.13-preview.4':
+     optional: true
+ 
+-  '@microsoft/copilot-sdk-linuxmusl-x64@2.0.12-preview.2':
++  '@microsoft/copilot-sdk-linuxmusl-x64@2.0.13-preview.4':
+     optional: true
+ 
+-  '@microsoft/copilot-sdk-win32-arm64@2.0.12-preview.2':
++  '@microsoft/copilot-sdk-win32-arm64@2.0.13-preview.4':
+     optional: true
+ 
+-  '@microsoft/copilot-sdk-win32-x64@2.0.12-preview.2':
++  '@microsoft/copilot-sdk-win32-x64@2.0.13-preview.4':
+     optional: true
+ 
+-  '@microsoft/copilot-sdk@2.0.12-preview.2':
++  '@microsoft/copilot-sdk@2.0.13-preview.4':
+     dependencies:
+       koffi: 3.2.1
+       lossless-json: 4.3.3
+       vscode-jsonrpc: 10.0.0
+       zod: 4.6.7
+     optionalDependencies:
+-      '@microsoft/copilot-sdk-darwin-arm64': 2.0.12-preview.2
+-      '@microsoft/copilot-sdk-darwin-x64': 2.0.12-preview.2
+-      '@microsoft/copilot-sdk-linux-arm64': 2.0.12-preview.2
+-      '@microsoft/copilot-sdk-linux-x64': 2.0.12-preview.2
+-      '@microsoft/copilot-sdk-linuxmusl-arm64': 2.0.12-preview.2
+-      '@microsoft/copilot-sdk-linuxmusl-x64': 2.0.12-preview.2
+-      '@microsoft/copilot-sdk-win32-arm64': 2.0.12-preview.2
+-      '@microsoft/copilot-sdk-win32-x64': 2.0.12-preview.2
++      '@microsoft/copilot-sdk-darwin-arm64': 2.0.13-preview.4
++      '@microsoft/copilot-sdk-darwin-x64': 2.0.13-preview.4
++      '@microsoft/copilot-sdk-linux-arm64': 2.0.13-preview.4
++      '@microsoft/copilot-sdk-linux-x64': 2.0.13-preview.4
++      '@microsoft/copilot-sdk-linuxmusl-arm64': 2.0.13-preview.4
++      '@microsoft/copilot-sdk-linuxmusl-x64': 2.0.13-preview.4
++      '@microsoft/copilot-sdk-win32-arm64': 2.0.13-preview.4
++      '@microsoft/copilot-sdk-win32-x64': 2.0.13-preview.4
+ 
+   '@microsoft/dev-tunnels-connections@1.3.61(@microsoft/dev-tunnels-ssh-tcp@3.12.22)(@microsoft/dev-tunnels-ssh@3.12.22)':
+     dependencies:

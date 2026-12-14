@@ -1,0 +1,422 @@
+diff --git a/fastapi/dependencies/utils.py b/fastapi/dependencies/utils.py
+index 4766235daa746..efe5d1965096f 100644
+--- a/fastapi/dependencies/utils.py
++++ b/fastapi/dependencies/utils.py
+@@ -101,6 +101,9 @@
+ from starlette.websockets import WebSocket
+ from typing_inspection.typing_objects import is_typealiastype
+ 
++_FASTAPI_SCOPE_KEY = "fastapi"
++_LIFESPAN_DEPENDENCIES_KEY = "lifespan_dependencies"
++
+ multipart_not_installed_error = (
+     'Form data requires "python-multipart" to be installed. \n'
+     'You can install "python-multipart" with: \n\n'
+@@ -307,7 +310,7 @@ def get_dependant(
+     own_oauth_scopes: list[str] | None = None,
+     parent_oauth_scopes: list[str] | None = None,
+     use_cache: bool = True,
+-    scope: Literal["function", "request"] | None = None,
++    scope: Literal["function", "request", "lifespan"] | None = None,
+     concurrency: _DependencyConcurrency | None = None,
+ ) -> Dependant:
+     dependant = Dependant(
+@@ -331,6 +334,14 @@ def get_dependant(
+             value=param.default,
+             path_param_names=path_param_names,
+         )
++        if scope == "lifespan" and (
++            param_details.depends is None or param_details.depends.scope != "lifespan"
++        ):
++            call_name = getattr(call, "__name__", type(call).__name__)
++            raise DependencyScopeError(
++                f'Lifespan dependency "{call_name}" requires "{param_name}" to be '
++                'a dependency with scope="lifespan".'
++            )
+         if param_details.depends is not None:
+             assert param_details.depends.dependency
+             if (
+@@ -630,22 +641,25 @@ async def _solve_generator(
+     dependant: Dependant,
+     stack: AsyncExitStack,
+     sub_values: dict[str, Any],
+-    request: Request | WebSocket,
++    request: Request | WebSocket | None,
+ ) -> Any:
+     assert dependant.call
+     if _is_async_gen_callable(dependant.call):
+         cm = asynccontextmanager(dependant.call)(**sub_values)
+-        cleanup_scopes: dict[AsyncExitStack, CancelScope] = request.scope.setdefault(
+-            "fastapi_async_cleanup_scopes", {}
+-        )
+-        request_stack = cast(AsyncExitStack, request.scope["fastapi_inner_astack"])
+-        cleanup_scope = cleanup_scopes.get(request_stack)
+-        if cleanup_scope is None:
+-            # The request stack outlives both dependency scopes. Enter this
+-            # before the first async generator so it encloses their own scopes.
+-            cleanup_scope = request_stack.enter_context(CancelScope())
+-            cleanup_scopes[request_stack] = cleanup_scope
+-            request_stack.callback(cleanup_scopes.pop, request_stack)
++        if request is not None:
++            cleanup_scopes: dict[AsyncExitStack, CancelScope] = (
++                request.scope.setdefault("fastapi_async_cleanup_scopes", {})
++            )
++            request_stack = cast(AsyncExitStack, request.scope["fastapi_inner_astack"])
++            cleanup_scope = cleanup_scopes.get(request_stack)
++            if cleanup_scope is None:
++                # The request stack outlives both dependency scopes. Enter this
++                # before the first async generator so it encloses their own scopes.
++                cleanup_scope = request_stack.enter_context(CancelScope())
++                cleanup_scopes[request_stack] = cleanup_scope
++                request_stack.callback(cleanup_scopes.pop, request_stack)
++        else:
++            cleanup_scope = stack.enter_context(CancelScope())
+         cm = _asynccontextmanager_with_shielded_exit(cm, cleanup_scope)
+     elif _is_gen_callable(dependant.call):
+         cm = contextmanager_in_threadpool(contextmanager(dependant.call)(**sub_values))
+@@ -667,27 +681,28 @@ class SolvedDependency:
+ 
+ async def solve_dependencies(
+     *,
+-    request: Request | WebSocket,
++    request: Request | WebSocket | None,
+     dependant: Dependant,
+     body: Any = Undefined,
+     background_tasks: StarletteBackgroundTasks | None = None,
+     response: Response | None = None,
+     dependency_overrides_provider: Any | None = None,
+     dependency_cache: dict[DependencyCacheKey, Any] | None = None,
+-    # TODO: remove this parameter later, no longer used, not removing it yet as some
+-    # people might be monkey patching this function (although that's not supported)
+     async_exit_stack: AsyncExitStack,
+     embed_body_fields: bool,
+     _uses_scopes_cache: _UsesScopesCache | None = None,
+ ) -> SolvedDependency:
+-    request_astack = request.scope.get("fastapi_inner_astack")
+-    assert isinstance(request_astack, AsyncExitStack), (
+-        "fastapi_inner_astack not found in request scope"
+-    )
+-    function_astack = request.scope.get("fastapi_function_astack")
+-    assert isinstance(function_astack, AsyncExitStack), (
+-        "fastapi_function_astack not found in request scope"
+-    )
++    if request is not None:
++        request_astack = request.scope.get("fastapi_inner_astack")
++        assert isinstance(request_astack, AsyncExitStack), (
++            "fastapi_inner_astack not found in request scope"
++        )
++        function_astack = request.scope.get("fastapi_function_astack")
++        assert isinstance(function_astack, AsyncExitStack), (
++            "fastapi_function_astack not found in request scope"
++        )
++    else:
++        request_astack = function_astack = async_exit_stack
+     values: dict[str, Any] = {}
+     errors: list[Any] = []
+     if response is None:
+@@ -699,6 +714,24 @@ async def solve_dependencies(
+     if _uses_scopes_cache is None:
+         _uses_scopes_cache = {}
+     for sub_dependant in dependant.dependencies:
++        sub_dependant_cache_key = _get_cache_key(
++            dependant=sub_dependant, uses_scopes_cache=_uses_scopes_cache
++        )
++        if sub_dependant.scope == "lifespan" and request is not None:
++            fastapi_state = request.scope.get("state", {}).get(_FASTAPI_SCOPE_KEY, {})
++            owner, cache = fastapi_state.get(_LIFESPAN_DEPENDENCIES_KEY, (None, {}))
++            if (
++                owner is not request.scope.get("app")
++                or sub_dependant_cache_key not in cache
++            ):
++                raise DependencyScopeError(
++                    f"Lifespan dependency {sub_dependant.call!r} was not initialized. "
++                    "Register it before startup and run the application's lifespan. "
++                    "In tests, use TestClient as a context manager."
++                )
++            if sub_dependant.name is not None:
++                values[sub_dependant.name] = cache[sub_dependant_cache_key]
++            continue
+         sub_dependant.call = cast(Callable[..., Any], sub_dependant.call)
+         call = sub_dependant.call
+         use_sub_dependant = sub_dependant
+@@ -736,10 +769,9 @@ async def solve_dependencies(
+         if solved_result.errors:
+             errors.extend(solved_result.errors)
+             continue
+-        sub_dependant_cache_key = _get_cache_key(
+-            dependant=sub_dependant,
+-            uses_scopes_cache=_uses_scopes_cache,
+-        )
++        if request is None and sub_dependant.scope != "lifespan":
++            # Its children may need startup, but this dependency runs during a request.
++            continue
+         if sub_dependant.use_cache and sub_dependant_cache_key in dependency_cache:
+             solved = dependency_cache[sub_dependant_cache_key]
+         elif _is_gen_callable(use_sub_dependant.call) or _is_async_gen_callable(
+@@ -770,6 +802,10 @@ async def solve_dependencies(
+             values[sub_dependant.name] = solved
+         if sub_dependant_cache_key not in dependency_cache:
+             dependency_cache[sub_dependant_cache_key] = solved
++    if request is None:
++        return SolvedDependency(
++            values, errors, background_tasks, response, dependency_cache
++        )
+     path_values, path_errors = request_params_to_args(
+         dependant.path_params, request.path_params
+     )
+diff --git a/fastapi/applications.py b/fastapi/applications.py
+index becc4c2954158..ea8c672cea491 100644
+--- a/fastapi/applications.py
++++ b/fastapi/applications.py
+@@ -530,9 +530,7 @@ async def read_items():
+                 """
+                 A list of startup event handler functions.
+ 
+-                You should instead use the `lifespan` handlers.
+-
+-                Read more in the [FastAPI docs for `lifespan`](https://fastapi.tiangolo.com/advanced/events/).
++                For new code, use [lifespan dependencies](https://fastapi.tiangolo.com/advanced/lifespan/).
+                 """
+             ),
+         ] = None,
+@@ -542,10 +540,7 @@ async def read_items():
+                 """
+                 A list of shutdown event handler functions.
+ 
+-                You should instead use the `lifespan` handlers.
+-
+-                Read more in the
+-                [FastAPI docs for `lifespan`](https://fastapi.tiangolo.com/advanced/events/).
++                For new code, use [lifespan dependencies](https://fastapi.tiangolo.com/advanced/lifespan/).
+                 """
+             ),
+         ] = None,
+@@ -553,11 +548,10 @@ async def read_items():
+             Lifespan[AppType] | None,
+             Doc(
+                 """
+-                A `Lifespan` context manager handler. This replaces `startup` and
+-                `shutdown` functions with a single context manager.
++                A [lifespan context manager](https://fastapi.tiangolo.com/advanced/lifespan/#use-a-lifespan-context-manager)
++                for application startup and shutdown.
+ 
+-                Read more in the
+-                [FastAPI docs for `lifespan`](https://fastapi.tiangolo.com/advanced/events/).
++                For new code, use [lifespan dependencies](https://fastapi.tiangolo.com/advanced/lifespan/).
+                 """
+             ),
+         ] = None,
+@@ -1023,6 +1017,9 @@ class Item(BaseModel):
+             max_body_size=max_body_size,
+             form_limits=form_limits,
+         )
++        self.router.lifespan_context = routing._merge_lifespan_context(
++            self.router._lifespan_dependencies, self.router.lifespan_context
++        )
+         self.exception_handlers: dict[
+             Any, Callable[[Request, Any], Response | Awaitable[Response]]
+         ] = {} if exception_handlers is None else dict(exception_handlers)
+@@ -5011,10 +5008,10 @@ def decorator(func: DecoratedCallable) -> DecoratedCallable:
+ 
+     @deprecated(
+         """
+-        on_event is deprecated, use lifespan event handlers instead.
++        on_event is deprecated, use lifespan dependencies instead.
+ 
+         Read more about it in the
+-        [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
++        [FastAPI docs for Lifespan Dependencies](https://fastapi.tiangolo.com/advanced/lifespan/).
+         """
+     )
+     def on_event(
+@@ -5031,10 +5028,10 @@ def on_event(
+         """
+         Add an event handler for the application.
+ 
+-        `on_event` is deprecated, use `lifespan` event handlers instead.
++        `on_event` is deprecated. Use lifespan dependencies instead.
+ 
+         Read more about it in the
+-        [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/#alternative-events-deprecated).
++        [FastAPI docs for Lifespan Dependencies](https://fastapi.tiangolo.com/advanced/lifespan/#alternative-events-deprecated).
+         """
+         return self.router.on_event(event_type)  # ty: ignore[deprecated]
+ 
+diff --git a/fastapi/param_functions.py b/fastapi/param_functions.py
+index 2d69ea1587e84..2908dccd42e04 100644
+--- a/fastapi/param_functions.py
++++ b/fastapi/param_functions.py
+@@ -2415,6 +2415,8 @@ def Depends(  # noqa: N802
+ 
+             Set `use_cache` to `False` to disable this behavior and ensure the
+             dependency is called again (if declared more than once) in the same request.
++            With `scope="lifespan"`, all requests share the value and `use_cache`
++            must be `True`.
+ 
+             Read more about it in the
+             [FastAPI docs about sub-dependencies](https://fastapi.tiangolo.com/tutorial/dependencies/sub-dependencies/#using-the-same-dependency-multiple-times)
+@@ -2422,7 +2424,7 @@ def Depends(  # noqa: N802
+         ),
+     ] = True,
+     scope: Annotated[
+-        Literal["function", "request"] | None,
++        Literal["function", "request", "lifespan"] | None,
+         Doc(
+             """
+             Mainly for dependencies with `yield`, define when the dependency function
+@@ -2438,6 +2440,9 @@ def Depends(  # noqa: N802
+                 that handles the request (similar to when using `"function"`), but end
+                 **after** the response is sent back to the client. So, the dependency
+                 function will be executed **around** the **request** and response cycle.
++            * `"lifespan"` lets requests share a resource such as a database pool.
++                FastAPI calls the dependency once at startup. If it uses `yield`,
++                FastAPI runs its cleanup at shutdown.
+ 
+             Read more about it in the
+             [FastAPI docs for FastAPI Dependencies with yield](https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/#early-exit-and-scope)
+diff --git a/fastapi/routing.py b/fastapi/routing.py
+index 033e7a5d23cde..e0392cc220c26 100644
+--- a/fastapi/routing.py
++++ b/fastapi/routing.py
+@@ -2576,9 +2581,7 @@ def __init__(
+                 """
+                 A list of startup event handler functions.
+ 
+-                You should instead use the `lifespan` handlers.
+-
+-                Read more in the [FastAPI docs for `lifespan`](https://fastapi.tiangolo.com/advanced/events/).
++                For new code, use [lifespan dependencies](https://fastapi.tiangolo.com/advanced/lifespan/).
+                 """
+             ),
+         ] = None,
+@@ -2757,6 +2756,42 @@ def __init__(
+         self._low_priority_routes: list[BaseRoute] = []
+         self._frontend_routes: _FrontendRouteGroup | None = None
+ 
++    def _iter_dependency_roots(self) -> Iterator[Dependant]:
++        for depends in self.dependencies:
++            yield get_parameterless_sub_dependant(depends=depends, path=self.prefix)
++        for route in chain(self.routes, self._low_priority_routes):
++            if isinstance(route, _IncludedRouter):
++                for depends in route.include_context.dependencies:
++                    yield get_parameterless_sub_dependant(
++                        depends=depends, path=route.include_context.prefix
++                    )
++                yield from route.original_router._iter_dependency_roots()
++            elif isinstance(route, (APIRoute, APIWebSocketRoute, _FrontendRouteGroup)):
++                yield from route.dependant.dependencies
++
++    @asynccontextmanager
++    async def _lifespan_dependencies(
++        self, app: Any
++    ) -> AsyncGenerator[Mapping[str, Any] | None]:
++        # The root router already includes dependencies from its child routers.
++        if getattr(app, "router", None) is not self:
++            yield None
++            return
++        cache: dict[DependencyCacheKey, Any] = {}
++        async with AsyncExitStack() as stack:
++            stack.callback(cache.clear)
++            await solve_dependencies(
++                request=None,
++                dependant=Dependant(dependencies=list(self._iter_dependency_roots())),
++                dependency_overrides_provider=self.dependency_overrides_provider,
++                dependency_cache=cache,
++                async_exit_stack=stack,
++                embed_body_fields=False,
++            )
++            # Mounted apps receive the same ASGI state, so keep its owner with the cache.
++            fastapi_state = {_LIFESPAN_DEPENDENCIES_KEY: (app, cache)}
++            yield {_FASTAPI_SCOPE_KEY: fastapi_state} if cache else None
++
+     def _mark_routes_changed(self) -> None:
+         self._routes_version += 1
+ 
+@@ -6931,10 +6966,10 @@ def add_event_handler(
+ 
+     @deprecated(
+         """
+-        on_event is deprecated, use lifespan event handlers instead.
++        on_event is deprecated, use lifespan dependencies instead.
+ 
+         Read more about it in the
+-        [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/).
++        [FastAPI docs for Lifespan Dependencies](https://fastapi.tiangolo.com/advanced/lifespan/).
+         """
+     )
+     def on_event(
+@@ -6951,10 +6986,10 @@ def on_event(
+         """
+         Add an event handler for the router.
+ 
+-        `on_event` is deprecated, use `lifespan` event handlers instead.
++        `on_event` is deprecated. Use lifespan dependencies instead.
+ 
+         Read more about it in the
+-        [FastAPI docs for Lifespan Events](https://fastapi.tiangolo.com/advanced/events/#alternative-events-deprecated).
++        [FastAPI docs for Lifespan Dependencies](https://fastapi.tiangolo.com/advanced/lifespan/#alternative-events-deprecated).
+         """
+ 
+         def decorator(func: DecoratedCallable) -> DecoratedCallable:
+diff --git a/docs_src/sql_databases/tutorial001.py b/docs_src/sql_databases/tutorial001.py
+index de1fb81faf20a..8ddcb0f15bbc6 100644
+--- a/docs_src/sql_databases/tutorial001.py
++++ b/docs_src/sql_databases/tutorial001.py
+@@ -29,12 +29,7 @@ def get_session():
+ 
+ SessionDep = Annotated[Session, Depends(get_session)]
+ 
+-app = FastAPI()
+-
+-
+-@app.on_event("startup")
+-def on_startup():
+-    create_db_and_tables()
++app = FastAPI(dependencies=[Depends(create_db_and_tables, scope="lifespan")])
+ 
+ 
+ @app.post("/heroes/")
+diff --git a/uv.lock b/uv.lock
+index f807d683b5c71..22155f2f9b8e8 100644
+--- a/uv.lock
++++ b/uv.lock
+@@ -1020,7 +1020,7 @@ dev = [
+     { name = "ty", specifier = ">=0.0.25" },
+     { name = "typer", specifier = ">=0.21.1" },
+     { name = "typer", specifier = ">=0.26.1" },
+-    { name = "zensical", specifier = ">=0.0.42" },
++    { name = "zensical", specifier = ">=0.0.58" },
+     { name = "zizmor", specifier = ">=1.32.0" },
+ ]
+ docs = [
+@@ -1039,7 +1039,7 @@ docs = [
+     { name = "pyyaml", specifier = ">=5.3.1,<7.0.0" },
+     { name = "ruff", specifier = ">=0.14.14,<0.18.0" },
+     { name = "typer", specifier = ">=0.21.1" },
+-    { name = "zensical", specifier = ">=0.0.42" },
++    { name = "zensical", specifier = ">=0.0.58" },
+ ]
+ docs-tests = [
+     { name = "httpx", specifier = ">=0.23.0,<1.0.0" },
+diff --git a/tests/test_router_events.py b/tests/test_router_events.py
+index e4f5a58f06bc0..1ba94a2f42e4d 100644
+--- a/tests/test_router_events.py
++++ b/tests/test_router_events.py
+@@ -22,7 +22,7 @@ def state() -> State:
+ 
+ 
+ @pytest.mark.filterwarnings(
+-    r"ignore:\s*on_event is deprecated, use lifespan event handlers instead.*:DeprecationWarning"
++    r"ignore:\s*on_event is deprecated, use lifespan dependencies instead.*:DeprecationWarning"
+ )
+ def test_router_events(state: State) -> None:
+     app = FastAPI()
+@@ -243,7 +243,7 @@ async def sub_router_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+ 
+ 
+ @pytest.mark.filterwarnings(
+-    r"ignore:\s*on_event is deprecated, use lifespan event handlers instead.*:DeprecationWarning"
++    r"ignore:\s*on_event is deprecated, use lifespan dependencies instead.*:DeprecationWarning"
+ )
+ def test_router_async_shutdown_handler(state: State) -> None:
+     """Test that async on_shutdown event handlers are called correctly, for coverage."""

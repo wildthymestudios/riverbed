@@ -28,64 +28,21 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
+
+# ============================================================================
+# READING THE DIFF
+#
+# Parses unified diff text into files and hunks. Sorts nothing.
+# ============================================================================
+
+
 PILE_ORDER = {"skim": 0, "look": 1, "stop": 2}
 
-REASON_WRAP_WIDTH = 60
-
-SKIM_CATEGORY_ORDER = ["imports", "comments", "formatting", "generated", "lockfile", "docs", "renames", "other"]
-
-SKIM_RULE_TO_CATEGORY = {
-    "import_only": "imports",
-    "comment_only": "comments",
-    "formatting_only": "formatting",
-    "generated_path": "generated",
-    "lockfile": "lockfile",
-    "docs": "docs",
-    "pure_rename": "renames",
-}
 
 DIFF_HEADER_RE = re.compile(r"^diff --git a/(.*) b/(.*)$")
+
+
 HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-
-DROP_COLUMN_TRIGGER_RE = re.compile(r"(?i)drop\s+column|removefield|remove_column|removecolumn")
-DROP_COLUMN_NAME_RES = [
-    re.compile(r"(?i)drop\s+column\s+[`\"\[]?(\w+)"),
-    re.compile(r"(?i)removefield\([^)]*\bname\s*=\s*[\"'](\w+)[\"']", re.DOTALL),
-    re.compile(r"(?i)remove_column[\s(]+:?\w+\s*,\s*:?(\w+)"),
-    re.compile(r"(?i)removecolumn\([^,]+,\s*[\"'](\w+)[\"']", re.DOTALL),
-]
-
-NEW_FUNCTION_NAME_RES = [
-    re.compile(r"^\s*(?:async\s+)?def\s+(?!test_)(\w+)\s*\("),
-    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*(\w+)\s*[<(]"),
-    re.compile(r"^\s*(?:export\s+)?const\s+(\w+)\s*=\s*(?:async\s*)?\("),
-]
-NEW_FUNCTION_FALLBACK_RES = [
-    re.compile(r"^\s*(?:export\s+)?(?:let|var)\s+\w+\s*=\s*(?:async\s*)?\(.*\)\s*=>"),
-    re.compile(r"^\s*\w+\s*:\s*(?:async\s*)?function\s*\("),
-]
-
-# A line that starts a named definition. Used to say which function or class
-# a hunk changes. Top-level const/let/var only (no indent), so a local
-# variable inside a function is not mistaken for the thing being changed.
-DEFINITION_RES = [
-    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*(\w+)"),
-    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+(\w+)"),
-    re.compile(r"^(?:export\s+)?(?:const|let|var)\s+(\w+)\s*[:=]"),
-    re.compile(r"^\s*(?:async\s+)?def\s+(\w+)"),
-    re.compile(r"^func\s+(?:\([^)]*\)\s*)?(\w+)"),
-]
-
-COMMENT_LINE_RE = re.compile(r"^(//|/\*|\*|\*/|#(?!\s*(include|define|if|ifdef|ifndef|else|elif|endif|pragma|import)\b)|<!--|-->)")
-
-IMPORT_LINE_RES = [
-    re.compile(r"^import\s+[\w.*]+(\s+as\s+\w+)?$"),
-    re.compile(r"^from\s+[\w.]+\s+import\s+.+$"),
-    re.compile(r"^import\s+.+\s+from\s+['\"].+['\"];?$"),
-    re.compile(r"^import\s*\{[^}]*\}\s*from\s*['\"].+['\"];?$"),
-    re.compile(r"^const\s+.+=\s*require\(['\"].+['\"]\);?$"),
-    re.compile(r"^import\s+['\"].+['\"];?$"),
-]
 
 
 @dataclass
@@ -106,6 +63,42 @@ class Hunk:
     removed: list = field(default_factory=list)
     # Every body line in order, as (kind, text) with kind " ", "+" or "-".
     body: list = field(default_factory=list)
+    # Indexes into body of lines inside a triple-quoted string (docstrings and other prose).
+    prose: set = field(default_factory=set)
+    # A Python file: # starts a comment and // is an operator.
+    python: bool = False
+    _views: dict = field(default_factory=dict, repr=False, compare=False)
+
+    def code_view(self, side):
+        """The code on one side of the hunk: the old side ("-", unchanged and
+        removed lines) or the new one ("+", unchanged and added lines).
+
+        This is the one place that decides what is code. Returns (index into
+        body, code) pairs in order, with docstrings, comment lines and
+        comments inside lines left out. A /* ... */ block is followed across
+        lines. Every rule that reads names or statements reads this.
+
+        Example: [" /* note", " oldName */", "-x = 1"] on the old side -> [(2, "x = 1")].
+        """
+        if side not in self._views:
+            self._views[side] = _code_lines(
+                [(i, t) for i, (k, t) in enumerate(self.body) if k in (" ", side) and i not in self.prose], self.python
+            )
+        return self._views[side]
+
+    def side_code(self, side):
+        """The code lines of one side, unchanged lines included (see code_view)."""
+        return [code for _, code in self.code_view(side)]
+
+    @property
+    def added_code(self):
+        """Added lines that are code (see code_view)."""
+        return [code for i, code in self.code_view("+") if self.body[i][0] == "+"]
+
+    @property
+    def removed_code(self):
+        """Removed lines that are code (see code_view)."""
+        return [code for i, code in self.code_view("-") if self.body[i][0] == "-"]
 
 
 @dataclass
@@ -185,8 +178,12 @@ def parse_diff(text):
                     body.append((" ", bline[1:]))
                 i += 1
             end_line = new_start + max(new_count - 1, 0)
+            python = bool(PYTHON_FILE_RE.search(current.path))
             current.hunks.append(
-                Hunk(header=line, start_line=new_start, end_line=end_line, added=added, removed=removed, body=body)
+                Hunk(
+                    header=line, start_line=new_start, end_line=end_line, added=added, removed=removed, body=body,
+                    prose=_prose_lines(body) if python else set(), python=python,
+                )
             )
             continue
         i += 1
@@ -195,22 +192,250 @@ def parse_diff(text):
     return files
 
 
-def load_rules(path=None):
-    if path is None:
-        path = Path(__file__).parent / "rules.json"
-    return json.loads(Path(path).read_text())
+TRIPLE_QUOTE_RE = re.compile(r'"""|\'\'\'')
 
 
-def classify_file_path(path, rules):
-    for rule in rules["path_rules"]:
-        if re.search(rule["pattern"], path):
-            return Signal(rule["pile"], rule["reason"], rule["name"])
+# A line that is surely code: a keyword start, an assignment or comparison, or a method call.
+STRONG_CODE_RE = re.compile(
+    r"^(def|class|async|await|return|if|elif|else|for|while|try|except|finally|with|import|from|raise|yield"
+    r"|assert|del|pass|break|continue|global|nonlocal|lambda|@)\b"
+    r"|\s=\s|\s[=!]=\s|\w\.\w+\("
+)
+
+
+# A line that reads as code: surely code, or ending in punctuation code ends with.
+CODE_SHAPE_RE = re.compile(STRONG_CODE_RE.pattern + r"|[:,(\[{})\];]$")
+
+
+PROSE_WORDS_RE = re.compile(r"[A-Za-z][a-z']+")
+
+
+PYTHON_FILE_RE = re.compile(r"\.pyi?$")
+
+
+def _looks_like_prose(text):
+    s = text.strip()
+    return len(PROSE_WORDS_RE.findall(s)) >= 3 and not CODE_SHAPE_RE.search(s)
+
+
+def _prose_for_side(body, side, inside):
+    prose = set()
+    for i, (kind, text) in enumerate(body):
+        if kind not in (" ", side):
+            continue
+        quotes = len(TRIPLE_QUOTE_RE.findall(text))
+        opens_bare = re.match(r'^\s*[rRbBuUfF]?("""|\'\'\')', text) is not None
+        if inside or (quotes and opens_bare):
+            prose.add(i)
+        if quotes % 2:
+            inside = not inside
+    return prose
+
+
+def _starts_inside_string(body, side):
+    """True or False when the side's first triple quote is known to open or
+    close a string; None when it can't tell.
+
+    The line before it settles it first: a def line or an open bracket means
+    the quote opens a string, prose means it closes one. Otherwise the quote's
+    own line does: text after the quote and none before it (a docstring's
+    first line) opens a string; text before it and nothing but a closing
+    bracket after (a docstring's last line, or Doc(...)'s) closes one.
+
+    Example: a side whose first quoted line is a triple quote followed by
+    "Read the items." starts outside a string.
+    """
+    lines = [text for kind, text in body if kind in (" ", side) and text.strip()]
+    prev = None
+    for n, text in enumerate(lines):
+        m = TRIPLE_QUOTE_RE.search(text)
+        if m:
+            if prev is not None:
+                p = prev.strip()
+                if re.search(r"[:(,=\[]$", p) or re.match(r"(def|class|async)\b", p):
+                    return False
+                if _looks_like_prose(p):
+                    return True
+            before, after = _around_quote(text, m)
+            closes = re.fullmatch(r"[)\]},;]*", after) is not None
+            if re.search(r"([:(,=\[]|\breturn)$", before) or (not before and not closes):
+                return False
+            if (before or after) and closes and len(TRIPLE_QUOTE_RE.findall(text)) == 1:
+                return True
+            if not before and not after:
+                return _bare_quote_closes(lines[n + 1:])
+            return None
+        prev = text
     return None
 
 
-def _strip_inline_comment(line):
-    """The line without comments that start outside a string: /* ... */ blocks,
-    and a trailing // or whitespace-# comment."""
+def _around_quote(text, m):
+    """The text before a triple quote (a string prefix such as r or f left out) and after it."""
+    return re.sub(r"^\s*[rRbBuUfF]?$", "", text[: m.start()]).strip(), text[m.end():].strip()
+
+
+def _bare_quote_closes(rest):
+    """For a line that is only a triple quote: whether it closes a string,
+    judged by the next triple quote on the same side. A def or class line in
+    between, or a next quote that plainly opens a string (x = followed by a
+    triple quote), means this one closed a string. Otherwise the next quote
+    closes what this one opened. None when no other quote is in sight.
+    """
+    for text in rest:
+        if re.match(r"\s*(async\s+)?(def|class)\b", text):
+            return True
+        m = TRIPLE_QUOTE_RE.search(text)
+        if m:
+            before, _ = _around_quote(text, m)
+            return bool(re.search(r"([:(,=\[]|\breturn)$", before))
+    return None
+
+
+def _prose_lines(body):
+    """Python only: indexes of body lines inside a triple-quoted string (a docstring, or a Doc(\"\"\"...\"\"\") text).
+
+    The old side (context and removed lines) and the new side (context and
+    added lines) are walked separately. A line that opens a string with
+    nothing before the quotes is prose; so is every line until the string
+    closes. A hunk can start in the middle of a long docstring, so each side
+    is read both ways (starting outside a string, and inside one) and the
+    reading that puts fewer prose-looking lines in code, and fewer
+    code-looking lines in prose, wins. A tie reads it as starting outside.
+    With no triple quote on the side at all, it is read as inside a string
+    only when none of its lines is surely code (STRONG_CODE_RE): misreading
+    code as prose would hide it.
+    When the line before the first triple quote settles it (a def line or an
+    open bracket before an opening quote; prose before a closing one), that
+    wins instead: docstrings often hold code samples, which the count would
+    misread.
+    """
+    if not any(TRIPLE_QUOTE_RE.search(t) for _, t in body) and not any(_looks_like_prose(t) for _, t in body):
+        return set()
+    prose = set()
+    for side in ("-", "+"):
+        known = _starts_inside_string(body, side)
+        if known is not None:
+            prose |= _prose_for_side(body, side, known)
+            continue
+        quoted = any(kind in (" ", side) and TRIPLE_QUOTE_RE.search(text) for kind, text in body)
+        best = None
+        for inside in (False, True):
+            marked = _prose_for_side(body, side, inside)
+            if inside and not quoted and any(
+                i in marked and STRONG_CODE_RE.search(t.strip()) for i, (k, t) in enumerate(body) if k in (" ", side)
+            ):
+                # No quote in sight: the side is docstring text only if no line of it looks like code.
+                continue
+            cost = 0
+            for i, (kind, text) in enumerate(body):
+                if kind not in (" ", side) or not text.strip() or _is_comment_line(text):
+                    continue
+                if i in marked and CODE_SHAPE_RE.search(text.strip()) and not TRIPLE_QUOTE_RE.search(text):
+                    cost += 1
+                elif i not in marked and _looks_like_prose(text):
+                    cost += 1
+            if best is None or cost < best[0]:
+                best = (cost, marked)
+        prose |= best[1]
+    return prose
+
+
+def load_rules(path=None):
+    """Read rules.json. Its sections each hold a list of named rules.
+
+    Returns {"by_name": every rule by name, "path_rules": the rules that match
+    a file path, "content_rules": the rules that match changed lines}. Both
+    lists follow the file's precedence list.
+    """
+    if path is None:
+        path = Path(__file__).parent / "rules.json"
+    raw = json.loads(Path(path).read_text())
+    by_name = {}
+    sections = {}
+    for key, section in raw.items():
+        if isinstance(section, dict) and "rules" in section:
+            sections[key] = section
+            for r in section["rules"]:
+                by_name[r["name"]] = r
+    ordered = [by_name[name] for name in raw["precedence"]]
+    return {
+        "by_name": by_name,
+        "sections": sections,
+        "path_rules": [r for r in ordered if "path" in r],
+        "content_rules": [r for r in ordered if "content" in r],
+    }
+
+
+def rule(rules, name):
+    """One rule's settings from rules.json, by name."""
+    return rules["by_name"][name]
+
+
+def outcome(rules, rule_name, result, names=None):
+    """A Signal for one of a rule's outcomes in rules.json, with its pile and reason."""
+    pile, reason = rule(rules, rule_name)["outcomes"][result]
+    return Signal(pile, reason, result, list(names or []))
+
+
+# ============================================================================
+# SHARED HELPERS
+#
+# What every rule below needs: which lines are code, comments or imports, the
+# words in a name, and what kind of file a path is (code, test, docs or example).
+# ============================================================================
+
+
+COMMENT_LINE_RE = re.compile(r"^(//|/\*|\*|\*/|#(?!\s*(include|define|if|ifdef|ifndef|else|elif|endif|pragma|import)\b)|<!--|-->)")
+
+
+# Comments that tools act on. A hunk that touches one is not comment-only.
+DIRECTIVE_COMMENT_RE = re.compile(
+    r"eslint|@ts-|tslint|prettier-ignore|istanbul|c8 ignore|noqa|type:\s*ignore|pylint|pyright|mypy"
+    r"|nolint|rubocop|go:|#!|-\*-|@flow|@jsx|biome-ignore",
+    re.IGNORECASE,
+)
+
+
+def _is_comment_line(line):
+    return bool(COMMENT_LINE_RE.match(line.strip()))
+
+
+def _is_plain_comment_line(line):
+    return _is_comment_line(line) and not DIRECTIVE_COMMENT_RE.search(line)
+
+
+IMPORT_LINE_RES = [
+    re.compile(r"^import\s+[\w.*]+(\s+as\s+\w+)?$"),
+    re.compile(r"^from\s+[\w.]+\s+import\s+.+$"),
+    re.compile(r"^import\s+.+\s+from\s+['\"].+['\"];?$"),
+    re.compile(r"^import\s*\{[^}]*\}\s*from\s*['\"].+['\"];?$"),
+    re.compile(r"^const\s+.+=\s*require\(['\"].+['\"]\);?$"),
+    re.compile(r"^import\s+['\"].+['\"];?$"),
+]
+
+
+def _is_import_line(line):
+    s = line.strip()
+    if not s:
+        return True
+    return any(pat.match(s) for pat in IMPORT_LINE_RES)
+
+
+def _strip_comments(line, python=False, in_block=False):
+    """The line without its comments, and whether a /* block is still open at its end.
+
+    In Python a comment is # to the end of the line; // is floor division.
+    Elsewhere it is a /* ... */ block, which may have opened on an earlier
+    line (in_block), and a trailing // or whitespace-# comment. Comment
+    markers inside strings are text.
+
+    Example: "retry(req); /* why" -> ("retry(req); ", True).
+    """
+    if in_block:
+        end = line.find("*/")
+        if end < 0:
+            return "", True
+        line = " " * (end + 2) + line[end + 2:]
     quote = None
     i = 0
     while i < len(line):
@@ -222,47 +447,278 @@ def _strip_inline_comment(line):
                 quote = None
         elif c in "\"'`":
             quote = c
+        elif python:
+            if c == "#":
+                return line[:i], False
         elif line.startswith("/*", i):
             end = line.find("*/", i + 2)
             if end < 0:
-                return line[:i]
+                return line[:i], True
             line = line[:i] + " " + line[end + 2:]
             continue
         elif line.startswith("//", i) or (c == "#" and (i == 0 or line[i - 1].isspace())):
-            return line[:i]
+            return line[:i], False
         i += 1
-    return line
+    return line, False
+
+
+def _code_lines(numbered, python=False):
+    """(index, line) pairs that are code, comments stripped (see _strip_comments).
+    Blank lines and plain comment lines are left out; a comment a tool acts on
+    (eslint-disable, noqa) is kept as it is."""
+    out = []
+    in_block = False
+    for i, l in numbered:
+        if not in_block and _is_comment_line(l) and not l.strip().startswith("/*"):
+            if not _is_plain_comment_line(l):
+                out.append((i, l.strip()))
+            continue
+        code, in_block = _strip_comments(l, python, in_block)
+        if not code.strip() and not in_block and _is_comment_line(l) and not _is_plain_comment_line(l):
+            out.append((i, l.strip()))
+        elif code.strip():
+            out.append((i, code.strip()))
+    return out
+
+
+CODE_FILE_RE = re.compile(r"\.(py|js|jsx|mjs|cjs|ts|tsx|go|rb|java|kt|cs|php|rs|swift)$")
+
+
+# A test file: in a tests/ (or test/, __tests__/, spec/) directory, or named
+# test_x, x_test, x.test, x.spec, xTest or xSpec in any language. Kept in step
+# with the tests rule's path in rules.json.
+TEST_PATH_RE = re.compile(
+    r"(^|/)(tests?|__tests__|specs?|testing)/|(^|/|[._-])(?i:tests?|specs?)[._-][^/]*$|[a-z0-9](Tests?|Spec)[._-][^/]*$"
+)
+
+
+def _is_test_path(path):
+    return bool(TEST_PATH_RE.search(path))
+
+
+# Documentation and example code: docs/, docs_src/, examples/, samples/.
+EXAMPLE_PATH_RE = re.compile(r"(^|/)(docs?|docs_src|documentation|examples?|samples?)/")
+
+
+def _is_example_path(path):
+    return bool(EXAMPLE_PATH_RE.search(path))
+
+
+def _is_product_code(path):
+    """Code that ships: a code file that is not a test, a doc or an example."""
+    return bool(CODE_FILE_RE.search(path)) and not _is_test_path(path) and not _is_example_path(path)
+
+
+def _is_code_not_example(path):
+    """A code file outside docs and examples. Tests count."""
+    return bool(CODE_FILE_RE.search(path)) and not _is_example_path(path)
+
+
+def _name_words(name):
+    """Lowercase words in a camelCase, PascalCase, snake_case or kebab-case name."""
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
+    return [w.lower() for w in re.split(r"[^A-Za-z0-9]+", spaced) if w]
+
+
+def _words_match(words, cfg_words, cfg_pairs, adjacent=False):
+    """True when the words hold one of cfg_words, or a word from each list of a pair.
+
+    With adjacent, the pair's words must come next to each other in that
+    order: accessToken and signIn match, tokenId and inLog don't.
+    """
+    ws = set(words)
+    if ws.intersection(cfg_words):
+        return True
+    if adjacent:
+        return any(a in first and b in second for a, b in zip(words, words[1:]) for first, second in cfg_pairs)
+    return any(ws.intersection(a) and ws.intersection(b) for a, b in cfg_pairs)
+
+
+IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
+
+
+ANY_IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
+
+
+TOKEN_RE = re.compile(r"[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|\S")
+
+
+STRING_RE = re.compile(r"\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|`[^`]*`")
+
+
+KEYWORDS = frozenset(
+    """
+    abstract and as async await break case catch class const continue def default del do elif else enum
+    except export extends false False finally for from func function if implements import in instanceof
+    interface is lambda let new nil None not null of or pass private protected public raise readonly
+    return self static super switch this throw true True try type typeof undefined var void while with
+    yield
+    """.split()
+)
+
+
+JSX_ATTR_RE = re.compile(r"(?<=\s)[\w$-]+=(?=[{\"'])")
+
+
+def _identifiers(lines):
+    seen = []
+    for line in lines:
+        # Strings and JSX attribute names (enabled={...}, id="...") are not names the code uses.
+        for ident in IDENT_RE.findall(JSX_ATTR_RE.sub("", STRING_RE.sub('""', line))):
+            if ident not in KEYWORDS and ident not in seen:
+                seen.append(ident)
+    return seen
+
+
+# A string literal's text that is one word or key, no spaces: "Authorization", "set-cookie".
+ONE_WORD_STRING_RE = re.compile(r"^[\w$.:/-]+$")
+
+
+# Where the code uses a string as a key: headers["k"], {"k": v}, or the first
+# argument of a lookup such as get("k"), set("k", v), setHeader("k", v).
+KEY_BEFORE_RE = re.compile(r"\[\s*$|(?:^|[^\w$])(\w*(?:get|set|has|delete|remove|append|header|headers|cookie|cookies)\w*)\s*\(\s*$", re.I)
+KEY_AFTER_RE = re.compile(r"^\s*(?:\]|:(?!:))")
+
+
+def _line_names(line):
+    """The names a code line uses: its identifiers, and the text of a string
+    the code uses as a key (a subscript, a mapping key, or the first argument
+    of a get, set or header call) when it is one word. Ignores every other
+    string, so log("login") and log("token expired") give only log.
+
+    Example: headers["Authorization"] = log("login") -> headers, Authorization, log.
+    """
+    names = []
+    for m in STRING_RE.finditer(line):
+        text = m.group(0)[1:-1].strip()
+        keyed = KEY_BEFORE_RE.search(line[: m.start()]) or KEY_AFTER_RE.match(line[m.end():])
+        if keyed and ONE_WORD_STRING_RE.match(text):
+            names.extend(ANY_IDENT_RE.findall(text))
+    names.extend(ANY_IDENT_RE.findall(STRING_RE.sub('""', line)))
+    return names
+
+
+def _changed_code_identifiers(hunk):
+    """The names (see _line_names) on changed code lines; comments, docstrings
+    and imports left out."""
+    idents = []
+    for line in hunk.added_code + hunk.removed_code:
+        if _is_import_line(line):
+            continue
+        for ident in _line_names(line):
+            if ident not in idents:
+                idents.append(ident)
+    return idents
+
+
+# A line that starts a named definition. Used to say which function or class
+# a hunk changes. Top-level const/let/var only (no indent), so a local
+# variable inside a function is not mistaken for the thing being changed.
+DEFINITION_RES = [
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*(\w+)"),
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+(\w+)"),
+    re.compile(r"^(?:export\s+)?(?:const|let|var)\s+(\w+)\s*[:=]"),
+    re.compile(r"^\s*(?:async\s+)?def\s+(\w+)"),
+    re.compile(r"^func\s+(?:\([^)]*\)\s*)?(\w+)"),
+]
+
+
+def _definition_name(line):
+    for pat in DEFINITION_RES:
+        m = pat.match(line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def enclosing_definition(hunk):
+    """The function or class the hunk's first code change sits in, or None.
+
+    Walks the hunk in order and remembers the last definition line it passed.
+    When the hunk shows none before the change, falls back to the function
+    name git puts after the @@ header, except in Python: there git often picks
+    a code sample from a docstring above the hunk. Comment, blank and
+    docstring lines are skipped when looking for the first change.
+
+    Example: a hunk whose context shows "def total(items):" above the change -> total.
+    """
+    last = None
+    for i, (kind, text) in enumerate(hunk.body):
+        name = None if i in hunk.prose else _definition_name(text)
+        if kind == " ":
+            last = name or last
+            continue
+        if not text.strip() or _is_comment_line(text) or i in hunk.prose:
+            continue
+        header = None if hunk.python else _definition_name(hunk.header.split("@@")[-1].strip())
+        return name or last or header
+    return None
+
+
+def _join_names(names, limit=4):
+    if len(names) > limit:
+        names = names[:limit] + [f"{len(names) - limit} more"]
+    if len(names) == 1:
+        return names[0]
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def classify_file_path(path, rules):
+    """The first path rule in rules.json (in precedence order) that matches the
+    file's path, as a Signal, or None.
+
+    Example: .github/workflows/ci.yml matches deploy_config (Stop).
+    """
+    for r in rules["path_rules"]:
+        if re.search(r["path"], path):
+            return Signal(r["pile"], r["reason"], r["name"])
+    return None
 
 
 def classify_hunk_content(hunk, rules, path=""):
+    """A Signal for every content rule in rules.json whose pattern matches the
+    hunk's changed code (target: added, removed or both; see Hunk.code_view),
+    so a pattern in a comment or docstring does not count.
+
+    Example: an added "except:" line matches broad_except (Look).
+    """
     signals = []
-    added_text = "\n".join(hunk.added)
-    removed_text = "\n".join(hunk.removed)
+    added_text = "\n".join(hunk.added_code)
+    removed_text = "\n".join(hunk.removed_code)
     texts = {"added": added_text, "removed": removed_text, "both": added_text + "\n" + removed_text}
-    for rule in rules["content_rules"]:
-        if rule.get("exclude_path") and re.search(rule["exclude_path"], path):
-            continue
-        text = texts[rule.get("target", "added")]
-        if rule.get("code_only"):
-            changed = {"added": hunk.added, "removed": hunk.removed}.get(rule.get("target"), hunk.added + hunk.removed)
-            text = "\n".join(_strip_inline_comment(l) for l in _code_lines(changed) if not _is_import_line(l))
-        if re.search(rule["pattern"], text, re.MULTILINE):
-            signals.append(Signal(rule["pile"], rule["reason"], rule["name"]))
+    for r in rules["content_rules"]:
+        if re.search(r["content"], texts[r.get("target", "added")], re.MULTILINE):
+            signals.append(Signal(r["pile"], r["reason"], r["name"]))
     return signals
 
 
-# A value that stands for another value rather than being one: ${VAR}, $VAR, {{ var }}, <your-key>, %(var)s.
+# ============================================================================
+# SECRETS AND CREDENTIALS -> Stop
+#
+# A credential in a diff is leaked as soon as it is pushed. A value that is
+# plainly a test value goes to Look instead.
+# ============================================================================
+
+
 # A value that stands for another value rather than being one: ${VAR}, $VAR, $(command), {{ var }},
 # <your-key>, %(var)s.
 SECRET_REFERENCE_RE = re.compile(r"^(\$[{(]?\w|\$\(|\{\{|<|%\(|process\.env|os\.environ)")
-# The whole quoted literal, spaces and escaped quotes included.
+
+
 # The whole quoted literal, and it must be the whole value: "abc".trim() or "abc" + x is not a literal.
 SECRET_QUOTED_VALUE = (
     r"""["']?\s*[:=]\s*(?P<quote>["'`])(?P<value>(?:\\.|(?!(?P=quote))[^\\])*)(?P=quote)"""
     r"""(?=\s*(?:[,;)}\]]|$|#|//|/\*))"""
 )
+
+
 SHELL_FILE_RE = re.compile(r"(?i)\.(sh|bash|zsh)$|(^|/)\.env(\..+)?$|\.env$")
+
+
 SECRET_UNQUOTED_VALUE = r"""["']?\s*[:=]\s*(?P<value>[^\s"'`#,;]+)"""
+
+
 PREFIX_BOUNDARY = r"(?<![A-Za-z0-9_\-])"
 
 
@@ -286,9 +742,14 @@ def detect_secret(hunk, path, rules):
     identifier never counts. Known key prefixes (sk-ant-, ghp_, AKIA, ...)
     count anywhere, quoted or not. Judged by the value alone: a value holding
     a fake marker (test, example, ...) or far shorter than a real key of its
-    prefix is a test value.
+    prefix is a test value. Unlike every other rule, this reads the raw added
+    lines, comments and docstrings included: a key in a comment is leaked all
+    the same.
+
+    Example: password = "correct horse battery staple" is a Stop;
+    password = settings.DB_PASSWORD is nothing; "sk-ant-x" is a test value.
     """
-    cfg = rules.get("secrets")
+    cfg = rule(rules, "secret_value")
     if not cfg:
         return None
     is_config = bool(re.search(cfg["config_file_pattern"], path))
@@ -322,6 +783,16 @@ def detect_secret(hunk, path, rules):
     return None
 
 
+# ============================================================================
+# SIGN-IN -> Stop or Look
+#
+# Sign-in code decides who gets in; a mistake locks people out or lets the
+# wrong people in. Decided by what the changed code handles (passwords,
+# sign-in tokens, cookies, auth headers). A sign-in name on the file or on a
+# new definition only raises that from Look to Stop; a name alone is nothing.
+# ============================================================================
+
+
 AUTH_DEFINITION_RES = [
     re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\s*\*?|def)\s+(\w+)\s*[<(]"),
     re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(?:class|interface)\s+(\w+)\s*(?:[<({:]|extends\b|implements\b|$)"),
@@ -333,39 +804,101 @@ AUTH_DEFINITION_RES = [
         r"(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|\w+\s*=>)"
     ),
 ]
-CODE_FILE_RE = re.compile(r"\.(py|js|jsx|mjs|cjs|ts|tsx|go|rb|java|kt|cs|php|rs|swift)$")
 
 
-def _name_words(name):
-    """Lowercase words in a camelCase, PascalCase, snake_case or kebab-case name."""
-    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
-    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
-    return [w.lower() for w in re.split(r"[^A-Za-z0-9]+", spaced) if w]
+def has_credential_content(hunk, rules):
+    """True when changed code handles credentials: passwords, sign-in tokens,
+    cookies, auth headers, API keys.
 
+    Reads names (identifiers, and one-word strings such as a header name) on
+    changed code lines, and the name of an existing function the change sits
+    in: a change inside is_authorized() changes who is authorized. (A function
+    the hunk adds is a name, not content.) Ignores comments, docstrings, imports and prose in
+    strings, so log("login failed") is not credential content. A bare "token"
+    is not enough (a cancellation token, a count of model tokens); it needs a
+    qualifier such as access, refresh, id or session.
 
-def detect_auth_definition(hunk, path, rules):
-    """Stop when added code defines a function, class or type named for sign-in.
-
-    The reason does not list the names; they are in the signal's names.
-
-    Only code files count, and test files are left out: a loginAs() helper in a
-    test is not sign-in code.
+    Example: headers["Authorization"] = f"Bearer {accessToken}" -> True.
     """
-    if _is_test_path(path) or not CODE_FILE_RE.search(path):
-        return None
-    words = set(rules["special"].get("auth_words", []))
+    cfg = rule(rules, "sign_in")
+    words, pairs = set(cfg["content_words"]), cfg["content_pairs"]
+    added_definitions = {_definition_name(t) for i, (k, t) in enumerate(hunk.body) if k == "+" and i not in hunk.prose}
+    names = [n for n in _changed_code_identifiers(hunk) if n not in added_definitions]
+    enclosing = enclosing_definition(hunk)
+    if enclosing and enclosing not in added_definitions:
+        names.append(enclosing)
+    return any(_words_match(_name_words(i), words, pairs, adjacent=True) for i in names)
+
+
+def _sign_in_definitions(hunk, cfg):
+    """Names of definitions the hunk adds whose names have a sign-in word."""
     names = []
-    for line in hunk.added:
+    for i, (kind, line) in enumerate(hunk.body):
+        if kind != "+" or i in hunk.prose:
+            continue
         m = next((pat.match(line) for pat in AUTH_DEFINITION_RES if pat.match(line)), None)
-        if m and words.intersection(_name_words(m.group(1))) and m.group(1) not in names:
+        if m and m.group(1) not in names and _words_match(_name_words(m.group(1)), cfg["name_words"], cfg["name_pairs"], adjacent=True):
             names.append(m.group(1))
-    if names:
-        return Signal("stop", "Sign-in code.", "auth_definition", names)
-    return None
+    return names
+
+
+def detect_sign_in(hunk, path, rules):
+    """Sign-in by what the code does; names are only a hint.
+
+    Matches changed code that handles credentials (see has_credential_content).
+    In product code that also names sign-in, it is a Stop: a new definition
+    named with a sign-in word (auth_definition, names kept in the signal), or a
+    file named with one (auth_module). Otherwise it is a Look (auth_content).
+    Ignores docs and examples (tests get at most a Look), and a sign-in name with no credential
+    content: a chat session or an agent session is not sign-in.
+
+    Example: in src/auth/session.ts, "+  res.setHeader('Set-Cookie', token)"
+    -> Stop, auth_module. The same line in src/util/http.ts -> Look.
+    """
+    if not _is_code_not_example(path) or not has_credential_content(hunk, rules):
+        return None
+    cfg = rule(rules, "sign_in")
+    if _is_product_code(path):
+        names = _sign_in_definitions(hunk, cfg)
+        if names:
+            return outcome(rules, "sign_in", "auth_definition", names)
+        stem = Path(path).name.split(".")[0]
+        if _words_match(_name_words(stem), cfg["name_words"], cfg["name_pairs"], adjacent=True):
+            return outcome(rules, "sign_in", "auth_module")
+    return outcome(rules, "sign_in", "auth_content")
+
+
+# ============================================================================
+# DATA AND MIGRATIONS -> Stop
+#
+# Schema changes and bulk deletes are hard or impossible to undo. (Migration
+# files, bulk deletes and payment code are path and content rules in
+# rules.json; dropped columns are found here.)
+# ============================================================================
+
+
+# The statement itself, not just its keyword: DROP COLUMN followed by a name,
+# or a call to removeField, remove_column or removeColumn.
+DROP_COLUMN_TRIGGER_RE = re.compile(r"(?i)drop\s+column\s+[`\"\[]?\w|removefield\s*\(|remove_column[\s(]|removecolumn\s*\(")
+
+
+DROP_COLUMN_NAME_RES = [
+    re.compile(r"(?i)drop\s+column\s+[`\"\[]?(\w+)"),
+    re.compile(r"(?i)removefield\([^)]*\bname\s*=\s*[\"'](\w+)[\"']", re.DOTALL),
+    re.compile(r"(?i)remove_column[\s(]+:?\w+\s*,\s*:?(\w+)"),
+    re.compile(r"(?i)removecolumn\([^,]+,\s*[\"'](\w+)[\"']", re.DOTALL),
+]
 
 
 def detect_drop_column(hunk):
-    added_text = "\n".join(hunk.added)
+    """Stop when added code drops a database column: SQL DROP COLUMN, Django
+    RemoveField, Rails remove_column, Knex/TypeORM removeColumn. Names the
+    column when it can. Reads Hunk.code_view, so a comment or docstring that
+    mentions dropping a column is not a Stop; SQL in a string literal is code.
+
+    Example: run("ALTER TABLE orders DROP COLUMN legacy_sku") -> "Drops column legacy_sku."
+    """
+    added_text = "\n".join(hunk.added_code)
     if not DROP_COLUMN_TRIGGER_RE.search(added_text):
         return None
     for pat in DROP_COLUMN_NAME_RES:
@@ -375,33 +908,212 @@ def detect_drop_column(hunk):
     return Signal("stop", "Drops a column.", "drop_column")
 
 
-def detect_removed_assertion(hunk, rules):
-    pattern = rules["special"]["assert_pattern"]
-    if any(re.search(pattern, l) for l in hunk.removed):
-        return Signal("stop", "An assertion was removed or changed.", "removed_assertion")
+# ============================================================================
+# LIMITS AND PROTECTIONS -> Stop
+#
+# Code that decides a security boundary: request limits, sandbox and access
+# rules, and how processes and hosts talk to each other. A mistake there lets
+# one caller exhaust a server, lets code reach what it should not, or opens a
+# new way in. Matched on names in code that decides something, so code that
+# only passes a setting along stays a Look.
+# ============================================================================
+
+
+BOUNDARY_RULES = ("request_limits", "access_rules", "transport")
+
+
+def detect_boundary(hunk, path, rules):
+    """Stop when product code changes a security boundary: the first of
+    request_limits, access_rules and transport in rules.json that matches.
+
+    Each is a vocabulary matched against the names on changed code lines
+    (see _line_names), on a line that does something. Request limits and
+    access rules need the line to decide something: a condition, comparison,
+    return, raise or throw, or a number assigned to the limit. Transport
+    needs a call or a construction: opening, binding or connecting. So
+    passing a setting along, or a field's type, is not a Stop. Ignores
+    comments, docstrings, imports, strings that are not keys
+    (log("socket")), and tests, docs and examples. The names that matched
+    are kept in the signal.
+
+    Example: "+    if len(body) > max_body_size:" -> Stop, request_limits.
+    """
+    if not _is_product_code(path):
+        return None
+    section = rules["sections"]["limits_and_protections"]
+    needs = {"decision": re.compile(section["decision_pattern"]), "call": re.compile(section["call_pattern"])}
+    lines = [l for l in hunk.added_code + hunk.removed_code if not _is_import_line(l)]
+    for rule_name in BOUNDARY_RULES:
+        r = rule(rules, rule_name)
+        unless = set(r.get("unless_words", []))
+        names = []
+        for line in lines:
+            if not needs[r["needs"]].search(STRING_RE.sub('""', line)):
+                continue
+            for ident in _line_names(line):
+                words = _name_words(ident)
+                if unless.intersection(words) or ident in names:
+                    continue
+                if _words_match(words, r["words"], r["pairs"]):
+                    names.append(ident)
+        if names:
+            return Signal(r["pile"], r["reason"], r["name"], names)
     return None
 
 
-def detect_removed_test_function(hunk, rules):
-    pattern = rules["special"]["test_function_pattern"]
-    removed_defs = [l for l in hunk.removed if re.search(pattern, l)]
-    added_defs = [l for l in hunk.added if re.search(pattern, l)]
+# ============================================================================
+# TESTS -> Stop, Look or Skim
+#
+# A test that asserts less, or is deleted, can hide a bug: Stop. A new test
+# shows what the change claims: Look. Other test edits are routine: Skim.
+# ============================================================================
+
+
+# Brackets, counted outside strings, to tell where a statement that spans lines ends.
+BRACKET_DEPTH = {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}
+
+
+# The most lines one assertion statement is read across.
+MAX_STATEMENT_LINES = 20
+
+
+def _collapse_outside_strings(text):
+    """Whitespace collapsed to single spaces, except inside string literals."""
+    parts, last = [], 0
+    for m in STRING_RE.finditer(text):
+        parts += [" ".join(text[last:m.start()].split()), m.group(0)]
+        last = m.end()
+    parts.append(" ".join(text[last:].split()))
+    return " ".join(p for p in parts if p)
+
+
+def _assertion_statements(lines, pattern):
+    """The assertion statements in code lines, each joined into one line.
+
+    A statement starts on a line where the pattern matches outside string
+    literals, and runs on while a bracket is open, or while the next line
+    goes on with a method call (.toBe(...)). Whitespace is collapsed outside
+    literals only, so a changed space inside an expected string is a change.
+
+    Example: ["expect(total)", "  .toBe(80);", "render();"] -> ["expect(total) .toBe(80);"].
+    log.info("expect(x)") is not an assertion.
+    """
+    statements = []
+    k = 0
+    while k < len(lines):
+        if not re.search(pattern, STRING_RE.sub('""', lines[k])):
+            k += 1
+            continue
+        parts, depth = [], 0
+        while k < len(lines) and len(parts) < MAX_STATEMENT_LINES:
+            parts.append(lines[k])
+            depth += sum(BRACKET_DEPTH.get(c, 0) for c in STRING_RE.sub('""', lines[k]))
+            k += 1
+            if depth <= 0 and not (k < len(lines) and lines[k].startswith(".")):
+                break
+        statements.append(_collapse_outside_strings(" ".join(parts)))
+    return statements
+
+
+def detect_removed_assertion(hunk, rules, path=""):
+    """Stop when a test file loses or changes an assertion.
+
+    Compares the assertion statements of the hunk's old side with its new
+    side, unchanged lines included, so a changed line in the middle of a
+    statement that spans lines counts. An assertion that comes back unchanged
+    (re-indented, or moved inside the hunk) is not a change. Ignores comments
+    and docstrings, and files that are not tests: an assert in product code
+    is a runtime check, and expect() or .not. mean other things there.
+
+    Example: in tests/test_cart.py, "-    assert total == 80" "+    assert total" -> Stop.
+    """
+    if not _is_test_path(path):
+        return None
+    pattern = rule(rules, "tests")["assert_pattern"]
+    new = Counter(_assertion_statements(hunk.side_code("+"), pattern))
+    old = Counter(_assertion_statements(hunk.side_code("-"), pattern))
+    if old - new:
+        return outcome(rules, "tests", "removed_assertion")
+    return None
+
+
+def detect_removed_test_function(hunk, rules, path=""):
+    """Stop when a hunk in a test file removes a test function and adds none back.
+
+    Ignores comments, docstrings, and files that are not tests.
+
+    Example: a removed "def test_refund():" with no new test in its place.
+    """
+    if not _is_test_path(path):
+        return None
+    pattern = rule(rules, "tests")["function_pattern"]
+    removed_defs = [l for l in hunk.removed_code if re.search(pattern, l)]
+    added_defs = [l for l in hunk.added_code if re.search(pattern, l)]
     if removed_defs and not added_defs:
-        return Signal("stop", "A test function was deleted.", "removed_test_function")
+        return outcome(rules, "tests", "removed_test_function")
     return None
 
 
-def detect_new_test_function(hunk, rules):
-    pattern = rules["special"]["test_function_pattern"]
-    if any(re.search(pattern, l) for l in hunk.added):
-        return Signal("look", "New test functions added.", "new_test_function")
+def detect_new_test_function(hunk, rules, path=""):
+    """Look when a hunk adds a test function. Ignores comments and docstrings.
+
+    Example: an added "it('refunds twice', ...)".
+    """
+    pattern = rule(rules, "tests")["function_pattern"]
+    if any(re.search(pattern, l) for l in hunk.added_code):
+        return outcome(rules, "tests", "new_test_function")
     return None
+
+
+def detect_deleted_test_file(file_diff, hunk, rules):
+    """Stop when a test file with tests or assertions in it is deleted.
+
+    Ignores a deleted file outside the tests, and one with no test or
+    assertion in it (a fixture, a helper).
+
+    Example: deleting test/e2e/connect/index.test.ts, which held it(...) blocks.
+    """
+    if file_diff.status != "deleted" or not _is_test_path(file_diff.path):
+        return None
+    r = rule(rules, "tests")
+    if any(re.search(r["function_pattern"], l) or re.search(r["assert_pattern"], l) for l in hunk.removed_code):
+        return outcome(rules, "tests", "deleted_test_file")
+    return None
+
+
+# ============================================================================
+# CODE WORTH A LOOK -> Look
+#
+# Ordinary code changes. New functions are named; anything else gets a
+# one-line description from its text alone. (Dependency manifests and
+# broad exception handlers are path and content rules in rules.json.)
+# ============================================================================
+
+
+NEW_FUNCTION_NAME_RES = [
+    re.compile(r"^\s*(?:async\s+)?def\s+(?!test_)(\w+)\s*\("),
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*(\w+)\s*[<(]"),
+    re.compile(r"^\s*(?:export\s+)?const\s+(\w+)\s*=\s*(?:async\s*)?\("),
+]
+
+
+NEW_FUNCTION_FALLBACK_RES = [
+    re.compile(r"^\s*(?:export\s+)?(?:let|var)\s+\w+\s*=\s*(?:async\s*)?\(.*\)\s*=>"),
+    re.compile(r"^\s*\w+\s*:\s*(?:async\s*)?function\s*\("),
+]
 
 
 def detect_new_function(hunk):
-    removed_names = {_new_function_name(l) for l in hunk.removed} - {None}
+    """Look when added lines define a function that the removed lines did not.
+    Names every new function. Ignores a definition that was only edited, and
+    any text inside a docstring.
+
+    Example: "+def apply_discount(total):" -> "New function apply_discount() added."
+    """
+    removed_names = {_new_function_name(l) for l in hunk.removed_code} - {None}
     names = []
-    for line in hunk.added:
+    added = hunk.added_code
+    for line in added:
         name = _new_function_name(line)
         if name and name not in removed_names and name not in names:
             names.append(name)
@@ -409,7 +1121,7 @@ def detect_new_function(hunk):
         listed = _join_names([f"{n}()" for n in names])
         noun = "function" if len(names) == 1 else "functions"
         return Signal("look", f"New {noun} {listed} added.", "new_function", names)
-    for line in hunk.added:
+    for line in added:
         for pat in NEW_FUNCTION_FALLBACK_RES:
             if pat.match(line):
                 return Signal("look", "New function or logic added.", "new_function")
@@ -424,118 +1136,23 @@ def _new_function_name(line):
     return None
 
 
-def _join_names(names, limit=4):
-    if len(names) > limit:
-        names = names[:limit] + [f"{len(names) - limit} more"]
-    if len(names) == 1:
-        return names[0]
-    return ", ".join(names[:-1]) + " and " + names[-1]
-
-
-def _is_import_line(line):
-    s = line.strip()
-    if not s:
-        return True
-    return any(pat.match(s) for pat in IMPORT_LINE_RES)
-
-
-def detect_import_only(hunk):
-    changed = hunk.added + hunk.removed
-    if not any(l.strip() for l in changed):
-        return None
-    if all(_is_import_line(l) for l in changed):
-        return Signal("skim", "Only import statements changed.", "import_only")
-    return None
-
-
-# Comments that tools act on. A hunk that touches one is not comment-only.
-DIRECTIVE_COMMENT_RE = re.compile(
-    r"eslint|@ts-|tslint|prettier-ignore|istanbul|c8 ignore|noqa|type:\s*ignore|pylint|pyright|mypy"
-    r"|nolint|rubocop|go:|#!|-\*-|@flow|@jsx|biome-ignore",
-    re.IGNORECASE,
-)
-
-
-def _is_comment_line(line):
-    return bool(COMMENT_LINE_RE.match(line.strip()))
-
-
-def _is_plain_comment_line(line):
-    return _is_comment_line(line) and not DIRECTIVE_COMMENT_RE.search(line)
-
-
-def detect_comment_only(hunk):
-    changed = [l for l in hunk.added + hunk.removed if l.strip()]
-    if changed and all(_is_plain_comment_line(l) for l in changed):
-        return Signal("skim", "Only comments changed.", "comment_only")
-    return None
-
-
-def _definition_name(line):
-    for pat in DEFINITION_RES:
-        m = pat.match(line)
-        if m:
-            return m.group(1)
-    return None
-
-
-def enclosing_definition(hunk):
-    """The function or class the hunk's first code change sits in, or None.
-
-    Walks the hunk in order and remembers the last definition line it passed.
-    When the hunk shows none before the change, falls back to the function
-    name git puts after the @@ header. Comment and blank lines are skipped
-    when looking for the first change.
-    """
-    last = None
-    for kind, text in hunk.body:
-        name = _definition_name(text)
-        if kind == " ":
-            last = name or last
-            continue
-        if not text.strip() or _is_comment_line(text):
-            continue
-        return name or last or _definition_name(hunk.header.split("@@")[-1].strip())
-    return None
-
-
-IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
-TOKEN_RE = re.compile(r"[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|\S")
-STRING_RE = re.compile(r"\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|`[^`]*`")
-KEYWORDS = frozenset(
-    """
-    abstract and as async await break case catch class const continue def default del do elif else enum
-    except export extends false False finally for from func function if implements import in instanceof
-    interface is lambda let new nil None not null of or pass private protected public raise readonly
-    return self static super switch this throw true True try type typeof undefined var void while with
-    yield
-    """.split()
-)
-JSX_ATTR_RE = re.compile(r"(?<=\s)[\w$-]+=(?=[{\"'])")
 LOCAL_DECL_RE = re.compile(r"^(?:const|let|var)\s+(\[[^\]]*\]|\{[^}]*\}|[\w$]+)\s*(?::[^=]+)?=\s*(?:await\s+)?(.*)$")
+
+
 CALL_RE = re.compile(r"^([\w$.]+)\s*\(")
+
+
 COND_PREFIX_RE = re.compile(r"^\{?\s*(!?[\w$.]+(?:\(\))?)\s*&&\s*")
+
+
 WRAP_OPEN_RES = [
     re.compile(r"^\{?\s*(!?[\w$.]+(?:\(\))?)\s*&&\s*\(?$"),
     re.compile(r"^(?:\}\s*else\s+)?if\s*\(\s*(.+?)\s*\)\s*\{?$"),
     re.compile(r"^(?:el)?if\s+(.+?)\s*:$"),
 ]
+
+
 WRAP_CLOSE_RE = re.compile(r"^[)}\]]+;?\}?$|^\}\s*else\s*\{$|^else\s*:$")
-
-
-def _code_lines(lines):
-    """Changed lines that are code: stripped, with blank and plain comment lines left out."""
-    return [l.strip() for l in lines if l.strip() and not _is_plain_comment_line(l)]
-
-
-def _identifiers(lines):
-    seen = []
-    for line in lines:
-        # Strings and JSX attribute names (enabled={...}, id="...") are not names the code uses.
-        for ident in IDENT_RE.findall(JSX_ATTR_RE.sub("", STRING_RE.sub('""', line))):
-            if ident not in KEYWORDS and ident not in seen:
-                seen.append(ident)
-    return seen
 
 
 def _subject(name):
@@ -543,7 +1160,11 @@ def _subject(name):
 
 
 def describe_identifier_swap(name, removed, added):
-    """Every changed line pairs up with one that differs by a single identifier."""
+    """Every changed line pairs up with one that differs by a single identifier.
+
+    Example: "-  return a and b" "+  return a or b" in is_authorized ->
+    "is_authorized now uses or instead of and."
+    """
     if not removed or len(removed) != len(added):
         return None
     swaps = []
@@ -570,7 +1191,11 @@ def describe_identifier_swap(name, removed, added):
 
 
 def describe_wrapped_in_condition(name, removed, added):
-    """Every removed line comes back unchanged, but inside a new condition."""
+    """Every removed line comes back unchanged, but inside a new condition.
+
+    Example: "-  send(msg);" "+  if (enabled) {" "+  send(msg);" "+  }" ->
+    "The code puts existing code behind enabled."
+    """
     if not removed:
         return None
     remaining = list(added)
@@ -604,7 +1229,11 @@ def describe_wrapped_in_condition(name, removed, added):
 
 
 def describe_return_changed(name, removed, added):
-    """The only code change is to return lines."""
+    """The only code change is to return lines.
+
+    Example: "-  return total;" "+  return total - discount;" in price ->
+    "price's return value changes; now uses discount."
+    """
     if not removed or not added:
         return None
     if not all(re.match(r"^return\b", l) for l in removed + added):
@@ -620,7 +1249,10 @@ def describe_return_changed(name, removed, added):
 
 
 def describe_added_locals(name, removed, added):
-    """Only new local variables were added."""
+    """Only new local variables were added.
+
+    Example: "+  const id = readId();" in POST -> "POST adds id, from readId()."
+    """
     if removed or not added:
         return None
     parts = []
@@ -634,7 +1266,10 @@ def describe_added_locals(name, removed, added):
 
 
 def describe_identifiers(name, removed, added):
-    """Fallback: which names the changed code starts and stops using."""
+    """Fallback: which names the changed code starts and stops using.
+
+    Example: "-  x(a);" "+  x(a, extra);" in alpha -> "Changes alpha; starts using extra."
+    """
     starts = [i for i in _identifiers(added) if i not in _identifiers(removed)]
     stops = [i for i in _identifiers(removed) if i not in _identifiers(added)]
     if not starts and not stops:
@@ -653,8 +1288,10 @@ def describe_identifiers(name, removed, added):
 
 MAX_LISTED_IDENTIFIERS = 6
 
+
 # Files whose lines are data, not code: the describers would read values as names.
 DATA_FILE_RE = re.compile(r"\.(json|ya?ml|toml|csv|tsv|xml|ini|lock|snap|svg)$", re.IGNORECASE)
+
 
 CHANGE_DESCRIBERS = [
     ("identifier_swap", describe_identifier_swap),
@@ -672,13 +1309,15 @@ def describe_change(hunk, path=""):
     """A Look signal saying what a hunk no other rule matched does, from its text alone.
 
     Each describer only answers when it accounts for every changed code line;
-    the first that answers wins. Comment lines are ignored throughout. Data
+    the first that answers wins. Comments are ignored throughout. Data
     files (JSON, YAML, ...) get no description.
+
+    Example: an edited line in config.json -> "Data changed."
     """
     if DATA_FILE_RE.search(path):
         return Signal("look", "Data changed.", "default")
     name = enclosing_definition(hunk)
-    removed, added = _code_lines(hunk.removed), _code_lines(hunk.added)
+    removed, added = hunk.removed_code, hunk.added_code
     for rule, describer in CHANGE_DESCRIBERS:
         reason = describer(name, removed, added)
         if reason:
@@ -687,7 +1326,47 @@ def describe_change(hunk, path=""):
     return Signal("look", f"{where}; no rule describes the change.", "default")
 
 
+# ============================================================================
+# SKIM
+#
+# Changes a reviewer can skip: imports, comments, formatting, renames, and
+# files a tool wrote. (Lockfiles, generated paths, docs and test files are
+# path rules in rules.json.)
+# ============================================================================
+
+
+def detect_import_only(hunk):
+    """Skim when every changed line is an import (or blank). Reads raw lines:
+    it asks whether anything other than imports changed.
+
+    Example: "-import os" "+import os, sys".
+    """
+    changed = hunk.added + hunk.removed
+    if not any(l.strip() for l in changed):
+        return None
+    if all(_is_import_line(l) for l in changed):
+        return Signal("skim", "Only import statements changed.", "import_only")
+    return None
+
+
+def detect_comment_only(hunk):
+    """Skim when every changed line is a plain comment or docstring text. A
+    comment a tool acts on (eslint-disable, noqa, type: ignore) is not plain.
+
+    Example: "- # Old wording." "+ # New wording."
+    """
+    changed = [(i, t) for i, (k, t) in enumerate(hunk.body) if k != " " and t.strip()]
+    if changed and all(i in hunk.prose or _is_plain_comment_line(t) for i, t in changed):
+        return Signal("skim", "Only comments or docstrings changed.", "comment_only")
+    return None
+
+
 def detect_formatting_only(hunk):
+    """Skim when the changed lines are the same once whitespace is stripped.
+    Reads raw lines: a comment change is not a formatting change.
+
+    Example: a block re-indented from 2 spaces to 4.
+    """
     if not hunk.added or not hunk.removed:
         return None
     added_stripped = sorted(l.strip() for l in hunk.added)
@@ -698,31 +1377,86 @@ def detect_formatting_only(hunk):
 
 
 def detect_pure_rename(file_diff):
+    """Skim a file that was renamed with no change to its content.
+
+    Example: git's "similarity index 100%" with no hunks.
+    """
     if file_diff.status == "renamed" and not file_diff.hunks:
         return Signal("skim", "File renamed, no content change.", "pure_rename")
     return None
 
 
+# A file a tool wrote is Skim whatever its lines say. Only a committed credential outranks that.
+GENERATED_RULES = frozenset({"lockfile", "generated"})
+
+
+def detect_generated_marker(file_diff, rules):
+    """Skim every hunk of a file that says, in a comment in its first lines,
+    that it was generated: the generated rule's marker in rules.json. Read
+    once per file, from whichever hunk shows the top of the file. Ignores
+    the marker in code, and further down the file.
+
+    Example: "// Code generated by protoc-gen-go. DO NOT EDIT." on line 1.
+    """
+    r = rule(rules, "generated")
+    for hunk in file_diff.hunks:
+        if hunk.start_line > 5:
+            continue
+        head = [t for k, t in hunk.body[:8] if k != "-"]
+        if any(_is_comment_line(t) and re.search(r["marker"], t) for t in head):
+            return Signal(r["pile"], r["reason"], r["name"])
+    return None
+
+
+# ============================================================================
+# SORTING EACH HUNK
+#
+# Runs every detector on a hunk; the highest pile any of them gives wins.
+# ============================================================================
+
+
 def classify_hunk(file_diff, hunk, rules):
+    """Run every detector on one hunk. Returns the signal with the highest pile
+    (the first one on a tie) and the full list of signals. In a lockfile or
+    generated file only a committed credential outranks the file's Skim.
+
+    Example: a hunk with a new function and a broad except -> two Look
+    signals; the first one is the hunk's reason.
+    """
     signals = []
+    path = file_diff.path
     drop = detect_drop_column(hunk)
     if drop:
         signals.append(drop)
     # Before the content rules, so a test-value Look outranks a content-word Look.
-    for s in (detect_secret(hunk, file_diff.path, rules), detect_auth_definition(hunk, file_diff.path, rules)):
+    for s in (
+        detect_secret(hunk, path, rules),
+        detect_sign_in(hunk, path, rules),
+        detect_boundary(hunk, path, rules),
+    ):
         if s:
             signals.append(s)
-    signals.extend(classify_hunk_content(hunk, rules, file_diff.path))
-    for detector in (detect_removed_assertion, detect_removed_test_function, detect_new_test_function):
-        s = detector(hunk, rules)
-        if s:
-            signals.append(s)
+    signals.extend(classify_hunk_content(hunk, rules, path))
+    deleted_test = detect_deleted_test_file(file_diff, hunk, rules)
+    if deleted_test:
+        signals.append(deleted_test)
+    elif file_diff.status == "added" and _is_test_path(path):
+        # A new file among the tests is new tests, whatever framework it uses.
+        signals.append(outcome(rules, "tests", "new_test_function"))
+    else:
+        for detector in (detect_removed_assertion, detect_removed_test_function, detect_new_test_function):
+            s = detector(hunk, rules, path)
+            if s:
+                signals.append(s)
     new_fn = detect_new_function(hunk)
     if new_fn:
         signals.append(new_fn)
-    path_signal = classify_file_path(file_diff.path, rules)
+    path_signal = classify_file_path(path, rules) or detect_generated_marker(file_diff, rules)
     if path_signal:
         signals.append(path_signal)
+    if path_signal and path_signal.rule in GENERATED_RULES:
+        # A lockfile or generated file is Skim whatever its lines say; only a committed key outranks that.
+        signals = [s for s in signals if s.rule == "secret_value" and s.pile == "stop"] + [path_signal]
     fmt = detect_formatting_only(hunk)
     if fmt:
         signals.append(fmt)
@@ -733,12 +1467,15 @@ def classify_hunk(file_diff, hunk, rules):
     if comment:
         signals.append(comment)
     if not signals:
-        signals.append(describe_change(hunk, file_diff.path))
+        signals.append(describe_change(hunk, path))
     best = max(signals, key=lambda s: PILE_ORDER[s.pile])
     return best, signals
 
 
 def triage(diff_text, rules):
+    """Sort every hunk of a diff: one item per hunk with its pile, reason, rule
+    and every signal that fired.
+    """
     results = []
     for f in parse_diff(diff_text):
         rename_signal = detect_pure_rename(f)
@@ -757,7 +1494,10 @@ def triage(diff_text, rules):
             )
             continue
         if f.is_binary and not f.hunks:
-            binary_signal = Signal("look", "Binary file changed; contents cannot be inspected as text.", "binary_file")
+            binary_signal = classify_file_path(f.path, rules)
+            if not binary_signal or binary_signal.rule not in GENERATED_RULES:
+                # A binary lockfile (bun.lockb) is still a lockfile.
+                binary_signal = Signal("look", "Binary file changed; contents cannot be inspected as text.", "binary_file")
             results.append(
                 {
                     "file": f.path,
@@ -776,7 +1516,8 @@ def triage(diff_text, rules):
             results.append(
                 {
                     "file": f.path,
-                    "lines": f"{h.start_line}-{h.end_line}",
+                    # A deleted file, or a hunk that leaves no lines (+0,0), has no lines left to point at.
+                    "lines": None if f.status == "deleted" or h.start_line == 0 else f"{h.start_line}-{h.end_line}",
                     "pile": best.pile,
                     "reason": best.reason,
                     "rule": best.rule,
@@ -795,8 +1536,12 @@ def summarize(items):
     return counts
 
 
-def skim_category(item):
-    return SKIM_RULE_TO_CATEGORY.get(item.get("rule"), "other")
+# ============================================================================
+# READING ORDER AND ROWS
+#
+# Turns sorted hunks into one row per file, in the order to read them, and
+# suggests how to split a large change.
+# ============================================================================
 
 
 MAX_SPLIT_GROUPS = 4
@@ -927,9 +1672,11 @@ def find_collapse_groups(looks, min_files=4):
 # "New function a() added." or "New functions a(), b() and c() added."
 NEW_FUNCTION_REASON_RE = re.compile(r"^New (functions?) (.+\)(?: and \d+ more)?) added\.$")
 
+
 # Describer reasons start with the name of the code they describe, which keeps
 # its case. Only these English openings are lowercased mid-sentence.
 LOWERCASE_OPENINGS = ("The code ", "Changes ")
+
 
 RULE_TO_PHRASE = {
     "removed_assertion": "assertions removed or changed",
@@ -967,7 +1714,11 @@ def _canonical_phrase(item, file_status):
 
 # "Changes NAME; ..." or "Changes NAME." from describe_identifiers / the default.
 CHANGES_NAME_RE = re.compile(r"^Changes (?!code\b)([\w$.]+)[;.]")
+
+
 SPECIFIC_DESCRIBER_RULES = frozenset({"identifier_swap", "wrapped_in_condition", "return_changed", "added_locals"})
+
+
 NAMES_PER_PHRASE = 3
 
 
@@ -981,10 +1732,6 @@ def _new_function_names(items):
                 if name not in names:
                     names.append(name)
     return names
-
-
-def _is_test_path(path):
-    return bool(re.search(r"(^|/)(test_[^/]*\.py|[^/]*_test\.py|[^/]*\.(test|spec)\.[jt]sx?|__tests__/[^/]*)$", path))
 
 
 def _file_group_reason(file_items, file_status):
@@ -1036,7 +1783,10 @@ def _file_group_reason(file_items, file_status):
     sign_in_names = {n for it in file_items for sig in it.get("signals", []) if sig["rule"] == "auth_definition" for n in sig.get("names", [])}
     defines_functions = bool(new_names)
     new_names = [n for n in new_names if n not in sign_in_names]
-    if file_status == "added":
+    if file_status == "deleted":
+        if not phrases:
+            phrases.append("deleted file")
+    elif file_status == "added":
         if defines_functions and file_pile == "stop":
             # The Stop reason already says what matters; the new names are in the file.
             phrases.append("new file")
@@ -1073,6 +1823,58 @@ def _lines_clause(file_items):
     return "lines " + ", ".join(str(s) for s in starts)
 
 
+# Where a file sits in the reading order, within its pile: the code that
+# ships, then config and data, then docs and examples, then tests.
+ROLE_ORDER = ("code", "config", "docs", "tests")
+
+
+def file_role(path):
+    if _is_test_path(path):
+        return "tests"
+    if _is_example_path(path) or re.search(r"\.(md|rst|txt)$", path):
+        return "docs"
+    if CODE_FILE_RE.search(path):
+        return "code"
+    return "config"
+
+
+# Names too common to say one file uses another's code.
+COMMON_NAMES = frozenset({"__init__", "__call__", "main", "run", "get", "set", "new", "default", "init", "test", "setup"})
+
+
+def _defined_names(file_items):
+    """Functions, classes and constants the file's hunks define or change."""
+    names = set()
+    for it in file_items:
+        hunk = it.get("_hunk")
+        if hunk is None:
+            continue
+        for sig in it.get("signals", []):
+            names.update(sig.get("names", []) if sig["rule"] in ("new_function", "auth_definition") else [])
+        for i, (kind, text) in enumerate(hunk.body):
+            if kind == "+" and i not in hunk.prose:
+                name = _definition_name(text)
+                if name:
+                    names.add(name)
+        enclosing = enclosing_definition(hunk)
+        if enclosing:
+            names.add(enclosing)
+    return {n for n in names if len(n) >= 4 and n not in COMMON_NAMES}
+
+
+def _used_names(file_items):
+    used = set()
+    for it in file_items:
+        hunk = it.get("_hunk")
+        if hunk is not None:
+            used.update(_identifiers(hunk.added_code + hunk.removed_code))
+    return used
+
+
+def _changed_line_count(file_items):
+    return sum(len(it["_hunk"].added) + len(it["_hunk"].removed) for it in file_items if it.get("_hunk") is not None)
+
+
 def _row_from_file(file_path, file_items):
     file_status = file_items[0].get("status", "modified")
     file_pile, reason_text = _file_group_reason(file_items, file_status)
@@ -1088,6 +1890,9 @@ def _row_from_file(file_path, file_items):
         "location": file_path,
         "reason_lines": [composed] if composed else [],
         "sort_key": (file_path, 0),
+        "role": file_role(file_path),
+        "size": _changed_line_count(file_items),
+        "_items": file_items,
     }
 
 
@@ -1125,6 +1930,9 @@ def _row_from_group(chosen_items):
         "location": location,
         "reason_lines": [line1, line2],
         "sort_key": (label, 0),
+        "role": file_role(files[0]),
+        "size": _changed_line_count(chosen_items),
+        "_items": chosen_items,
     }
 
 
@@ -1136,10 +1944,62 @@ def build_rows(items):
 
     rows = _file_rows(remaining)
     rows.extend(_row_from_group(g) for g in collapsed_groups)
+    _mark_used_elsewhere(rows)
 
-    stop_rows = sorted((r for r in rows if r["pile"] == "stop"), key=lambda r: r["sort_key"])
-    look_rows = sorted((r for r in rows if r["pile"] == "look"), key=lambda r: r["sort_key"])
+    def order(r):
+        return (ROLE_ORDER.index(r["role"]), not r["used_elsewhere"], -r["size"], r["sort_key"])
+
+    stop_rows = sorted((r for r in rows if r["pile"] == "stop"), key=order)
+    look_rows = sorted((r for r in rows if r["pile"] == "look"), key=order)
+    for r in rows:
+        r.pop("_items", None)
     return stop_rows + look_rows
+
+
+def _mark_used_elsewhere(rows):
+    """A row is used elsewhere when another changed file's code names something this row's file defines or changes."""
+    used = [_used_names(r["_items"]) for r in rows]
+    for i, r in enumerate(rows):
+        defined = _defined_names(r["_items"])
+        r["used_elsewhere"] = bool(defined) and any(defined & u for j, u in enumerate(used) if j != i)
+
+
+# Said under READ IN THIS ORDER when the list is long enough for the order to matter.
+ORDER_NOTE = (
+    "Stops first. Within each pile: code, then config, docs and tests; "
+    "code the rest of this change uses comes first, then bigger changes."
+)
+
+
+ORDER_NOTE_MIN_ROWS = 6
+
+
+# ============================================================================
+# OUTPUT
+#
+# Text, HTML and JSON reports, and the command line.
+# ============================================================================
+
+
+SKIM_CATEGORY_ORDER = ["imports", "comments", "formatting", "generated", "lockfile", "docs", "renames", "other"]
+
+
+SKIM_RULE_TO_CATEGORY = {
+    "import_only": "imports",
+    "comment_only": "comments",
+    "formatting_only": "formatting",
+    "generated": "generated",
+    "lockfile": "lockfile",
+    "docs": "docs",
+    "pure_rename": "renames",
+}
+
+
+def skim_category(item):
+    return SKIM_RULE_TO_CATEGORY.get(item.get("rule"), "other")
+
+
+REASON_WRAP_WIDTH = 60
 
 
 def render_rows(rows):
@@ -1217,6 +2077,8 @@ def render_text(items, task=None):
     if rows:
         lines.append("")
         lines.append("READ IN THIS ORDER")
+        if len(rows) >= ORDER_NOTE_MIN_ROWS:
+            lines.extend("  " + l for l in textwrap.wrap(ORDER_NOTE, width=REASON_WRAP_WIDTH + 20))
         lines.extend(render_rows(rows))
 
     skims = [i for i in items if i["pile"] == "skim"]
@@ -1251,7 +2113,8 @@ def render_html(items, task=None):
             f'{html.escape(" ".join(r["reason_lines"]))}</li>'
             for r in rows
         )
-        rows_html = f"<h2>Read in this order</h2><ol>{li}</ol>"
+        note = f"<p>{html.escape(ORDER_NOTE)}</p>" if len(rows) >= ORDER_NOTE_MIN_ROWS else ""
+        rows_html = f"<h2>Read in this order</h2>{note}<ol>{li}</ol>"
 
     skims = [i for i in items if i["pile"] == "skim"]
     skim_li = "".join(
@@ -1300,7 +2163,7 @@ def to_json_obj(items, task=None):
         "groups": groups,
         "read_order": read_order,
         "skim_categories": skim_categories,
-        "note": None,
+        "note": ORDER_NOTE if len(rows) >= ORDER_NOTE_MIN_ROWS else None,
     }
 
 

@@ -1,2 +1,11 @@
 riverbed
 Copyright 2026 Paul Kist / Wild Thyme Studios
+
+The focused-read eval cases 15 to 20 (evals/cases/15-* to evals/cases/20-*)
+contain trimmed diffs of merged pull requests from these MIT-licensed
+projects. Each case keeps its project's LICENSE file, and its expected.json
+names the pull request:
+
+  microsoft/vscode   Copyright (c) 2015 - present Microsoft Corporation
+  fastapi/fastapi    Copyright (c) 2018 Sebastián Ramírez
+  vercel/next.js     Copyright (c) 2025 Vercel, Inc.

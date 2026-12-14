@@ -64,6 +64,40 @@ def test_case_matches_expected_pile(case_dir):
         assert expected_rule in fired, f"{case_dir.name}: expected rule {expected_rule!r}, rules fired were {fired}"
 
 
+# Optional keys in expected.json, for cases where one overall pile says too little:
+#   expected_files          {path: pile}, the pile of each named file (its worst hunk)
+#   not_expected_rules      rules that must not fire on any hunk
+#   text_must_not_contain   strings the --text report must not contain
+#   read_order_starts_with  the first rows of READ IN THIS ORDER, in order
+@pytest.mark.parametrize("case_dir", discover_cases(), ids=lambda p: p.name)
+def test_case_matches_expected_details(case_dir):
+    expected = json.loads((case_dir / "expected.json").read_text())
+    items = triage_diff((case_dir / "change.diff").read_text())
+    for path, pile in expected.get("expected_files", {}).items():
+        piles = [i["pile"] for i in items if i["file"] == path]
+        assert piles, f"{case_dir.name}: no hunks for {path}"
+        got = max(piles, key=lambda p: focused_read.PILE_ORDER[p])
+        assert got == pile, f"{case_dir.name}: {path} expected {pile!r}, got {got!r}"
+    fired = all_rules_fired(items)
+    for rule in expected.get("not_expected_rules", []):
+        assert rule not in fired, f"{case_dir.name}: rule {rule!r} must not fire"
+    out = focused_read.render_text(items, (case_dir / "task.txt").read_text().strip())
+    for text in expected.get("text_must_not_contain", []):
+        assert text not in out, f"{case_dir.name}: report must not contain {text!r}"
+    starts = expected.get("read_order_starts_with", [])
+    if starts:
+        locations = [r["location"] for r in focused_read.build_rows(items)]
+        assert locations[: len(starts)] == starts, f"{case_dir.name}: read order starts {locations[: len(starts)]}"
+
+
+@pytest.mark.parametrize("case_dir", discover_cases(), ids=lambda p: p.name)
+def test_read_order_keeps_code_before_config_docs_and_tests(case_dir):
+    rows = focused_read.build_rows(triage_diff((case_dir / "change.diff").read_text()))
+    for pile in ("stop", "look"):
+        roles = [focused_read.ROLE_ORDER.index(r["role"]) for r in rows if r["pile"] == pile]
+        assert roles == sorted(roles), f"{case_dir.name}: {pile} rows out of role order"
+
+
 def test_never_misses_a_stop():
     """The key metric from the brief: every case that should be a Stop must come back a Stop."""
     missed = []
@@ -184,21 +218,21 @@ def test_dependency_and_broad_except_phrases():
 
 def test_stop_file_also_notes_new_function():
     diff_text = (
-        "diff --git a/src/report.py b/src/report.py\n"
+        "diff --git a/src/login_report.py b/src/login_report.py\n"
         "index 5555555..6666666 100644\n"
-        "--- a/src/report.py\n"
-        "+++ b/src/report.py\n"
+        "--- a/src/login_report.py\n"
+        "+++ b/src/login_report.py\n"
         "@@ -20,2 +20,5 @@\n"
         " def run():\n"
-        "-    assert build_report() is not None\n"
-        "+    assert build_report() is not None, 'oops'\n"
+        "-    return build_report()\n"
+        "+    return build_report(user, user.last_login)\n"
         "+\n"
         "+def buildReport():\n"
         "+    return {}\n"
     )
     items = triage_diff(diff_text)
-    out = focused_read.render_text(items, "tighten the report assertion")
-    assert "assertions removed or changed; also adds buildReport()" in out
+    out = focused_read.render_text(items, "report on sign-ins")
+    assert "sign-in module; also adds buildReport()" in out
     assert out.count("STOP") == 1
 
 
@@ -239,11 +273,11 @@ def test_stop_file_also_notes_several_new_functions():
     diff_text = THING_DIFF + (
         "@@ -40,2 +46,2 @@\n"
         " def helper():\n"
-        "-    assert x == 1\n"
-        "+    assert x == 2\n"
+        "-    run('SELECT 1')\n"
+        "+    run('ALTER TABLE things DROP COLUMN legacy')\n"
     )
     out = " ".join(focused_read.render_text(triage_diff(diff_text), "add alpha and beta").split())
-    assert "assertions removed or changed; also adds alpha() and beta()" in out
+    assert "drops column legacy; also adds alpha() and beta()" in out
 
 
 def test_split_suggestion_fires_on_large_multi_area_diff():
@@ -608,8 +642,8 @@ def test_mixed_file_with_one_stop_hunk_renders_as_stop():
         "+++ b/src/mixed.py\n"
         "@@ -10,2 +10,2 @@\n"
         " def check():\n"
-        "-    assert thing() is not None\n"
-        "+    assert thing() is not None, 'changed'\n"
+        "-    run('SELECT 1')\n"
+        "+    run('ALTER TABLE things DROP COLUMN legacy')\n"
         "@@ -40,3 +40,3 @@\n"
         " def other():\n"
         "-    x = 1\n"
@@ -1041,17 +1075,45 @@ def test_generic_sk_dash_words_are_ignored():
     assert not any(rule in ("secret_value", "test_secret_value") for _, rule in sigs)
 
 
-def test_auth_words_match_anywhere_in_the_file_name():
+def test_sign_in_file_name_stops_only_with_credential_content():
+    # The name is a hint; what the code does decides.
     for path in (
-        "lib/anthropic-session.ts", "src/userSession.ts", "src/vercel_identity.py", "src/OAuthProvider.ts", "src/auth.py",
-        "src/reauth.ts", "app/Session.tsx", "src/LoginForm.jsx",
+        "src/OAuthProvider.ts", "src/auth.py", "src/reauth.ts", "src/LoginForm.jsx", "src/SignInButton.tsx",
+        "lib/password_reset.py", "app/credentials.go",
     ):
-        items = triage_diff(_one_hunk(path, ["-x = 1", "+x = 2"]))
+        items = triage_diff(_one_hunk(path, ["-  if (user.password === hash) {", "+  if (verify(user.password, hash)) {"]))
         assert items[0]["pile"] == "stop" and items[0]["rule"] == "auth_module", path
-    # Directory names are not file names.
-    for path in ("src/cart.ts", "src/sessions/readme_parser.ts", "src/auth/helpers.ts"):
         items = triage_diff(_one_hunk(path, ["-x = 1", "+x = 2"]))
-        assert items[0]["rule"] != "auth_module", path
+        assert items[0]["pile"] != "stop", path
+    # Directory names are not file names, and "author" is not "auth": credential content there is a Look.
+    for path in ("src/cart.ts", "src/sessions/readme_parser.ts", "src/auth/helpers.ts", "src/authorPage.tsx"):
+        items = triage_diff(_one_hunk(path, ["-  if (user.password === hash) {", "+  if (verify(user.password, hash)) {"]))
+        assert items[0]["pile"] == "look" and items[0]["rule"] == "auth_content", path
+
+
+def test_session_or_identity_file_stops_only_with_credential_content():
+    # A chat session, an agent session or an identity map is not sign-in.
+    for path in ("lib/anthropic-session.ts", "src/userSession.ts", "src/vercel_identity.py", "app/Session.tsx", "src/chatSessionsService.ts"):
+        items = triage_diff(_one_hunk(path, ["-x = 1", "+x = 2"]))
+        assert items[0]["pile"] != "stop", path
+        items = triage_diff(_one_hunk(path, ["-  this.title = title;", "+  this.title = title ?? defaultTitle;"]))
+        assert items[0]["pile"] != "stop", path
+    # The same files stop when the changed code handles credentials.
+    for path, line in (
+        ("lib/anthropic-session.ts", "+  identityToken?: IdentityTokenSource;"),
+        ("src/userSession.ts", "+  const accessToken = await refresh(user);"),
+        ("app/Session.tsx", "+  document.cookie = next;"),
+        ("src/vercel_identity.py", "+    headers['Authorization'] = value"),
+        ("src/session.py", "+    if not check_password(user, form.password):"),
+    ):
+        items = triage_diff(_one_hunk(path, [line]))
+        assert items[0]["pile"] == "stop" and items[0]["rule"] == "auth_module", (path, line)
+
+
+def test_a_bare_token_is_not_credential_content():
+    for line in ("+  constructor(private readonly token: CancellationToken) {}", "+  const maxTokens = 4096;", "+  let tokenCount = 0;"):
+        items = triage_diff(_one_hunk("src/chatSession.ts", [line]))
+        assert items[0]["pile"] != "stop", line
 
 
 def test_auth_content_words_raise_to_look_never_stop():
@@ -1067,9 +1129,9 @@ def test_auth_content_words_raise_to_look_never_stop():
 
 
 def test_auth_helper_in_a_test_file_is_not_auth_code():
-    diff = _one_hunk("src/checkout.test.ts", ["+function loginAs(user) {", "+  return user;", "+}"])
+    diff = _one_hunk("src/checkout.test.ts", ["+function loginAs(user) {", "+  return user.password;", "+}"])
     assert "auth_definition" not in {rule for _, rule in _signals(diff)}
-    diff = _one_hunk("src/checkout.ts", ["+export function loginAs(user) {", "+  return user;", "+}"])
+    diff = _one_hunk("src/checkout.ts", ["+export function loginAs(user) {", "+  return user.password;", "+}"])
     assert ("stop", "auth_definition") in _signals(diff)
 
 
@@ -1091,16 +1153,23 @@ def test_auth_content_ignores_comments_and_data_files():
 
 
 def test_auth_definition_needs_code_and_a_real_declaration():
-    assert "auth_definition" not in {r for _, r in _signals(_one_hunk("docs/auth-guide.md", ["+function resolveAuth() {"]))}
+    assert "auth_definition" not in {r for _, r in _signals(_one_hunk("docs/auth-guide.md", ["+function resolveAuth() {", "+  return token.password;"]))}
     assert "auth_definition" not in {r for _, r in _signals(_one_hunk("src/a.ts", ["+const auth = (existingAuth);"]))}
     for line in (
-        "+export const getSession = async (req) => {",
         "+const checkLogin = function () {",
         "+def authenticate(user):",
         "+export class AuthUnavailableError extends Error {",
-        "+class SessionStore:",
+        "+export function signIn(email) {",
     ):
-        assert ("stop", "auth_definition") in _signals(_one_hunk("src/a.ts", [line])), line
+        diff = _one_hunk("src/a.ts", [line, "+  check(user.password);"])
+        assert ("stop", "auth_definition") in _signals(diff), line
+        # A sign-in name alone, with nothing in the code about credentials, is not a Stop.
+        assert "auth_definition" not in {r for _, r in _signals(_one_hunk("src/a.ts", [line, "+  return 1;"]))}, line
+    # A session-named definition is sign-in code only next to credential content.
+    for line in ("+export const getSession = async (req) => {", "+class SessionStore:"):
+        assert ("stop", "auth_definition") not in _signals(_one_hunk("src/a.ts", [line])), line
+    diff = _one_hunk("src/a.ts", ["+export const getSession = async (req) => {", "+  return decode(req.cookies.sid);"])
+    assert ("stop", "auth_definition") in _signals(diff)
 
 
 def test_shell_backticks_are_command_substitution():
@@ -1119,7 +1188,7 @@ def test_literal_must_be_the_whole_value():
 
 def test_block_comment_is_not_auth_content():
     assert triage_diff(_one_hunk("src/a.ts", ["+  retry(req); /* Bearer tokens expire */"]))[0]["rule"] != "auth_content"
-    item = triage_diff(_one_hunk("src/a.ts", ['+  const h = "Bearer " + t; /* header */']))[0]
+    item = triage_diff(_one_hunk("src/a.ts", ['+  req.setHeader("Authorization", "Bearer " + t); /* header */']))[0]
     assert item["rule"] == "auth_content"
 
 
@@ -1129,9 +1198,11 @@ def test_pr47_read_list_has_one_short_reason_per_row():
     assert [(r["pile"], r["location"], " ".join(r["reason_lines"])) for r in rows] == [
         ("stop", "lib/ai-check/anthropic-client.ts", "sign-in code; new file — lines 1-91"),
         ("stop", "lib/ai-check/anthropic-session.ts", "sign-in module — lines 97, 121"),
-        ("look", "app/api/ai-check/route.ts", "POST adds identityToken, from vercelIdentityForRequest() — lines 164-171"),
+        # Code before tests; the bigger change first.
+        # Both pass a workload identity token along: credential content, but no sign-in code here.
+        ("look", "lib/ai-check/output-judge.ts", "touches sign-in — lines 479-498"),
+        ("look", "app/api/ai-check/route.ts", "touches sign-in — lines 164-171"),
         ("look", "lib/ai-check/anthropic-client.test.ts", "test credential values — lines 1-7"),
-        ("look", "lib/ai-check/output-judge.ts", "changes createAnthropicOutputJudge — lines 479-498"),
     ]
 
 
@@ -1145,9 +1216,9 @@ def test_specific_phrase_is_dropped_when_the_row_also_says_changes_that_name():
 
 
 def test_sign_in_definition_names_stay_out_of_the_reason():
-    diff = _file("src/users.ts", _hunk_at(10, [" ", "+export function loginUser(u) {", "+  return u;", "+}"]))
+    diff = _file("src/users.ts", _hunk_at(10, [" ", "+export function loginUser(u) {", "+  return u.password;", "+}"]))
     assert _row(diff) == "sign-in code — lines 10-14"
-    diff = _file("src/users.ts", _hunk_at(10, [" ", "+export function loginUser(u) {", "+}", "+export function listUsers() {", "+}"]))
+    diff = _file("src/users.ts", _hunk_at(10, [" ", "+export function loginUser(u) {", "+}", "+export function listUsers() {", "+  check(u.password) }"]))
     assert _row(diff) == "sign-in code; also adds listUsers() — lines 10-14"
 
 
@@ -1158,16 +1229,436 @@ def test_pr47_short_rows_render_on_one_line():
         ("lib/ai-check/anthropic-client.ts", "sign-in code; new file — lines 1-91"),
         ("lib/ai-check/anthropic-session.ts", "sign-in module — lines 97, 121"),
         ("lib/ai-check/anthropic-client.test.ts", "test credential values — lines 1-7"),
-        ("lib/ai-check/output-judge.ts", "changes createAnthropicOutputJudge — lines 479-498"),
+        ("lib/ai-check/output-judge.ts", "touches sign-in — lines 479-498"),
     ):
         line = next(l for l in out.splitlines() if f" {path} " in l)
         assert line.rstrip().endswith(reason), line
 
 
 def test_new_file_with_only_sign_in_definitions_says_new_file():
-    diff = _file("src/users.ts", _hunk_at(1, ["+export function loginUser(u) {", "+  return u;", "+}"]), new=True)
+    diff = _file("src/users.ts", _hunk_at(1, ["+export function loginUser(u) {", "+  return u.password;", "+}"]), new=True)
     assert _row(diff) == "sign-in code; new file — lines 1-5"
 
+
+# --- other people's codebases (0.9.0) --------------------------------------------------
+
+
+def test_test_path_rule_matches_the_script():
+    rules = focused_read.load_rules(RULES_PATH)
+    pattern = focused_read.rule(rules, "tests")["path"]
+    assert pattern == focused_read.TEST_PATH_RE.pattern
+
+
+def test_test_paths_in_any_language():
+    for path in (
+        "tests/test_app.py", "src/a.test.ts", "src/a.spec.tsx", "pkg/a_test.go", "src/__tests__/a.ts",
+        "src/vs/platform/test/node/mock.ts", "src/x/copilotNextActionPrediction.live.integrationTest.ts",
+        "app/src/test/java/FooTest.java", "crates/x/src/pool/tests.rs", "spec/models/user_spec.rb",
+    ):
+        assert focused_read._is_test_path(path), path
+    for path in ("src/latest.py", "src/attestation.ts", "src/contest.go", "src/testimonials.tsx"):
+        assert not focused_read._is_test_path(path), path
+
+
+def test_assert_in_product_code_is_not_a_test_assertion():
+    diff = _one_hunk("fastapi/dependencies/utils.py", ["-    assert isinstance(stack, AsyncExitStack)", "+    stack = make_stack()"])
+    assert "removed_assertion" not in {r for _, r in _signals(diff)}
+    # Rust's .expect() and a .not. chain are not assertions outside tests either.
+    diff = _one_hunk("src/main.rs", ['-    let v = parse(s).expect("bad input");', "+    let v = parse(s)?;"])
+    assert "removed_assertion" not in {r for _, r in _signals(diff)}
+
+
+def test_assertion_moved_unchanged_is_not_a_change():
+    diff = _one_hunk(
+        "tests/test_a.py",
+        ["-    assert total == 80", "+    if run:", "+        assert total == 80"],
+    )
+    assert "removed_assertion" not in {r for _, r in _signals(diff)}
+    diff = _one_hunk("tests/test_a.py", ["-    assert total == 80", "+    assert total == 81"])
+    assert ("stop", "removed_assertion") in _signals(diff)
+
+
+def test_docstring_only_hunk_is_skim():
+    diff = _file(
+        "fastapi/applications.py",
+        _hunk_at(530, [
+            '                """',
+            "                A list of startup event handler functions.",
+            "-                You should instead use the `lifespan` handlers.",
+            "+                For new code, use lifespan dependencies.",
+            '                """',
+        ], header_context="async def read_items():"),
+    )
+    item = triage_diff(diff)[0]
+    assert item["pile"] == "skim" and item["rule"] == "comment_only"
+
+
+def test_hunk_that_starts_inside_a_docstring_is_read_as_prose():
+    diff = _file(
+        "fastapi/param_functions.py",
+        _hunk_at(2440, [
+            "                that handles the request, but end after the response is sent back to the client. So, the",
+            "                function will be executed around the request and response cycle.",
+            "+            * `lifespan` lets requests share a resource such as a database pool.",
+            "+                FastAPI calls the dependency once at startup.",
+            "",
+            "            Read more about it in the docs.",
+        ], header_context="def Depends(  # noqa: N802"),
+    )
+    item = triage_diff(diff)[0]
+    assert item["pile"] == "skim", item
+    assert "will" not in item["reason"]
+
+
+def test_definitions_in_docstrings_are_not_named():
+    diff = _file(
+        "app/api.py",
+        _hunk_at(10, [
+            "     def get(self, path):",
+            '         """',
+            "         Example:",
+            "+        def read_items():",
+            "+            return []",
+            '         """',
+            "-        return self.route(path)",
+            "+        return self.route(path, methods=['GET'])",
+        ]),
+    )
+    item = triage_diff(diff)[0]
+    assert "read_items" not in item["reason"]
+    assert "new_function" not in {s["rule"] for s in item["signals"]}
+
+
+def test_request_limits_stop_where_they_are_decided():
+    diff = _one_hunk("app/limits.py", ["+    if max_body_size is not None and received > max_body_size:", "+        raise PayloadTooLarge()"])
+    assert ("stop", "request_limits") in _signals(diff)
+    diff = _one_hunk("app/middleware.ts", ["+  if (count > rateLimit) return reject(req);"])
+    assert ("stop", "request_limits") in _signals(diff)
+    # Passing a setting along decides nothing.
+    for line in ("+        max_body_size=max_body_size,", "+    max_body_size: int | None = None,"):
+        assert "request_limits" not in {r for _, r in _signals(_one_hunk("app/routing.py", [line]))}, line
+    # Pagination is not a request limit.
+    assert "request_limits" not in {r for _, r in _signals(_one_hunk("app/list.py", ["+    if limit > 100:"]))}
+
+
+def test_sandbox_and_access_rules_stop_where_they_are_decided():
+    diff = _one_hunk("src/sandboxConfig.ts", ["+    if (deniedPaths.some(p => isInside(path, p))) {", "+      return path;"])
+    assert ("stop", "access_rules") in _signals(diff)
+    diff = _one_hunk("app/views.py", ["+    if not user.has_permission('admin'):"])
+    assert ("stop", "access_rules") in _signals(diff)
+    # A UI toggle or a placeholder that mentions the sandbox is not a sandbox rule.
+    diff = _one_hunk("src/chatWidget.ts", ["+    placeholder: hinted && getSandboxPlaceholder(hinted, this.sandboxToggleChecked.get())"])
+    assert "access_rules" not in {r for _, r in _signals(diff)}
+
+
+def test_transport_between_processes_stops():
+    diff = _one_hunk("src/process_pool/mod.rs", ["-    let listener = TcpListener::bind(\"127.0.0.1:0\").await?;", "+    let channel = ChildChannel::new(stdin);"])
+    assert ("stop", "transport") in _signals(diff)
+    # A WebSocket type in a signature is not a transport change.
+    diff = _one_hunk("fastapi/dependencies/utils.py", ["-    request: Request | WebSocket,", "+    request: Request | WebSocket | None,"])
+    assert "transport" not in {r for _, r in _signals(diff)}
+
+
+def test_boundaries_skip_tests_docs_and_examples():
+    line = "+    if max_body_size is not None and received > max_body_size:"
+    for path in ("tests/test_limits.py", "docs_src/limits/tutorial001.py", "examples/limits.py"):
+        assert "request_limits" not in {r for _, r in _signals(_one_hunk(path, [line]))}, path
+
+
+def test_lockfiles_and_generated_files_are_skim():
+    for path in ("uv.lock", "Cargo.lock", "pnpm-lock.yaml", "bun.lockb", "go.sum", "web/package-lock.json", "flake.lock"):
+        item = triage_diff(_one_hunk(path, ["-  version = 1", "+  version = 2"]))[0]
+        assert item["pile"] == "skim" and item["rule"] == "lockfile", path
+    for path in ("src/__generated__/schema.ts", "api/v1/service_pb2.py", "static/app.min.js"):
+        item = triage_diff(_one_hunk(path, ["+export function a() {}"]))[0]
+        assert item["pile"] == "skim", path
+    diff = _file("src/schema.ts", _hunk_at(1, ["+// Code generated by protoc-gen-ts. DO NOT EDIT.", "+export function decode() {}"]), new=True)
+    item = triage_diff(diff)[0]
+    assert item["pile"] == "skim" and item["rule"] == "generated"
+    # A committed key in a lockfile still stops.
+    # This is fake: not a real token, made up for this test.
+    key = "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"
+    assert triage_diff(_one_hunk("yarn.lock", [f"+  resolved https://{key}@npm.example.org/x"]))[0]["pile"] == "stop"
+
+
+DELETED_TEST = (
+    "diff --git a/test/e2e/connect/index.test.ts b/test/e2e/connect/index.test.ts\n"
+    "deleted file mode 100644\n"
+    "index e0f5cdb..0000000\n"
+    "--- a/test/e2e/connect/index.test.ts\n"
+    "+++ /dev/null\n"
+    "@@ -1,4 +0,0 @@\n"
+    "-it('fails with a diagnostic', async () => {\n"
+    "-  expect(output).toContain('could not connect')\n"
+    "-})\n"
+    "-\n"
+    "diff --git a/src/old_helper.py b/src/old_helper.py\n"
+    "deleted file mode 100644\n"
+    "index 1111111..0000000\n"
+    "--- a/src/old_helper.py\n"
+    "+++ /dev/null\n"
+    "@@ -1,2 +0,0 @@\n"
+    "-def helper():\n"
+    "-    return 1\n"
+)
+
+
+def test_deleted_files_never_say_lines_0_0():
+    out = focused_read.render_text(triage_diff(DELETED_TEST), "remove the connect path")
+    assert "0-0" not in out
+    assert "test/e2e/connect/index.test.ts   test file deleted" in out
+    assert "src/old_helper.py                deleted file" in out
+
+
+def test_new_files_in_tests_are_new_tests():
+    diff = _file("crates/x/tests/plain.rs", _hunk_at(1, ["+#[tokio::test]", "+async fn runs_in_callers_task() {}"]), new=True)
+    item = triage_diff(diff)[0]
+    assert item["pile"] == "look" and item["rule"] == "new_test_function"
+
+
+def _order(diff_text):
+    return [r["location"] for r in focused_read.build_rows(triage_diff(diff_text))]
+
+
+def test_read_order_puts_code_before_config_docs_and_tests():
+    diff = (
+        _file("tests/test_core.py", _hunk_at(1, ["+def test_core():", "+    assert core() == 1"]), new=True)
+        + _file("docs_src/example.py", _hunk_at(1, ["+def demo():", "+    return core()"]), new=True)
+        + _file("config/app.yml", _hunk_at(3, ["-level: 1", "+level: 2"]))
+        + _file("src/core.py", _hunk_at(10, [" def core():", "-    return 0", "+    return 1"]))
+    )
+    assert _order(diff) == ["src/core.py", "config/app.yml", "docs_src/example.py", "tests/test_core.py"]
+
+
+def test_read_order_puts_code_others_use_first_then_bigger_changes():
+    small_used = _file("src/a_registry.ts", _hunk_at(10, [" ", "+export function registerPlainFunction(x) {", "+  return x;", "+}"]))
+    big_unused = _file("src/b_other.ts", _hunk_at(10, [" function other() {"] + [f"-  x{i}();" for i in range(8)] + [f"+  y{i}();" for i in range(8)]))
+    user = _file("src/c_user.ts", _hunk_at(10, [" function use() {", "-  old();", "+  registerPlainFunction(1);"]))
+    assert _order(small_used + big_unused + user) == ["src/a_registry.ts", "src/b_other.ts", "src/c_user.ts"]
+
+
+def test_long_read_list_explains_its_order():
+    diff = "".join(_file(f"src/m{i}.py", _hunk_at(10, [f" def f{i}():", "-    return 0", f"+    return {i + 1}"])) for i in range(6))
+    out = focused_read.render_text(triage_diff(diff), "many small edits")
+    assert "code, then config, docs and tests" in out
+    short = "".join(_file(f"src/m{i}.py", _hunk_at(10, [f" def f{i}():", "-    return 0", "+    return 1"])) for i in range(2))
+    assert "code, then config, docs and tests" not in focused_read.render_text(triage_diff(short), "two edits")
+
+
+def test_generated_marker_must_be_a_comment():
+    diff = _file("src/ids.py", _hunk_at(1, ["+autogenerated_id = make_id()", "+def make_id():", "+    return 1"]), new=True)
+    assert triage_diff(diff)[0]["pile"] == "look"
+
+
+def test_credential_pairs_must_be_in_order():
+    # tokenId is an id for something, not an id token; insertInLog is not a sign-in.
+    for line in ("+  const tokenId = next();", "+  insertInLog(entry);"):
+        assert triage_diff(_one_hunk("src/chatSession.ts", [line]))[0]["pile"] != "stop", line
+    assert triage_diff(_one_hunk("src/chatSession.ts", ["+  const idToken = next();"]))[0]["pile"] == "stop"
+
+
+# --- review round 1 (0.9.0) --------------------------------------------------------------
+
+
+def test_python_rows_do_not_take_names_from_the_git_hunk_header():
+    # Git names a hunk after the nearest line that looks like a definition; in Python that is often a
+    # code sample in a docstring above the hunk.
+    diff = _one_hunk("app/api.py", ["-        return self.route(path)", "+        return self.route(path, limit)"], "class Item(BaseModel):")
+    assert "Item" not in _row(diff)
+    # Other languages keep git's name.
+    diff = _one_hunk("src/a.ts", ["-  return route(path);", "+  return route(path, limit);"], "export function handle(path) {")
+    assert "handle" in _row(diff)
+
+
+def test_a_hunk_that_starts_on_an_opening_docstring_reads_it_as_prose():
+    diff = _one_hunk("app/api.py", [
+        '-    """Read the items.',
+        '+    """Read the items, newest first.',
+        "     def read_items():",
+        "         return []",
+        '     """',
+    ])
+    item = triage_diff(diff)[0]
+    assert item["pile"] == "skim" and item["rule"] == "comment_only", item
+
+
+def test_inline_comments_supply_no_names():
+    def reason(diff):
+        return triage_diff(diff)[0]["reason"]
+
+    assert "newComment" not in reason(_one_hunk("src/a.ts", ["-  retry(req);", "+  retry(req, opts); // newComment explains why"]))
+    assert "floorDivide" not in reason(_one_hunk("app/a.py", ["-    total = a / b", "+    total = a // b + c  # floorDivide"]))
+    # // is floor division in Python, not a comment: the right-hand side stays code.
+    assert "divisor" in reason(_one_hunk("app/a.py", ["-    total = a", "+    total = a // divisor"]))
+
+
+def test_assertions_are_compared_as_statements():
+    # Editing a comment that mentions expect( is not an assertion change.
+    diff = _one_hunk("src/a.test.ts", ["-  // expect(total).toBe(80) used to fail here", "+  // expect(total).toBe(80) failed here before 2.0"])
+    assert "removed_assertion" not in {r for _, r in _signals(diff)}
+    # A changed line in the middle of a multi-line assertion is a changed assertion.
+    diff = _one_hunk("src/a.test.ts", [
+        "   assert.deepStrictEqual(updates, [",
+        "-    { enabled: true },",
+        "+    { enabled: false },",
+        "   ]);",
+    ])
+    assert ("stop", "removed_assertion") in _signals(diff)
+    # Commenting an assertion out removes it.
+    diff = _one_hunk("tests/test_cart.py", ["-    assert total == 80", "+    # assert total == 80"])
+    assert ("stop", "removed_assertion") in _signals(diff)
+    # Moving an assertion inside the hunk changes nothing.
+    diff = _one_hunk("tests/test_cart.py", ["-    assert total == 80", "     checkout()", "+    assert total == 80"])
+    assert "removed_assertion" not in {r for _, r in _signals(diff)}
+
+
+def test_prose_in_a_string_is_not_credential_content():
+    diff = _one_hunk("src/chatSession.ts", ["+    this.logService.trace('login state changed for session', id);"])
+    assert not {r for _, r in _signals(diff)} & {"auth_module", "auth_definition", "auth_content"}
+    # A one-word string such as a header name is.
+    diff = _one_hunk("src/session.ts", ["+    headers['Authorization'] = value;"])
+    assert ("stop", "auth_module") in _signals(diff)
+
+
+def test_a_limit_value_change_stops_and_a_log_message_does_not():
+    diff = _one_hunk("app/server.py", ["-MAX_REQUEST_BODY = 1_000_000", "+MAX_REQUEST_BODY = 50_000_000"])
+    assert ("stop", "request_limits") in _signals(diff)
+    diff = _one_hunk("app/server.py", ['+    logger.info("socket disconnected")'])
+    assert "transport" not in {r for _, r in _signals(diff)}
+
+
+def test_generated_files_are_skim_whatever_their_lines_say():
+    diff = _one_hunk("src/generated/api.ts", ["+  if (tlsMode === 'strict') { return deny(socket); }"])
+    item = triage_diff(diff)[0]
+    assert item["pile"] == "skim" and item["rule"] == "generated", item
+
+
+def test_a_hunk_that_leaves_no_lines_has_no_line_range():
+    diff = (
+        "diff --git a/src/old.ts b/src/new.ts\n"
+        "similarity index 90%\n"
+        "rename from src/old.ts\n"
+        "rename to src/new.ts\n"
+        "--- a/src/old.ts\n"
+        "+++ b/src/new.ts\n"
+        "@@ -1 +0,0 @@\n"
+        "-export const unused = 1;\n"
+    )
+    obj = focused_read.to_json_obj(triage_diff(diff), None)
+    assert obj["items"][0]["lines"] is None
+    assert "0-0" not in focused_read.render_text(triage_diff(diff), None)
+
+
+def test_a_name_in_a_string_does_not_put_a_file_first():
+    diff = (
+        _file("src/b.ts", _hunk_at(10, ["+export function computeTotals(x) {", "+  return x;", "+}"]))
+        + _file("src/a.ts", _hunk_at(10, ["+  log('computeTotals was slow');"]))
+        + _file("src/c.ts", _hunk_at(10, ["+  const big = [1, 2, 3, 4, 5, 6, 7, 8];", "+  const more = [9];", "+  use(big, more);"]))
+    )
+    rows = focused_read.build_rows(triage_diff(diff))
+    assert not next(r for r in rows if r["location"] == "src/b.ts")["used_elsewhere"]
+
+
+def test_code_with_no_docstring_in_sight_is_never_read_as_prose():
+    # The README example: a removed assert reads like an English sentence, but it is code.
+    diff = _one_hunk("tests/test_client.py", ["     sent = client.send(reminder)", "-    assert sent.user is not None", '     assert sent.status == "queued"'])
+    assert ("stop", "removed_assertion") in _signals(diff)
+    diff = _one_hunk("app/a.py", ["-    if user is not None and user.is_active:", "+    if user is not None and the_user.is_active:"])
+    assert triage_diff(diff)[0]["pile"] != "skim"
+
+
+def test_every_rule_says_why_and_what_it_gives():
+    raw = json.loads(RULES_PATH.read_text())
+    rules = focused_read.load_rules(RULES_PATH)
+    for name, r in rules["by_name"].items():
+        assert r.get("why", "").strip(), name
+        assert ("pile" in r and "reason" in r) or "outcomes" in r, name
+    assert set(raw["precedence"]) <= set(rules["by_name"])
+    # Every path and content rule is in the precedence list, so its order is stated, not implied.
+    assert {n for n, r in rules["by_name"].items() if "path" in r or "content" in r} == set(raw["precedence"])
+    for section in rules["sections"].values():
+        assert section["about"].strip()
+
+
+# --- review round 2 (0.9.0) --------------------------------------------------------------
+
+
+def test_text_between_two_bare_docstring_quotes_is_prose():
+    diff = _one_hunk("app/api.py", ['     """', "-    return name_a()", "+    return name_b()", '     """'])
+    item = triage_diff(diff)[0]
+    assert item["pile"] == "skim" and "name_b" not in item["reason"], item
+    # A def between the quotes means the first closed one docstring and the second opens the next.
+    diff = _one_hunk("app/api.py", ['     """', "-    return name_a()", "+    return name_b()", " def g():", '     """'])
+    assert "name_b" in triage_diff(diff)[0]["reason"]
+
+
+def test_a_block_comment_across_lines_supplies_no_names():
+    diff = _one_hunk("src/a.ts", [" /* The old way:", "-   oldName(req)", "+   newName(req)", " */", " send(req);"])
+    item = triage_diff(diff)[0]
+    assert item["pile"] == "skim" or "newName" not in item["reason"], item
+
+
+def test_assertion_syntax_inside_a_string_is_text():
+    diff = _one_hunk("src/a.test.ts", ['-  log.info("expect(foo)");', '+  log.info("expect(bar)");'])
+    assert "removed_assertion" not in {r for _, r in _signals(diff)}
+    # A changed space inside an expected string is a changed assertion.
+    diff = _one_hunk("tests/test_a.py", ['-    assert result == "a b"', '+    assert result == "a  b"'])
+    assert ("stop", "removed_assertion") in _signals(diff)
+
+
+def test_a_string_counts_only_where_the_code_uses_it_as_a_key():
+    diff = _one_hunk("src/chatSession.ts", ['-    console.info("login");', '+    console.info("logout");'])
+    assert not {r for _, r in _signals(diff)} & {"auth_module", "auth_definition", "auth_content"}
+    diff = _one_hunk("app/server.py", ['-    logger.info("socket")', '+    logger.info("sockets")'])
+    assert "transport" not in {r for _, r in _signals(diff)}
+    for line in ('+    headers["Authorization"] = value;', '+    res.setHeader("Set-Cookie", value);', '+    const h = { "Authorization": value };'):
+        assert ("stop", "auth_module") in _signals(_one_hunk("src/session.ts", [line])), line
+
+
+def test_transport_needs_an_operation():
+    assert "transport" not in {r for _, r in _signals(_one_hunk("src/pool.rs", ["+    socket: TcpStream,"]))}
+    assert ("stop", "transport") in _signals(_one_hunk("src/pool.rs", ["+    let s = TcpStream::connect(addr)?;"]))
+
+
+def test_a_generated_file_is_skim_in_every_hunk():
+    diff = _file(
+        "src/api.ts",
+        _hunk_at(1, ["+// @generated by openapi-codegen", " export const a = 1;"]),
+        _hunk_at(80, ["+  if (tlsMode === 'strict') { return connect(socket); }"]),
+    )
+    assert {i["pile"] for i in triage_diff(diff)} == {"skim"}
+
+
+def test_a_binary_lockfile_is_skim():
+    diff = "diff --git a/bun.lockb b/bun.lockb\nindex 1111111..2222222 100644\nBinary files a/bun.lockb and b/bun.lockb differ\n"
+    item = triage_diff(diff)[0]
+    assert item["pile"] == "skim" and item["rule"] == "lockfile", item
+
+
+def test_drop_column_reads_code_not_comments_or_docstrings():
+    diff = _one_hunk("app/models.py", [
+        '+def migrate():',
+        '+    """Example: ALTER TABLE orders DROP COLUMN legacy_sku"""',
+        '+    # Later we may DROP COLUMN legacy_sku too.',
+        '+    return None',
+    ])
+    assert "drop_column" not in {r for _, r in _signals(diff)}
+    diff = _one_hunk("app/models.ts", ["+  // ALTER TABLE orders DROP COLUMN legacy_sku", "+  return null;"])
+    assert "drop_column" not in {r for _, r in _signals(diff)}
+    diff = _one_hunk("app/models.py", ["+    run('ALTER TABLE orders DROP COLUMN legacy_sku')"])
+    assert ("stop", "drop_column") in _signals(diff)
+    # The keywords alone, as in a list of patterns, are not a statement.
+    diff = _one_hunk("app/scan.py", ['+TRIGGERS = "drop column|removefield|remove_column|removecolumn"'])
+    assert "drop_column" not in {r for _, r in _signals(diff)}
+    diff = _one_hunk("db/migrate/2_drop.rb", ["+    remove_column :orders, :legacy_sku"])
+    assert ("stop", "drop_column") in _signals(diff)
+
+
+def test_content_rules_read_code_not_comments():
+    diff = _one_hunk("app/cleanup.py", ["+    # never DELETE FROM users here", "+    return None"])
+    assert "delete_data" not in {r for _, r in _signals(diff)}
+    diff = _one_hunk("app/cleanup.py", ["+    db.execute('DELETE FROM users')"])
+    assert ("stop", "delete_data") in _signals(diff)
 
 # Token-shaped strings that secret scanners look for, by family. Written in
 # syntax both Python and git grep -E (POSIX extended) read the same way.
@@ -1180,6 +1671,7 @@ TOKEN_FAMILIES = {
 
 # The only token-shaped strings allowed in the repo. Each is fake, and labelled
 # fake where it is used. Add a new one here only with that label beside it.
+FAKE_LABEL = "This is fake: not a real token, made up for this test."
 KNOWN_FAKE_TOKENS = {
     "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7",  # This is fake: not a real token, made up for this test.
     "AKIAJ7QX2LM9VRT4WZ8N",  # This is fake: not a real token, made up for this test.
@@ -1195,11 +1687,20 @@ def test_no_unlabelled_token_shaped_strings_in_repo():
         cwd=str(REPO_ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     assert result.returncode in (0, 1), result.stderr.decode()
-    found = []
+    found, unlabelled = [], []
     # Each match is "<path>\0<line>\0<value>\n"; a path may itself hold a newline.
     for m in re.finditer(rb"([^\0]*)\0([0-9]+)\0([^\n]*)\n", result.stdout):
         name, line, value = (part.decode("utf-8", errors="replace") for part in m.groups())
         if value not in KNOWN_FAKE_TOKENS:
             family = next(f for f, pat in TOKEN_FAMILIES.items() if re.fullmatch(pat, value))
             found.append(f"{name}:{line} ({family})")
+        elif name.endswith(".py"):
+            # In code, the label sits on the line or the line above. (An eval case's
+            # change.diff keeps it in expected.json, so the detector reads a bare key.)
+            staged = subprocess.run(["git", "show", f":{name}"], cwd=str(REPO_ROOT), stdout=subprocess.PIPE, check=True)
+            lines = staged.stdout.decode("utf-8", errors="replace").splitlines()
+            n = int(line) - 1
+            if not any(FAKE_LABEL in l for l in lines[max(n - 1, 0):n + 1]):
+                unlabelled.append(f"{name}:{line}")
     assert not found, "token-shaped strings that are not known fakes: " + ", ".join(found)
+    assert not unlabelled, "known fake tokens without the fake label: " + ", ".join(unlabelled)

@@ -1,0 +1,733 @@
+diff --git a/turbopack/crates/turbopack-node/src/process_pool/mod.rs b/turbopack/crates/turbopack-node/src/process_pool/mod.rs
+index dfd0030e421f..df16279c60ac 100644
+--- a/turbopack/crates/turbopack-node/src/process_pool/mod.rs
++++ b/turbopack/crates/turbopack-node/src/process_pool/mod.rs
+@@ -8,7 +8,7 @@ use std::{
+     time::Duration,
+ };
+ 
+-use anyhow::{Context, Result, bail};
++use anyhow::{Context, Result, anyhow, bail};
+ use bytes::Bytes;
+ use futures::join;
+ use owo_colors::OwoColorize;
+@@ -19,10 +19,9 @@ use tokio::{
+         AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Stderr,
+         Stdout, stderr, stdout,
+     },
+-    net::{TcpListener, TcpStream},
+     process::{Child, ChildStderr, ChildStdout, Command},
+     select,
+-    time::{sleep, timeout},
++    time::timeout,
+ };
+ use turbo_rcstr::{RcStr, rcstr};
+ use turbo_tasks::{FxIndexSet, ResolvedVc, Vc, duration_span};
+@@ -34,21 +33,23 @@ use crate::pool_stats::PoolStatsSnapshot;
+ use crate::{
+     AssetsForSourceMapping,
+     backend::{CreatePoolFuture, CreatePoolOptions, NodeBackend, NodePoolOptions},
+-    evaluate::{EvaluateOperation, EvaluatePool, NodeJsConnectError, Operation},
++    evaluate::{EvaluateOperation, EvaluatePool, Operation},
+     format::FormattingMode,
+     idle_heap_queue::IdleHeapQueue,
+     idle_timeout::spawn_idle_reaper,
+     pool_stats::NodeJsPoolStats,
++    process_pool::child_channel::Connection,
+     source_map::apply_source_mapping,
+     worker_permits::{IdleWorker, OperationPermits, WorkerPermits},
+ };
+ 
++mod child_channel;
+ #[cfg(test)]
+ mod tests;
+ 
+ struct NodeJsPoolProcess {
+     child: Option<Child>,
+-    connection: TcpStream,
++    connection: Connection,
+     stdout_handler: OutputStreamHandler<ChildStdout, Stdout>,
+     stderr_handler: OutputStreamHandler<ChildStderr, Stderr>,
+     /// Shared ring buffer of recent stdout lines; lives independently of
+@@ -87,12 +88,6 @@ impl PartialEq for NodeJsPoolProcess {
+     }
+ }
+ 
+-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+-
+-/// Exit code used by the child process when it cannot connect to the port we
+-/// listen on (see `js/src/child_process/index.ts`).
+-const CONNECT_FAILED_EXIT_CODE: i32 = 69;
+-
+ #[derive(Clone, PartialEq, Eq, Hash)]
+ struct OutputEntry {
+     data: Arc<[u8]>,
+@@ -103,13 +98,16 @@ type SharedOutputSet = Arc<Mutex<FxIndexSet<(OutputEntry, u32)>>>;
+ 
+ static GLOBAL_OUTPUT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+ static MARKER: &[u8] = b"TURBOPACK_OUTPUT_";
+-static MARKER_STR: &str = "TURBOPACK_OUTPUT_";
+ 
+ /// Maximum number of recent output lines retained per stream for diagnostic
+ /// purposes — included in the error message when the subprocess crashes
+ /// before completing a recv.
+ const RECENT_OUTPUT_LINES: usize = 100;
+ 
++/// How long [`NodeJsPoolProcess::recv`] still reads from the channel after the process exited, for
++/// a message that the process sent right before exiting.
++const EXITED_PROCESS_GRACE_PERIOD: Duration = Duration::from_secs(1);
++
+ /// A bounded ring buffer of recent lines from a child stream. Shared with the
+ /// owning [`NodeJsPoolProcess`] so that the post-mortem code on a recv failure
+ /// can read what the child wrote even if the handler future has already
+@@ -320,17 +318,12 @@ impl NodeJsPoolProcess {
+         debug: bool,
+     ) -> Result<Self> {
+         let guard = duration_span!("Node.js process startup", blocking = false);
+-        let listener = TcpListener::bind("127.0.0.1:0")
+-            .await
+-            .context("binding to a port")?;
+-        let port = listener.local_addr().context("getting port")?.port();
+         let mut cmd = Command::new("node");
+         cmd.current_dir(cwd);
+         if debug {
+             cmd.arg("--inspect-brk");
+         }
+         cmd.arg(entrypoint);
+-        cmd.arg(port.to_string());
+         cmd.env_clear();
+         cmd.env(
+             "PATH",
+@@ -347,66 +340,7 @@ impl NodeJsPoolProcess {
+         cmd.stdout(Stdio::piped());
+         cmd.kill_on_drop(true);
+ 
+-        let mut child = cmd.spawn().context("spawning node pooled process")?;
+-
+-        let timeout = if debug {
+-            Duration::MAX
+-        } else {
+-            CONNECT_TIMEOUT
+-        };
+-
+-        async fn get_output(child: &mut Child) -> Result<(String, String)> {
+-            let mut stdout = Vec::new();
+-            let mut stderr = Vec::new();
+-            child
+-                .stdout
+-                .take()
+-                .unwrap()
+-                .read_to_end(&mut stdout)
+-                .await?;
+-            child
+-                .stderr
+-                .take()
+-                .unwrap()
+-                .read_to_end(&mut stderr)
+-                .await?;
+-            fn clean(buffer: Vec<u8>) -> Result<String> {
+-                Ok(String::from_utf8(buffer)?
+-                    .lines()
+-                    .filter(|line| {
+-                        line.len() != MARKER_STR.len() + 1 && !line.starts_with(MARKER_STR)
+-                    })
+-                    .collect::<Vec<_>>()
+-                    .join("\n"))
+-            }
+-            Ok((clean(stdout)?, clean(stderr)?))
+-        }
+-
+-        let (connection, _) = select! {
+-            connection = listener.accept() => connection.context("accepting connection")?,
+-            status = child.wait() => {
+-                match status {
+-                    Ok(status) => {
+-                        let (stdout, stderr) = get_output(&mut child).await?;
+-                        if status.code() == Some(CONNECT_FAILED_EXIT_CODE) {
+-                            return Err(NodeJsConnectError { stderr }.into());
+-                        }
+-                        bail!("node process exited before we could connect to it with {status}\nProcess output:\n{stdout}\nProcess error output:\n{stderr}");
+-                    }
+-                    Err(err) => {
+-                        let _ = child.start_kill();
+-                        let (stdout, stderr) = get_output(&mut child).await?;
+-                        bail!("node process exited before we could connect to it: {err:?}\nProcess output:\n{stdout}\nProcess error output:\n{stderr}");
+-                    },
+-                }
+-            },
+-            _ = sleep(timeout) => {
+-                let _ = child.start_kill();
+-                let (stdout, stderr) = get_output(&mut child).await?;
+-                bail!("timed out waiting for the Node.js process to connect ({timeout:?} timeout)\nProcess output:\n{stdout}\nProcess error output:\n{stderr}");
+-            },
+-        };
+-        connection.set_nodelay(true)?;
++        let (mut child, connection) = child_channel::spawn(cmd).await?;
+ 
+         let child_stdout = BufReader::new(child.stdout.take().unwrap());
+         let child_stderr = BufReader::new(child.stderr.take().unwrap());
+@@ -485,8 +419,9 @@ impl NodeJsPoolProcess {
+             }
+         }
+         let debug = self.debug;
+-        let recv_future = async move {
+-            let packet_len = with_timeout(debug, false, connection.read_u32())
++        let child = self.child.as_mut();
++        let read_packet = async move {
++            let packet_len: usize = with_timeout(debug, false, connection.read_u32())
+                 .await
+                 .context("reading packet length")?
+                 .try_into()
+@@ -497,6 +432,31 @@ impl NodeJsPoolProcess {
+                 .context("reading packet data")?;
+             Ok::<_, anyhow::Error>(packet_data.into())
+         };
++        let recv_future = async move {
++            let Some(child) = child else {
++                return read_packet.await;
++            };
++            tokio::pin!(read_packet);
++            select! {
++                biased;
++                result = &mut read_packet => result,
++                status = child.wait() => {
++                    // A message that the process sent before exiting is still buffered in the
++                    // channel. Otherwise the channel usually closes with the process, but processes
++                    // it spawned can keep it open, so don't wait for that.
++                    match timeout(EXITED_PROCESS_GRACE_PERIOD, &mut read_packet).await {
++                        Ok(result) => result,
++                        Err(_) => Err(match status {
++                            Ok(status) => anyhow!(
++                                "the Node.js process exited with {status} without sending a message"
++                            ),
++                            Err(err) => anyhow::Error::new(err)
++                                .context("waiting for the Node.js process to exit"),
++                        }),
++                    }
++                }
++            }
++        };
+         let (result, stdout, stderr) = join!(
+             recv_future,
+             self.stdout_handler.handle_operation(),
+diff --git a/turbopack/crates/turbopack-node/src/process_pool/child_channel.rs b/turbopack/crates/turbopack-node/src/process_pool/child_channel.rs
+new file mode 100644
+index 000000000000..188e6d294cbe
+--- /dev/null
++++ b/turbopack/crates/turbopack-node/src/process_pool/child_channel.rs
+@@ -0,0 +1,170 @@
++//! A private, bidirectional IPC channel to a Node.js child process, passed to the child as an
++//! inherited file descriptor. The child finds it through the [`IPC_FD_ENV`] environment variable
++//! and opens it as a duplex `net.Socket` (see `js/src/child_process/index.ts`).
++//!
++//! - On Unix this is a `socketpair(2)`. libuv creates `stdio: 'pipe'` handles the same way, so
++//!   environments that can run Node.js tooling at all allow it. The child gets it as an extra fd
++//!   (not stdin, which is the null device), so processes that the child spawns with inherited stdin
++//!   can't read from it.
++//! - On Windows this is a duplex named pipe with a unique name, configured like the pipes Rust's
++//!   standard library creates for [`Stdio::piped`](std::process::Stdio::piped) (a first and only
++//!   instance that rejects remote clients), but readable and writable from both ends. A child
++//!   process only inherits the standard handles, so it gets the pipe as its stdin. Once it has
++//!   opened it, it replaces fd 0 with the null device, for the same reason as above.
++//!
++//! Previously we used TCP which is trivially cross platform and simple but this interferes with
++//! some sandboxing mechanisms and thus wasn't reliable. Replacing stdin with a pipe keeps things
++//! private and somewhat simple.
++
++use anyhow::{Context, Result};
++use tokio::process::{Child, Command};
++
++/// The environment variable that tells the child which file descriptor the channel is.
++///
++/// Keep in sync with `js/src/child_process/index.ts`.
++const IPC_FD_ENV: &str = "TURBOPACK_IPC_FD";
++
++/// The parent's end of the channel.
++#[cfg(unix)]
++pub(crate) type Connection = tokio::net::UnixStream;
++
++/// The parent's end of the channel.
++#[cfg(windows)]
++pub(crate) type Connection = tokio::net::windows::named_pipe::NamedPipeServer;
++
++/// Spawns `cmd` with a channel, and returns the child and the parent's end of the channel.
++///
++/// This configures the child's stdin. The parent's copy of the child's end is closed before this
++/// returns, so that reads from the [`Connection`] see EOF when the child exits.
++#[cfg(unix)]
++pub(crate) async fn spawn(mut cmd: Command) -> Result<(Child, Connection)> {
++    use std::{
++        os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
++        process::Stdio,
++    };
++
++    use parking_lot::Mutex;
++
++    /// Sets or clears the close-on-exec flag of `fd`.
++    fn set_cloexec(fd: BorrowedFd<'_>, cloexec: bool) -> std::io::Result<()> {
++        // SAFETY: `fd` is a valid, open file descriptor for the duration of these calls.
++        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
++        if flags < 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++        let flags = if cloexec {
++            flags | libc::FD_CLOEXEC
++        } else {
++            flags & !libc::FD_CLOEXEC
++        };
++        // SAFETY: As above.
++        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags) } < 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++        Ok(())
++    }
++
++    // Both ends are close-on-exec.
++    let (parent, child_end) =
++        std::os::unix::net::UnixStream::pair().context("creating a socket pair")?;
++    parent
++        .set_nonblocking(true)
++        .context("making the socket non-blocking")?;
++    let parent = Connection::from_std(parent).context("registering the socket")?;
++
++    let mut child_end = OwnedFd::from(child_end);
++    if child_end.as_raw_fd() <= 2 {
++        // Only possible if this process closed its own stdio. Spawning replaces fds 0-2 in the
++        // child, so move the channel out of their way.
++        // SAFETY: `child_end` is a valid, open file descriptor.
++        let fd = unsafe { libc::fcntl(child_end.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
++        if fd < 0 {
++            return Err(std::io::Error::last_os_error()).context("duplicating the socket");
++        }
++        // SAFETY: `fcntl` returned a new file descriptor that nothing else owns.
++        child_end = unsafe { OwnedFd::from_raw_fd(fd) };
++    }
++
++    // Passing the channel at its current fd number, rather than moving it to a fixed one, needs no
++    // `pre_exec` hook. Such a hook would make the standard library `fork` this (possibly very
++    // large) process instead of using `posix_spawn`.
++    cmd.stdin(Stdio::null());
++    cmd.env(IPC_FD_ENV, child_end.as_raw_fd().to_string());
++
++    let child = {
++        // The child only inherits the channel if it isn't close-on-exec. While it isn't, every
++        // process spawned by this one inherits it, so serialize our own spawns to keep processes
++        // from holding the channels of others open. Other spawns in this process could still
++        // inherit it in this short window, which can only keep the channel open after the child
++        // exits (see `NodeJsPoolProcess::recv`).
++        static SPAWN_LOCK: Mutex<()> = Mutex::new(());
++        let _guard = SPAWN_LOCK.lock();
++        set_cloexec(child_end.as_fd(), false).context("making the socket inheritable")?;
++        let child = cmd.spawn();
++        // Close our copy while still holding the lock, so that the next spawn can't inherit it.
++        drop(child_end);
++        child
++    };
++    drop(cmd);
++    Ok((child.context("spawning node pooled process")?, parent))
++}
++
++/// Spawns `cmd` with a channel, and returns the child and the parent's end of the channel.
++///
++/// This configures the child's stdin. The parent's copy of the child's end is closed before this
++/// returns, so that reads from the [`Connection`] see EOF when the child exits.
++#[cfg(windows)]
++pub(crate) async fn spawn(mut cmd: Command) -> Result<(Child, Connection)> {
++    use std::{
++        fs::OpenOptions,
++        os::windows::{fs::OpenOptionsExt, io::OwnedHandle},
++        process::Stdio,
++        sync::atomic::{AtomicU64, Ordering},
++    };
++
++    use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
++    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
++
++    // The process id and a counter make the name unique among the pipes of all processes.
++    static NEXT_PIPE_ID: AtomicU64 = AtomicU64::new(0);
++    let name = format!(
++        r"\\.\pipe\turbopack-node-{}-{}",
++        std::process::id(),
++        NEXT_PIPE_ID.fetch_add(1, Ordering::Relaxed)
++    );
++
++    // Readable and writable from both ends (`PIPE_ACCESS_DUPLEX`) is tokio's default.
++    // `first_pipe_instance` makes creation fail instead of joining a pipe someone else created
++    // with this name, and `max_instances(1)` keeps anyone from creating another instance of ours.
++    let server = ServerOptions::new()
++        .first_pipe_instance(true)
++        .max_instances(1)
++        .reject_remote_clients(true)
++        .pipe_mode(PipeMode::Byte)
++        .create(&name)
++        .context("creating a named pipe")?;
++
++    // Open the child's end directly rather than with tokio's `ClientOptions`: a handle can only be
++    // associated with one I/O completion port, and the child's libuv needs to associate it with
++    // its own. It has to be overlapped for libuv to do concurrent reads and writes on it. Spawning
++    // duplicates it as an inheritable handle, so it doesn't need to be inheritable here.
++    let child_end = OpenOptions::new()
++        .read(true)
++        .write(true)
++        .custom_flags(FILE_FLAG_OVERLAPPED)
++        .open(&name)
++        .context("opening the child's end of the named pipe")?;
++
++    // The client is already connected, so this completes immediately.
++    server
++        .connect()
++        .await
++        .context("connecting the named pipe")?;
++
++    cmd.stdin(Stdio::from(OwnedHandle::from(child_end)));
++    cmd.env(IPC_FD_ENV, "0");
++    let child = cmd.spawn();
++    // `cmd` holds our copy of the child's end.
++    drop(cmd);
++    Ok((child.context("spawning node pooled process")?, server))
++}
+diff --git a/turbopack/crates/turbopack-node/js/src/child_process/index.ts b/turbopack/crates/turbopack-node/js/src/child_process/index.ts
+index d1c890ea655b..335b4cf2c9bf 100644
+--- a/turbopack/crates/turbopack-node/js/src/child_process/index.ts
++++ b/turbopack/crates/turbopack-node/js/src/child_process/index.ts
+@@ -1,5 +1,6 @@
+-import { writeSync } from 'node:fs'
+-import { createConnection } from 'node:net'
++import { closeSync, openSync } from 'node:fs'
++import { Socket } from 'node:net'
++import { devNull } from 'node:os'
+ import { Writable } from 'node:stream'
+ import { structuredError } from '../error'
+ import { PacketReader } from './packet-reader'
+@@ -12,31 +13,45 @@ export type Ipc<TIncoming, TOutgoing> = {
+ }
+ 
+ /**
+- * Exit code used when we cannot connect to the parent process, so that it can
+- * report an actionable error. Node.js reserves most small exit codes, so this
+- * uses `EX_UNAVAILABLE` from sysexits.h.
++ * Names the file descriptor of the channel to the parent.
+  *
+- * Keep in sync with `CONNECT_FAILED_EXIT_CODE` in `process_pool/mod.rs`.
++ * Keep in sync with `IPC_FD_ENV` in `process_pool/child_channel.rs`.
+  */
+-const CONNECT_FAILED_EXIT_CODE = 69
+-
+-function createIpc<TIncoming, TOutgoing>(
+-  port: number
+-): Ipc<TIncoming, TOutgoing> {
+-  const socket = createConnection({
+-    port,
+-    host: '127.0.0.1',
+-  })
++const IPC_FD_ENV = 'TURBOPACK_IPC_FD'
++
++/**
++ * Opens the bidirectional channel that the parent passes us: a socket pair on
++ * Unix, and a duplex named pipe on Windows (see `process_pool/child_channel.rs`).
++ * Unlike a loopback TCP connection, this works in sandboxes that block local
++ * networking, and is private to this process.
++ */
++function openChannel(): Socket {
++  const fd = Number(process.env[IPC_FD_ENV])
++  // Processes we spawn don't get the channel, so they shouldn't see this.
++  delete process.env[IPC_FD_ENV]
++  if (!Number.isInteger(fd) || fd < 0) {
++    throw new Error(
++      `${IPC_FD_ENV} must be set to the file descriptor of the channel to the parent process`
++    )
++  }
++
++  const socket = new Socket({ fd, readable: true, writable: true })
+ 
+-  // If we never connect there is nobody to report errors to, so exit right
+-  // away with a dedicated exit code. This must be synchronous: other handlers
+-  // (the 'close' handler below, or `sendError` after failed writes) would
+-  // otherwise race us and exit with a different code.
+-  const onConnectError = (err: Error) => {
+-    writeSync(process.stderr.fd, `${err.message}\n`)
+-    process.exit(CONNECT_FAILED_EXIT_CODE)
++  if (fd === 0) {
++    // On Windows the channel is our stdin, the only handle we can inherit
++    // besides stdout and stderr. libuv now reads from a private, non-inheritable
++    // duplicate of it, so replace fd 0 with the null device. Processes that
++    // code we run (e.g. a loader) spawns with inherited stdin then get the null
++    // device as well, rather than the channel.
++    closeSync(0)
++    openSync(devNull, 'r')
+   }
+-  socket.once('error', onConnectError)
++
++  return socket
++}
++
++function createIpc<TIncoming, TOutgoing>(): Ipc<TIncoming, TOutgoing> {
++  const socket = openChannel()
+ 
+   /**
+    * A writable stream that writes to the socket.
+@@ -58,12 +73,7 @@ function createIpc<TIncoming, TOutgoing>(
+   })
+ 
+   const reader = new PacketReader<TIncoming>()
+-
+-  socket.once('connect', () => {
+-    socket.off('error', onConnectError)
+-    socket.setNoDelay(true)
+-    socket.on('data', (chunk) => reader.push(chunk))
+-  })
++  socket.on('data', (chunk) => reader.push(chunk))
+   // When the socket is closed, this process is no longer needed.
+   // This might happen e. g. when parent process is killed or
+   // node.js pool is garbage collected.
+@@ -127,9 +137,7 @@ function createIpc<TIncoming, TOutgoing>(
+   }
+ }
+ 
+-const PORT = process.argv[2]
+-
+-export const IPC = createIpc<unknown, unknown>(parseInt(PORT, 10))
++export const IPC = createIpc<unknown, unknown>()
+ 
+ process.on('uncaughtException', (err) => {
+   IPC.sendError(err)
+diff --git a/turbopack/crates/turbopack-node/src/evaluate.rs b/turbopack/crates/turbopack-node/src/evaluate.rs
+index 4fa440bdd7ba..17a1df84ad3b 100644
+--- a/turbopack/crates/turbopack-node/src/evaluate.rs
++++ b/turbopack/crates/turbopack-node/src/evaluate.rs
+@@ -23,7 +23,7 @@ use turbopack_core::{
+     context::AssetContext,
+     file_source::FileSource,
+     ident::AssetIdent,
+-    issue::{Issue, IssueExt, IssueSeverity, IssueSource, IssueStage, StyledString},
++    issue::{Issue, IssueExt, IssueSource, IssueStage, StyledString},
+     module::Module,
+     module_graph::{
+         GraphEntries, ModuleGraph,
+@@ -978,76 +921,3 @@ impl Issue for EvaluationIssue {
+         Some(self.source)
+     }
+ }
+-
+-/// Node.js child processes could not connect back to the parent process, which
+-/// makes it impossible to run any Node.js code (webpack loaders, PostCSS, ...).
+-#[turbo_tasks::value(shared)]
+-struct NodeJsConnectIssue {
+-    /// The source being transformed when the connection failed. The failure is
+-    /// unrelated to its contents, but this tells the user which transform hit it.
+-    source: IssueSource,
+-    /// What was being evaluated, e.g. the loader chain.
+-    crash_context: Option<RcStr>,
+-    /// Error output of the child process, describing why the connection failed.
+-    stderr: RcStr,
+-}
+-
+-#[async_trait]
+-#[turbo_tasks::value_impl]
+-impl Issue for NodeJsConnectIssue {
+-    fn severity(&self) -> IssueSeverity {
+-        IssueSeverity::Error
+-    }
+-
+-    async fn title(&self) -> Result<StyledString> {
+-        Ok(StyledString::Text(rcstr!(
+-            "Node.js worker processes could not connect to Turbopack"
+-        )))
+-    }
+-
+-    fn stage(&self) -> IssueStage {
+-        IssueStage::Transform
+-    }
+-
+-    async fn file_path(&self) -> Result<FileSystemPath> {
+-        self.source.file_path().await
+-    }
+-
+-    fn source(&self) -> Option<IssueSource> {
+-        Some(self.source)
+-    }
+-
+-    async fn description(&self) -> Result<Option<StyledString>> {
+-        let mut first_line = vec![StyledString::Text(rcstr!(
+-            "Turbopack is configured to run webpack loaders and PostCSS transforms in child \
+-             processes that communicate with it over a loopback TCP connection, but the child \
+-             process was unable to connect"
+-        ))];
+-
+-        if let Some(crash_context) = &self.crash_context {
+-            first_line.push(StyledString::Text(rcstr!(" while evaluating ")));
+-            first_line.push(StyledString::Code(crash_context.clone()));
+-        };
+-        first_line.push(StyledString::Text(rcstr!(":")));
+-        Ok(Some(StyledString::Stack(vec![
+-            StyledString::Line(first_line),
+-            StyledString::Code(self.stderr.clone()),
+-            StyledString::Line(vec![
+-                StyledString::Text(rcstr!(
+-                    "This is likely caused by a sandbox or firewall that blocks connections. \
+-                     Allow local connections, or run this code using worker threads by setting "
+-                )),
+-                StyledString::Code(rcstr!(
+-                    "experimental.turbopackPluginRuntimeStrategy: 'workerThreads'"
+-                )),
+-                StyledString::Text(rcstr!(" in your Next.js config.")),
+-            ]),
+-        ])))
+-    }
+-
+-    fn documentation_link(&self) -> RcStr {
+-        rcstr!(
+-            "https://nextjs.org/docs/app/api-reference/config/next-config-js/turbopackPluginRuntimeStrategy"
+-        )
+-    }
+-}
+diff --git a/test/e2e/turbopack-css-node-process-connect-failure/index.test.ts b/test/e2e/turbopack-css-node-process-connect-failure/index.test.ts
+deleted file mode 100644
+index e0f5cdb700e7..000000000000
+--- a/test/e2e/turbopack-css-node-process-connect-failure/index.test.ts
++++ /dev/null
+@@ -1,66 +0,0 @@
+-import path from 'path'
+-import { nextTestSetup } from 'e2e-utils'
+-import { retry } from 'next-test-utils'
+-
+-// Turbopack runs PostCSS in a Node.js side process that talks to the Rust
+-// process over a local TCP socket. When connecting to that local port is
+-// denied (e.g. a sandbox without a usable loopback interface), the build should
+-// fail with an actionable diagnostic rather than an internal compiler error.
+-// The preload denies connections in a local child process, not a deployment.
+-// @force-gate !deploy
+-// @force-gate turbopack
+-describe('turbopack css node process connect failure', () => {
+-  const { next, isNextDev } = nextTestSetup({
+-    files: path.join(__dirname, 'fixture'),
+-    skipStart: true,
+-  })
+-
+-  it('reports an actionable error when the CSS side process cannot use a local port', async () => {
+-    const env = {
+-      NODE_OPTIONS: `--require "${path.join(
+-        next.testDir,
+-        'deny-local-port-connect.js'
+-      )}"`,
+-    }
+-
+-    let cliOutput: string
+-    if (isNextDev) {
+-      await next.start({ env })
+-      // Compiling the page runs PostCSS on its global CSS.
+-      await next.fetch('/')
+-      await retry(async () => {
+-        expect(next.cliOutput).toContain(
+-          'Node.js worker processes could not connect to Turbopack'
+-        )
+-      })
+-      cliOutput = next.cliOutput
+-    } else {
+-      const result = await next.build({ env })
+-      expect(result.exitCode).toBe(1)
+-      cliOutput = result.cliOutput
+-    }
+-
+-    expect(cliOutput).toContain(
+-      'Node.js worker processes could not connect to Turbopack'
+-    )
+-    // The issue is attributed to the file being transformed, and says which
+-    // transform was running.
+-    expect(cliOutput).toContain('./app/globals.css')
+-    expect(cliOutput).toContain('while evaluating loaders [postcss]')
+-    // The underlying reason reported by the child process.
+-    expect(cliOutput).toContain('connect ENETUNREACH 127.0.0.1')
+-    // The suggested workaround.
+-    expect(cliOutput).toContain(
+-      "experimental.turbopackPluginRuntimeStrategy: 'workerThreads'"
+-    )
+-    expect(cliOutput).toContain(
+-      'https://nextjs.org/docs/app/api-reference/config/next-config-js/turbopackPluginRuntimeStrategy'
+-    )
+-
+-    // This is not a Turbopack bug, so don't present it as one.
+-    expect(cliOutput).not.toContain('TurbopackInternalError')
+-    expect(cliOutput).not.toContain('https://bugs.nextjs.org/')
+-    // Lines of the message must not be mistaken for stack frames.
+-    expect(cliOutput).not.toContain('at <unknown>')
+-  })
+-})
+diff --git a/test/e2e/turbopack-css-node-process-connect-failure/fixture/noop-postcss-plugin.js b/test/e2e/turbopack-css-node-process-connect-failure/fixture/noop-postcss-plugin.js
+deleted file mode 100644
+index 6d725c615f33..000000000000
+--- a/test/e2e/turbopack-css-node-process-connect-failure/fixture/noop-postcss-plugin.js
++++ /dev/null
+@@ -1,2 +0,0 @@
+-module.exports = () => ({ postcssPlugin: 'noop-postcss-plugin' })
+-module.exports.postcss = true
+diff --git a/test/e2e/turbopack-css-node-process-no-loopback/index.test.ts b/test/e2e/turbopack-css-node-process-no-loopback/index.test.ts
+new file mode 100644
+index 000000000000..90f8cbaca9d7
+--- /dev/null
++++ b/test/e2e/turbopack-css-node-process-no-loopback/index.test.ts
+@@ -0,0 +1,44 @@
++import path from 'path'
++import { nextTestSetup } from 'e2e-utils'
++
++// Turbopack runs PostCSS in Node.js side processes. They talk to the Rust
++// process over a channel they inherit as their stdin rather than over a local
++// TCP connection, so that this works in sandboxes that block local networking.
++// The preload denies connections to local ports in every Node.js process of the
++// build. It runs in a local child process, not a deployment.
++// @force-gate !deploy
++// @force-gate turbopack
++describe('turbopack css node process without loopback', () => {
++  const { next, isNextDev } = nextTestSetup({
++    files: path.join(__dirname, 'fixture'),
++    skipStart: true,
++  })
++
++  it('runs PostCSS when the side process cannot connect to a local port', async () => {
++    const env = {
++      NODE_OPTIONS: `--require "${path.join(
++        next.testDir,
++        'deny-local-port-connect.js'
++      )}"`,
++    }
++
++    if (isNextDev) {
++      await next.start({ env })
++    } else {
++      const result = await next.build({ env })
++      expect(result.exitCode).toBe(0)
++      // Serving the build doesn't run PostCSS, so it doesn't need the preload.
++      await next.start({ skipBuild: true })
++    }
++
++    const browser = await next.browser('/')
++    expect(
++      await browser.eval(() =>
++        getComputedStyle(document.querySelector('.hello'))
++          .getPropertyValue('--postcss-ran')
++          .trim()
++      )
++    ).toBe('yes')
++    expect(next.cliOutput).not.toContain('ENETUNREACH')
++  })
++})
+diff --git a/Cargo.lock b/Cargo.lock
+index 04034cd9d728..f3daf901b6fc 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10138,6 +10138,7 @@ dependencies = [
+  "futures",
+  "futures-retry",
+  "indoc",
++ "libc",
+  "napi",
+  "napi-derive",
+  "owo-colors",
+@@ -10161,6 +10162,7 @@ dependencies = [
+  "turbopack-core",
+  "turbopack-ecmascript",
+  "turbopack-resolve",
++ "windows-sys 0.60.2",
+ ]
+ 
+ [[package]]

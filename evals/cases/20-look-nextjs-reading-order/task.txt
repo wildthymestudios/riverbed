@@ -1,0 +1,1 @@
+turbo-tasks: add #[turbo_tasks::plain_function] for trait methods that run in the caller's task

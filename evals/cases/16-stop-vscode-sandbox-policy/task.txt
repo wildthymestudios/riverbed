@@ -1,0 +1,1 @@
+[release/1.151] agentHost: enforce sandbox policy on embedded file sources

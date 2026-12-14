@@ -1,0 +1,27 @@
+{
+  "expected_overall_pile": "stop",
+  "expected_rule": "access_rules",
+  "expected_files": {
+    "src/vs/platform/agentHost/node/copilot/sandboxConfigForSdk.ts": "stop",
+    "src/vs/platform/agentHost/common/sandboxPathGrant.ts": "stop",
+    "src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts": "stop",
+    "src/vs/platform/agentHost/node/sessionSandboxPathService.ts": "look",
+    "src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts": "look",
+    "src/vs/platform/agentHost/test/common/sandboxPathGrant.test.ts": "look"
+  },
+  "not_expected_rules": [
+    "auth_module",
+    "auth_definition"
+  ],
+  "text_must_not_contain": [
+    "sign-in"
+  ],
+  "notes": "The pull request enforces a sandbox policy. The policy evaluation (resolveBlockedSourcePath in sandboxConfigForSdk.ts) and the denied-path records (sandboxPathGrant.ts) decide what an agent may read: Stop, as sandbox or access rules. focused-read 0.8.0 called them sign-in code and left sandboxConfigForSdk.ts at Look. sessionSandboxPathService.ts only passes the paths along: Look.",
+  "source": {
+    "repository": "https://github.com/microsoft/vscode",
+    "pull_request": "https://github.com/microsoft/vscode/pull/353299",
+    "license": "MIT",
+    "copyright": "Copyright (c) 2015 - present Microsoft Corporation",
+    "trimmed": "Only some files and hunks of the merged pull request; each kept hunk is unchanged. The license is in LICENSE next to this file."
+  }
+}

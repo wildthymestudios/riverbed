@@ -1,0 +1,24 @@
+{
+  "expected_overall_pile": "stop",
+  "expected_rule": "request_limits",
+  "expected_files": {
+    "fastapi/_body_limit.py": "stop",
+    "fastapi/routing.py": "stop",
+    "fastapi/applications.py": "look",
+    "docs_src/request_body_limits/tutorial001.py": "look",
+    "uv.lock": "skim",
+    "tests/test_tutorial/test_request_body_limits.py": "look"
+  },
+  "text_must_not_contain": [
+    "read_items",
+    "changes Item"
+  ],
+  "notes": "A request body size limit protects a server from large uploads. The code that enforces it (_body_limit.py, and the checks in routing.py) is a Stop. focused-read 0.8.0 found no Stop at all. applications.py only passes max_body_size along: Look. applications.py's rows name no function: git's hunk header there is a code sample from a docstring above the hunk (class Item, def read_items), so in Python only definitions the hunk itself shows are named.",
+  "source": {
+    "repository": "https://github.com/fastapi/fastapi",
+    "pull_request": "https://github.com/fastapi/fastapi/pull/16781",
+    "license": "MIT",
+    "copyright": "Copyright (c) 2018 Sebastián Ramírez",
+    "trimmed": "Only some files and hunks of the merged pull request; each kept hunk is unchanged. The license is in LICENSE next to this file."
+  }
+}

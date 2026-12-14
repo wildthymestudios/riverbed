@@ -2,6 +2,12 @@
 
 Part of [riverbed](../../README.md). Skill area: Comprehension, meaning what changed, where, and where to read first.
 
+Moving through a large change shouldn't burn you out. If you know what
+changed and where, you can decide what to do next. Experience trains your
+eye for that, especially on code you built yourself. focused-read is for
+the other case: going in cold, on an agent's change or someone else's, in
+code you don't know yet.
+
 ## What it does
 
 focused-read reads a diff and turns it into a read-in-order report: what to

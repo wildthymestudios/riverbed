@@ -7,27 +7,33 @@
   o  .  o   .  o  .   o  .  o   .  o  .   o  .  o   .  o  .   o
 
                       R  I  V  E  R  B  E  D
-               owning the code your agents write
+                owning the work your agents do
 ```
 
 # riverbed
 
-Agent skills for owning the code your agents write.
+Agent skills for owning the work your agents do.
 
-Moving through a pull request shouldn't burn you out. If you know what
-changed and where, you can decide what to do next. Experience trains your
-eye for that, especially on code you built yourself. Riverbed is for the
-other case: going in cold, on an agent's change or someone else's, in code
-you don't know yet.
+Agents now produce more than one person can comfortably take in: pull
+requests, plans, findings, and several workstreams running at once.
+Someone still has to understand it, check it, and stay on top of it,
+without burning out. Riverbed is a growing set of skills for Claude Code
+that help with that job, across three areas:
 
-Riverbed is a growing set of skills for Claude Code. It grows alongside
+- **Comprehension:** what does it actually do?
+- **Verification:** is it right, and is it ready?
+- **Orchestration:** am I on top of it all?
+
+Riverbed grows alongside
 [The Wild Thyme Dispatch](https://wildthymes.substack.com/?utm_source=github&utm_medium=readme&utm_campaign=riverbed)
 series on owning agent output: each essay covers a skill, and Riverbed adds
 a tool for practising it.
 
-| Skill area | Tool | Status |
+| Area | Tool | Status |
 | --- | --- | --- |
-| Comprehension: what changed, where, and where to read first | [`focused-read`](skills/focused-read/README.md) | Available |
+| Comprehension | [`focused-read`](skills/focused-read/README.md): what changed, where, and where to read first | Available |
+| Verification | | Coming |
+| Orchestration | | Coming |
 
 ## Install
 

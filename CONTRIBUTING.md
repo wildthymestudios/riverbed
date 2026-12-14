@@ -1,0 +1,24 @@
+# Contributing to riverbed
+
+Thanks for helping. Riverbed gets better from real code it hasn't seen yet, so your reports and fixes matter.
+
+## What helps most, in order
+
+1. **A false alarm or a miss.** Open an issue with the "False alarm or miss" form: the diff (or a trimmed piece of it), what focused-read said, and what it should have said.
+2. **A test case.** Turn that report into a case in `evals/cases/`: a `change.diff`, a `task.txt` and an `expected.json`. Copy an existing case to see the shape. Test cases are the easiest contributions to review, and they're how the rules improve.
+3. **A rule fix.** Change `skills/focused-read/rules.json` or `focused_read.py`, and include a test case that fails before your fix and passes after it.
+4. **Anything bigger:** open an issue first, so we can agree it fits before you spend time on it.
+
+## The rules
+
+- **Sign off every commit.** Add a `Signed-off-by:` line with `git commit -s`. It states that you have the right to submit the code under this project's license (the [Developer Certificate of Origin](https://developercertificate.org/)). Pull requests without it can't merge.
+- **Tests must pass.** Run `pytest` before you open a pull request. The same tests run on every pull request.
+- **Keep pull requests small.** One rule, one fix, one case. A large pull request without a linked issue will be asked to split.
+
+## What to expect
+
+Riverbed is maintained by one person alongside other work. There's no promised response time. Every report gets read, and good ones become test cases.
+
+## License
+
+By contributing, you agree that your contribution is licensed under the [Apache License 2.0](LICENSE), the same license as the project.

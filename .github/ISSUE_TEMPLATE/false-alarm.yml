@@ -1,0 +1,33 @@
+name: False alarm or miss
+description: focused-read sorted a change into the wrong pile, or missed something.
+title: "False alarm or miss: "
+body:
+  - type: textarea
+    id: diff
+    attributes:
+      label: The diff
+      description: The diff, or a trimmed piece of it that still shows the problem. Remove anything private.
+      render: diff
+    validations:
+      required: true
+  - type: textarea
+    id: task
+    attributes:
+      label: The task
+      description: The task the change was for, if there was one. Write "none" if there wasn't.
+    validations:
+      required: true
+  - type: textarea
+    id: said
+    attributes:
+      label: What focused-read said
+      description: The pile it chose (Skim, Look or Stop) and the reason it gave.
+    validations:
+      required: true
+  - type: textarea
+    id: should-have-said
+    attributes:
+      label: What it should have said
+      description: The pile you expected, and why.
+    validations:
+      required: true

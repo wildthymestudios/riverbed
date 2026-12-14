@@ -1,0 +1,79 @@
+# Asks for an issue first when a pull request is large and links none.
+#
+# Non-blocking: it only leaves a note. Do not make it a required check.
+#
+# Safe for pull requests from forks. It runs on pull_request_target, so it has a
+# token that can comment, and for that reason it never checks out or runs code
+# from the pull request. It checks out nothing at all: the line counts come from
+# the GitHub API, and the pull request body is read as data.
+
+name: size-check
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: size-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  size:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      PR_BODY: ${{ github.event.pull_request.body }}
+      LIMIT: "400"
+    steps:
+      - name: Count changed lines outside evals/cases/
+        id: size
+        run: |
+          lines=$(gh api --paginate "repos/$REPO/pulls/$PR/files" \
+            --jq '.[] | select(.filename | startswith("evals/cases/") | not) | .additions + .deletions' \
+            | awk '{s += $1} END {print s + 0}')
+          echo "lines=$lines" >> "$GITHUB_OUTPUT"
+          echo "Changed lines outside evals/cases/: $lines"
+
+      - name: Look for a linked issue in the body
+        id: issue
+        run: |
+          # Template comments (which contain an example like #12) don't count.
+          if printf '%s' "$PR_BODY" | perl -0pe 's/<!--.*?-->//gs' | grep -Eiq '(^|[^&[:alnum:]])([[:alnum:]_.-]+/[[:alnum:]_.-]+)?#[0-9]+|github\.com/[^/[:space:]]+/[^/[:space:]]+/issues/[0-9]+'; then
+            echo "linked=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "linked=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Leave, keep or remove the note
+        env:
+          LINES: ${{ steps.size.outputs.lines }}
+          LINKED: ${{ steps.issue.outputs.linked }}
+        run: |
+          marker='<!-- riverbed:size-check -->'
+          id=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n 1)
+
+          if [ "$LINES" -gt "$LIMIT" ] && [ "$LINKED" = "false" ]; then
+            cat > "$RUNNER_TEMP/note.md" <<NOTE
+          $marker
+          Thanks for this. It changes $LINES lines outside \`evals/cases/\`, and the description doesn't link an issue yet.
+
+          For changes this size, please open an issue first (or link an existing one in the description, for example \`#12\`), so we can agree it fits before you or the reviewer spend more time on it. Smaller pull requests and new test cases don't need one. See [CONTRIBUTING.md]($GITHUB_SERVER_URL/$REPO/blob/master/CONTRIBUTING.md).
+
+          _This note is advice, not a required check. It goes away once an issue is linked._
+          NOTE
+            if [ -n "$id" ]; then
+              gh api -X PATCH "repos/$REPO/issues/comments/$id" -F "body=@$RUNNER_TEMP/note.md" > /dev/null
+            else
+              gh api -X POST "repos/$REPO/issues/$PR/comments" -F "body=@$RUNNER_TEMP/note.md" > /dev/null
+            fi
+          elif [ -n "$id" ]; then
+            gh api -X DELETE "repos/$REPO/issues/comments/$id"
+          fi

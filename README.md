@@ -95,10 +95,7 @@ Python 3.8 or newer, standard library only; tests run with pytest via
 
 ## License
 
-(c) 2026 Paul Kist / Wild Thyme Studios. Source-available under the
-[PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0/)
-for non-commercial use. Commercial use needs a separate license from Wild
-Thyme Studios; contact: wildthymestudios.com.
+Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE). Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## References
 

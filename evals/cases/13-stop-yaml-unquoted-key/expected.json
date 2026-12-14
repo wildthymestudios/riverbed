@@ -1,5 +1,5 @@
 {
   "expected_overall_pile": "stop",
   "expected_rule": "secret_value",
-  "notes": "YAML values are unquoted, so an unquoted key in a config file is a real value and must Stop."
+  "notes": "YAML values are unquoted, so an unquoted key in a config file is a real value and must Stop. The key is fake: not a real key, made up for this test."
 }

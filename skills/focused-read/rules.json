@@ -26,7 +26,7 @@
     },
     {
       "name": "auth_module",
-      "pattern": "(^|/)([^/]*?([-_.]|(?<=[a-z0-9])(?=[A-Z])))?(?i:auth|oauth|login|session|identity|credential|permission)[^/]*\\.(py|js|ts|go|rb|java)$",
+      "pattern": "(^|/)[^/]*(?i:auth|login|session|identity|credential|permission)[^/]*\\.(py|js|ts|go|rb|java)$",
       "pile": "stop",
       "reason": "Authentication/permissions module."
     },
@@ -86,7 +86,7 @@
       "name": "auth_content",
       "target": "both",
       "pattern": "(?i)oidc|federation|authorization|bearer|api[_-]?key",
-      "exclude_path": "(?i)\\.(md|rst|txt|json|ya?ml|toml|lock|ini|cfg)$",
+      "exclude_path": "(?i)\\.(md|rst|txt|json|ya?ml|toml|lock|ini|cfg|conf|properties|xml|csv|tsv|env)$|(^|/)\\.env(\\..+)?$",
       "pile": "look",
       "reason": "Touches authentication ({match}).",
       "code_only": true

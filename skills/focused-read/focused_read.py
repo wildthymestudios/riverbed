@@ -208,6 +208,25 @@ def classify_file_path(path, rules):
     return None
 
 
+def _strip_inline_comment(line):
+    """The line up to a trailing // or whitespace-# comment that starts outside a string."""
+    quote = None
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if quote:
+            if c == "\\":
+                i += 1
+            elif c == quote:
+                quote = None
+        elif c in "\"'`":
+            quote = c
+        elif line.startswith("//", i) or (c == "#" and (i == 0 or line[i - 1].isspace())):
+            return line[:i]
+        i += 1
+    return line
+
+
 def classify_hunk_content(hunk, rules, path=""):
     signals = []
     added_text = "\n".join(hunk.added)
@@ -219,7 +238,7 @@ def classify_hunk_content(hunk, rules, path=""):
         text = texts[rule.get("target", "added")]
         if rule.get("code_only"):
             changed = {"added": hunk.added, "removed": hunk.removed}.get(rule.get("target"), hunk.added + hunk.removed)
-            text = "\n".join(l for l in _code_lines(changed) if not _is_import_line(l))
+            text = "\n".join(_strip_inline_comment(l) for l in _code_lines(changed) if not _is_import_line(l))
         m = re.search(rule["pattern"], text, re.MULTILINE)
         if m:
             signals.append(Signal(rule["pile"], rule["reason"].replace("{match}", m.group(0)), rule["name"]))
@@ -227,8 +246,11 @@ def classify_hunk_content(hunk, rules, path=""):
 
 
 # A value that stands for another value rather than being one: ${VAR}, $VAR, {{ var }}, <your-key>, %(var)s.
-SECRET_REFERENCE_RE = re.compile(r"^(\$\{?\w|\{\{|<|%\(|process\.env|os\.environ)")
-SECRET_QUOTED_VALUE = r"""["']?\s*[:=]\s*(?P<quote>["'`])(?P<value>[^"'`\s]+)(?P=quote)"""
+# A value that stands for another value rather than being one: ${VAR}, $VAR, $(command), {{ var }},
+# <your-key>, %(var)s.
+SECRET_REFERENCE_RE = re.compile(r"^(\$[{(]?\w|\$\(|\{\{|<|%\(|process\.env|os\.environ)")
+# The whole quoted literal, spaces and escaped quotes included.
+SECRET_QUOTED_VALUE = r"""["']?\s*[:=]\s*(?P<quote>["'`])(?P<value>(?:\\.|(?!(?P=quote))[^\\])*)(?P=quote)"""
 SECRET_UNQUOTED_VALUE = r"""["']?\s*[:=]\s*(?P<value>[^\s"'`#,;]+)"""
 PREFIX_BOUNDARY = r"(?<![A-Za-z0-9_\-])"
 
@@ -287,11 +309,18 @@ def detect_secret(hunk, path, rules):
     return None
 
 
-AUTH_DEFINITION_RE = re.compile(
-    r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(?:async\s+)?"
-    r"(?:function\s*\*?|class|interface|type|def|func(?:\s*\([^)]*\))?|(?:const|let|var)(?=\s+\w+\s*=\s*(?:async\s*)?(?:\(|function)))"
-    r"\s+(\w+)"
-)
+AUTH_DEFINITION_RES = [
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\s*\*?|def)\s+(\w+)\s*[<(]"),
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(?:class|interface)\s+(\w+)\s*(?:[<({:]|extends\b|implements\b|$)"),
+    re.compile(r"^\s*(?:export\s+)?type\s+(\w+)\s*(?:<[^>]*>)?\s*="),
+    re.compile(r"^func\s+(?:\([^)]*\)\s*)?(\w+)\s*\("),
+    # const name = function ..., const name = (args) => ..., const name = arg => ...
+    re.compile(
+        r"^\s*(?:export\s+)?(?:const|let|var)\s+(\w+)\s*(?::[^=]+)?=\s*(?:async\s+)?"
+        r"(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|\w+\s*=>)"
+    ),
+]
+CODE_FILE_RE = re.compile(r"\.(py|js|jsx|mjs|cjs|ts|tsx|go|rb|java|kt|cs|php|rs|swift)$")
 
 
 def _name_words(name):
@@ -304,14 +333,15 @@ def _name_words(name):
 def detect_auth_definition(hunk, path, rules):
     """Stop when added code defines a function, class or type named for authentication.
 
-    Test files are left out: a loginAs() helper in a test is not sign-in code.
+    Only code files count, and test files are left out: a loginAs() helper in a
+    test is not sign-in code.
     """
-    if _is_test_path(path):
+    if _is_test_path(path) or not CODE_FILE_RE.search(path):
         return None
     words = set(rules["special"].get("auth_words", []))
     names = []
     for line in hunk.added:
-        m = AUTH_DEFINITION_RE.match(line)
+        m = next((pat.match(line) for pat in AUTH_DEFINITION_RES if pat.match(line)), None)
         if m and words.intersection(_name_words(m.group(1))) and m.group(1) not in names:
             names.append(m.group(1))
     if names:
@@ -1098,7 +1128,7 @@ def _file_rows(remaining_items, words=None):
     return [_row_from_file(file_path, file_items, words) for file_path, file_items in sorted(by_file.items())]
 
 
-def _row_from_group(chosen_items):
+def _row_from_group(chosen_items, words=None):
     files = [i["file"] for i in chosen_items]
     hunks = [i["_hunk"] for i in chosen_items]
     removed_line = _normalized_nonblank(hunks[0].removed)[0]
@@ -1120,10 +1150,14 @@ def _row_from_group(chosen_items):
         f"Read {Path(repr_item['file']).name}:{repr_item['lines']}; "
         f"spot-check {Path(spot_items[0]['file']).name} and {Path(spot_items[1]['file']).name}."
     )
+    reason_lines = [line1, line2]
+    word = task_word_for(chosen_items, words)
+    if word:
+        reason_lines.append(f"Relates to the task ({word}).")
     return {
         "pile": "look",
         "location": location,
-        "reason_lines": [line1, line2],
+        "reason_lines": reason_lines,
         "sort_key": (label, 0),
     }
 
@@ -1136,8 +1170,9 @@ def build_rows(items, task=None):
     collapsed_groups, used_ids = find_collapse_groups(looks)
     remaining = [i for i in (stops + looks) if id(i) not in used_ids]
 
-    rows = _file_rows(remaining, task_words(task))
-    rows.extend(_row_from_group(g) for g in collapsed_groups)
+    words = task_words(task)
+    rows = _file_rows(remaining, words)
+    rows.extend(_row_from_group(g, words) for g in collapsed_groups)
 
     stop_rows = sorted((r for r in rows if r["pile"] == "stop"), key=lambda r: r["sort_key"])
     look_rows = sorted((r for r in rows if r["pile"] == "look"), key=lambda r: r["sort_key"])

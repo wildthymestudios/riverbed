@@ -1038,10 +1038,14 @@ def test_generic_sk_dash_words_are_ignored():
 
 
 def test_auth_words_match_anywhere_in_the_file_name():
-    for path in ("lib/anthropic-session.ts", "src/userSession.ts", "src/vercel_identity.py", "src/OAuthProvider.ts", "src/auth.py"):
+    for path in (
+        "lib/anthropic-session.ts", "src/userSession.ts", "src/vercel_identity.py", "src/OAuthProvider.ts", "src/auth.py",
+        "src/reauth.ts",
+    ):
         items = triage_diff(_one_hunk(path, ["-x = 1", "+x = 2"]))
         assert items[0]["pile"] == "stop" and items[0]["rule"] == "auth_module", path
-    for path in ("src/blogindex.ts", "src/sessionless/readme_parser.ts"):
+    # Directory names are not file names.
+    for path in ("src/cart.ts", "src/sessions/readme_parser.ts", "src/auth/helpers.ts"):
         items = triage_diff(_one_hunk(path, ["-x = 1", "+x = 2"]))
         assert items[0]["rule"] != "auth_module", path
 
@@ -1097,3 +1101,47 @@ def test_auth_helper_in_a_test_file_is_not_auth_code():
     assert "auth_definition" not in {rule for _, rule in _signals(diff)}
     diff = _one_hunk("src/checkout.ts", ["+export function loginAs(user) {", "+  return user;", "+}"])
     assert ("stop", "auth_definition") in _signals(diff)
+
+
+def test_shell_command_substitution_is_not_a_credential():
+    assert ("stop", "secret_value") not in _signals(_one_hunk("deploy/run.sh", ["+password=$(loadPassword)"]))
+    assert ("stop", "secret_value") in _signals(_one_hunk("deploy/run.sh", ["+password=hunter2hunter2"]))
+
+
+def test_quoted_value_with_spaces_or_escaped_quotes_is_a_credential():
+    assert ("stop", "secret_value") in _signals(_one_hunk("src/a.py", ['+password = "correct horse battery staple"']))
+    assert ("stop", "secret_value") in _signals(_one_hunk("src/a.py", ['+password = "abc\\"defghijk"']))
+
+
+def test_auth_content_ignores_comments_and_data_files():
+    assert triage_diff(_one_hunk("src/a.ts", ["+  retry(req); // Bearer tokens expire"]))[0]["rule"] != "auth_content"
+    assert triage_diff(_one_hunk("etc/app.conf", ["+service = oidc"]))[0]["rule"] != "auth_content"
+    item = triage_diff(_one_hunk("src/a.ts", ['+  const h = { authorization: "Bearer " + t }; // set header']))[0]
+    assert item["rule"] == "auth_content"
+
+
+def test_auth_definition_needs_code_and_a_real_declaration():
+    assert "auth_definition" not in {r for _, r in _signals(_one_hunk("docs/auth-guide.md", ["+function resolveAuth() {"]))}
+    assert "auth_definition" not in {r for _, r in _signals(_one_hunk("src/a.ts", ["+const auth = (existingAuth);"]))}
+    for line in (
+        "+export const getSession = async (req) => {",
+        "+const checkLogin = function () {",
+        "+def authenticate(user):",
+        "+export class AuthUnavailableError extends Error {",
+        "+class SessionStore:",
+    ):
+        assert ("stop", "auth_definition") in _signals(_one_hunk("src/a.ts", [line])), line
+
+
+def test_collapsed_row_keeps_the_task_note():
+    diff_text = "".join(
+        make_file_diff(f"src/billing/{name}.ts", "  return fetchRates(region);", "  return fetchRates(region, currency);")
+        for name in ("alpha", "beta", "gamma", "delta")
+    )
+    items = triage_diff(diff_text)
+    without = focused_read.build_rows(items)
+    with_task = focused_read.build_rows(items, "Pass currency to the rates lookup")
+    assert [(r["pile"], r["location"]) for r in without] == [(r["pile"], r["location"]) for r in with_task]
+    assert with_task[0]["location"] == "src/billing/ (4 files)"
+    assert with_task[0]["reason_lines"][-1] == "Relates to the task (currency)."
+    assert "Relates to the task" not in " ".join(without[0]["reason_lines"])

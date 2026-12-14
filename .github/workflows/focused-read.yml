@@ -74,6 +74,8 @@ jobs:
             echo "$marker"
             echo "### focused-read"
             echo
+            echo "Sorted by rules only. For a full read, run \`/riverbed:focused-read\` with your agent."
+            echo
             if [ "${{ steps.diff.outputs.ok }}" = "true" ]; then
               # --task= keeps a title that starts with "-" from reading as an option.
               if python skills/focused-read/focused_read.py --text --task="$PR_TITLE" "$RUNNER_TEMP/pr.diff" > "$RUNNER_TEMP/sort.txt" 2> "$RUNNER_TEMP/sort.err"; then

@@ -16,6 +16,9 @@ All notable changes to Riverbed are listed here. The format follows
   Both write their result to the run's Summary page; they still comment on
   branches in this repository. On a fork, `size-check` fails instead of
   commenting when a large pull request links no issue.
+- The `focused-read` check's comment and summary start with a line saying
+  the sort is by rules only, and that running `/riverbed:focused-read` with
+  your agent gives a full read.
 
 ### Removed
 

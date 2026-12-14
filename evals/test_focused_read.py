@@ -1,6 +1,8 @@
 """Tests for the deterministic focused-read script against evals/cases/."""
 import importlib.util
 import json
+import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -995,9 +997,12 @@ def test_function_call_or_identifier_is_never_a_credential():
 
 
 def test_unquoted_value_counts_only_in_config_files():
+    # This is fake: not a real token, made up for this test.
     line = "+api_key: 7Gq2Lm9vRt4Wz8Np1Xc6Hb3Js5Kd0Fy"
     assert ("stop", "secret_value") in _signals(_one_hunk("config/app.yml", [line]))
+    # This is fake: not a real token, made up for this test.
     assert ("stop", "secret_value") in _signals(_one_hunk("deploy/env.sh", ["+export API_TOKEN=7Gq2Lm9vRt4Wz8Np1Xc6"]))
+    # This is fake: not a real token, made up for this test.
     assert ("stop", "secret_value") not in _signals(_one_hunk("src/a.py", ["+api_key = 7Gq2Lm9vRt4Wz8Np1Xc6Hb3"]))
 
 
@@ -1008,9 +1013,11 @@ def test_reference_in_config_file_is_not_a_credential():
 
 
 def test_known_prefix_stops_quoted_or_not():
+    # This is fake: not a real token, made up for this test.
     key = "sk-ant-api03-" + "R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7Lq4Mn8Vb6Ch1Zk3Wr9Dt5"
     assert ("stop", "secret_value") in _signals(_one_hunk("src/a.ts", [f'+const client = new Anthropic({{ apiKey: "{key}" }});']))
     assert ("stop", "secret_value") in _signals(_one_hunk("src/a.py", [f"+# old key {key}"]))
+    # This is fake: not a real token, made up for this test.
     assert ("stop", "secret_value") in _signals(_one_hunk("src/a.go", ['+var k = "AKIAJ7QX2LM9VRT4WZ8N"']))
     assert ("stop", "secret_value") in _signals(_one_hunk("keys/id.txt", ["+-----BEGIN OPENSSH PRIVATE KEY-----"]))
 
@@ -1019,6 +1026,7 @@ def test_short_or_marked_prefix_values_are_test_values():
     for line in (
         '+  ANTHROPIC_API_KEY: "sk-ant-x",',
         '+const k = "ghp_abc123";',
+        # This is fake: not a real token, made up for this test.
         '+const k = "AKIAIOSFODNN7EXAMPLE";',
         '+  password: "dummy-password-123",',
         "+  res.end(JSON.stringify({ access_token: `sk-ant-oat01-minted-${n}` }));",
@@ -1097,6 +1105,7 @@ def test_auth_definition_needs_code_and_a_real_declaration():
 
 def test_shell_backticks_are_command_substitution():
     assert ("stop", "secret_value") not in _signals(_one_hunk("deploy/run.sh", ["+password=`loadPassword`"]))
+    # This is fake: not a real token, made up for this test.
     key = "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"
     assert ("stop", "secret_value") in _signals(_one_hunk("deploy/run.sh", [f"+token=`echo {key}`"]))
 
@@ -1158,3 +1167,39 @@ def test_pr47_short_rows_render_on_one_line():
 def test_new_file_with_only_sign_in_definitions_says_new_file():
     diff = _file("src/users.ts", _hunk_at(1, ["+export function loginUser(u) {", "+  return u;", "+}"]), new=True)
     assert _row(diff) == "sign-in code; new file — lines 1-5"
+
+
+# Token-shaped strings that secret scanners look for, by family. Written in
+# syntax both Python and git grep -E (POSIX extended) read the same way.
+TOKEN_FAMILIES = {
+    "GitHub token": r"(ghp_|gho_|github_pat_)[A-Za-z0-9_]{30,}",
+    "AWS access key": r"AKIA[0-9A-Z]{16}",
+    "Anthropic key": r"sk-ant-[A-Za-z0-9_-]{40,}",
+    "Slack token": r"xox[bp]-[A-Za-z0-9-]{10,}",
+}
+
+# The only token-shaped strings allowed in the repo. Each is fake, and labelled
+# fake where it is used. Add a new one here only with that label beside it.
+KNOWN_FAKE_TOKENS = {
+    "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7",  # This is fake: not a real token, made up for this test.
+    "AKIAJ7QX2LM9VRT4WZ8N",  # This is fake: not a real token, made up for this test.
+    "AKIAIOSFODNN7EXAMPLE",  # This is fake: not a real token, made up for this test.
+}
+
+
+def test_no_unlabelled_token_shaped_strings_in_repo():
+    """Scans what Git would commit (the index), and never prints a matched value."""
+    pattern = "|".join(TOKEN_FAMILIES.values())
+    result = subprocess.run(
+        ["git", "grep", "--cached", "-a", "-n", "-o", "-z", "-E", pattern],
+        cwd=str(REPO_ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    assert result.returncode in (0, 1), result.stderr.decode()
+    found = []
+    # Each match is "<path>\0<line>\0<value>\n"; a path may itself hold a newline.
+    for m in re.finditer(rb"([^\0]*)\0([0-9]+)\0([^\n]*)\n", result.stdout):
+        name, line, value = (part.decode("utf-8", errors="replace") for part in m.groups())
+        if value not in KNOWN_FAKE_TOKENS:
+            family = next(f for f, pat in TOKEN_FAMILIES.items() if re.fullmatch(pat, value))
+            found.append(f"{name}:{line} ({family})")
+    assert not found, "token-shaped strings that are not known fakes: " + ", ".join(found)

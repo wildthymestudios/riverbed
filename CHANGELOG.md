@@ -7,6 +7,11 @@ All notable changes to Riverbed are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The fake keys in the evals are labelled as fake, and a test fails if any
+  other token-shaped string is committed.
+
 ### Removed
 
 - Removed the wts plugin from the marketplace listing.

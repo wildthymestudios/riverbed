@@ -10,14 +10,6 @@
       "name": "riverbed",
       "source": "./",
       "description": "Agent skills for owning the work your agents do. First skill: focused-read sorts a change into Stop, Look and Skim and flags anything outside the task. It never approves; the call stays yours."
-    },
-    {
-      "name": "wts",
-      "source": {
-        "source": "github",
-        "repo": "wildthymestudios/wts"
-      },
-      "description": "Opt-in build harness: Wade (Codex) leads, a Fable architect designs, a Sonnet implementer builds, and Wade reviews."
     }
   ]
 }

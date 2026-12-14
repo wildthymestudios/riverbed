@@ -7,6 +7,10 @@ All notable changes to Riverbed are listed here. The format follows
 
 ## [Unreleased]
 
+### Removed
+
+- Removed the wts plugin from the marketplace listing.
+
 ## [0.8.0] - 2026-12-14
 
 ### Added

@@ -37,7 +37,16 @@ a tool for practising it.
 | Verification | | Coming |
 | Orchestration | | Coming |
 
+## Works with
+
+focused-read's script runs on any diff, written by any agent or by a person.
+It needs only python3. The Claude Code plugin is the easiest install, and it
+adds the agent's part: a short summary of what the change does and anything
+outside the task.
+
 ## Install
+
+### Claude Code plugin
 
 Install riverbed as a Claude Code plugin from its own marketplace:
 
@@ -56,6 +65,15 @@ The plugin installs at user level, so it works across all your projects
 with no per-project copying. The only requirement is `python3` on your
 PATH. focused_read.py uses the standard library only, so there's nothing
 else to install.
+
+### Any agent, or none
+
+```
+git clone https://github.com/wildthymestudios/riverbed
+git diff | python3 riverbed/skills/focused-read/focused_read.py --text
+```
+
+Pass `--task "what the change was for"` to print the task at the top.
 
 ### Other ways to install
 

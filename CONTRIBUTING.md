@@ -13,7 +13,7 @@ Thanks for helping. Riverbed gets better from real code it hasn't seen yet, so y
 
 - **Sign off every commit.** Add a `Signed-off-by:` line with `git commit -s`. It states that you have the right to submit the code under this project's license (the [Developer Certificate of Origin](https://developercertificate.org/)). Pull requests without it can't merge.
 - **Tests must pass.** Run `pytest` before you open a pull request. The same tests run on every pull request.
-- **Keep pull requests small.** One rule, one fix, one case. A large pull request without a linked issue will be asked to split.
+- **Keep pull requests small.** One rule, one fix, one case. A large pull request without a linked issue will be asked to split. The `size-check` check asks for a linked issue: on a branch in this repository it leaves a comment; on a fork it fails, with the note on the check's Summary page. `focused-read` posts its sort of your change the same way: as a comment on a branch here, and on the Summary page for every pull request.
 
 ## What to expect
 

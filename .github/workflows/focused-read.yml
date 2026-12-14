@@ -1,17 +1,29 @@
-# Posts focused-read's sort of each pull request as one comment, updated on every push.
+# Posts focused-read's sort of each pull request, updated on every push.
 #
-# Non-blocking: this is advice for the reviewer. Do not make it a required check.
+# Not a required check: this is advice for the reviewer. Do not make it one.
 #
-# Safe for pull requests from forks. It runs on pull_request_target, so it has a
-# token that can comment, and for that reason it never checks out or runs code
-# from the pull request. It checks out the BASE branch, fetches the pull
-# request's diff as text through the GitHub API, and runs the base branch's
-# focused_read.py on that text. The diff is only ever read as data.
+# Runs on pull_request, not pull_request_target: GitHub restricts
+# pull_request_target on public repositories, and this check needs no secrets.
+# The job never checks out or runs code from the pull request. It checks out
+# the BASE branch explicitly, fetches the pull request's diff as text through
+# the GitHub API, and runs the base branch's focused_read.py on that text. The
+# diff is only ever read as data.
+#
+# On pull_request, GitHub reads this workflow file from the pull request, so a
+# pull request can change what runs here. That is the trust boundary: a fork's
+# run gets a read-only token and no secrets, so a changed workflow can't write
+# to the repository or read anything private.
+#
+# Where the sort goes:
+# - Always: the job summary (the run's Summary page), so it shows for forks too.
+# - Branches in this repository: also one comment on the pull request, updated
+#   in place. Forks (and Dependabot) get a read-only token, so the comment step
+#   is skipped for them and the summary is the only output.
 
 name: focused-read
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, edited, ready_for_review]
 
 permissions:
@@ -31,10 +43,14 @@ jobs:
       REPO: ${{ github.repository }}
       PR: ${{ github.event.pull_request.number }}
       PR_TITLE: ${{ github.event.pull_request.title }}
+      # Only same-repository branches get a token that can write. Forks, and
+      # runs Dependabot triggers, get a read-only one.
+      CAN_COMMENT: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
     steps:
       - name: Check out the base branch (never the pull request)
         uses: actions/checkout@v7
         with:
+          # pull_request would check out the merge commit by default; pin the base.
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
 
@@ -58,21 +74,42 @@ jobs:
             echo "$marker"
             echo "### focused-read"
             echo
+            echo "Sorted by rules only. For a full read, run \`/riverbed:focused-read\` with your agent."
+            echo
             if [ "${{ steps.diff.outputs.ok }}" = "true" ]; then
-              echo '```'
-              python skills/focused-read/focused_read.py --text --task "$PR_TITLE" "$RUNNER_TEMP/pr.diff" | head -c 60000
-              echo '```'
+              # --task= keeps a title that starts with "-" from reading as an option.
+              if python skills/focused-read/focused_read.py --text --task="$PR_TITLE" "$RUNNER_TEMP/pr.diff" > "$RUNNER_TEMP/sort.txt" 2> "$RUNNER_TEMP/sort.err"; then
+                echo '```'
+                head -c 60000 "$RUNNER_TEMP/sort.txt"
+                echo '```'
+              else
+                echo "focused-read failed on this diff, so there is no sort. The error:"
+                echo
+                echo '```'
+                tail -n 20 "$RUNNER_TEMP/sort.err"
+                echo '```'
+              fi
             else
-              echo "The diff was too large to fetch through the API, so focused-read did not run."
+              echo "Couldn't fetch the diff through the GitHub API (very large diffs can't be), so focused-read did not run."
             fi
             echo
             echo "_Advice only, not a required check. Updated on each push; the pull request title is used as the task._"
           } > "$RUNNER_TEMP/comment.md"
 
-      - name: Create or update the comment
+      - name: Write the sort to the job summary
+        run: tail -n +2 "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update the comment (branches in this repository only)
+        if: env.CAN_COMMENT == 'true'
         run: |
-          id=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
-            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- riverbed:focused-read -->"))) | .id' | head -n 1)
+          # If the lookup fails, change nothing rather than post a duplicate.
+          if ! gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- riverbed:focused-read -->"))) | .id' \
+            > "$RUNNER_TEMP/ids.txt"; then
+            echo "::warning title=focused-read::Couldn't list the pull request's comments, so the comment wasn't updated. The sort is in the job summary."
+            exit 0
+          fi
+          id=$(head -n 1 "$RUNNER_TEMP/ids.txt")
           if [ -n "$id" ]; then
             gh api -X PATCH "repos/$REPO/issues/comments/$id" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null
           else

@@ -1,16 +1,29 @@
 # Asks for an issue first when a pull request is large and links none.
 #
-# Non-blocking: it only leaves a note. Do not make it a required check.
+# Not a required check. Do not make it one.
 #
-# Safe for pull requests from forks. It runs on pull_request_target, so it has a
-# token that can comment, and for that reason it never checks out or runs code
-# from the pull request. It checks out nothing at all: the line counts come from
-# the GitHub API, and the pull request body is read as data.
+# Runs on pull_request, not pull_request_target: GitHub restricts
+# pull_request_target on public repositories, and this check needs no secrets.
+# The job checks out nothing at all: the line counts come from the GitHub API,
+# and the pull request body is read as data.
+#
+# On pull_request, GitHub reads this workflow file from the pull request, so a
+# pull request can change what runs here. That is the trust boundary: a fork's
+# run gets a read-only token and no secrets, so a changed workflow can't write
+# to the repository or read anything private.
+#
+# Where the note goes:
+# - Always: the job summary (the run's Summary page).
+# - Branches in this repository: also a comment on the pull request, updated in
+#   place and removed once an issue is linked. The check passes either way.
+# - Forks (and Dependabot): the token is read-only, so there is no comment.
+#   Instead, a large pull request without a linked issue fails this check, with
+#   the note in the job summary.
 
 name: size-check
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, edited]
 
 permissions:
@@ -24,20 +37,33 @@ concurrency:
 jobs:
   size:
     runs-on: ubuntu-latest
-    continue-on-error: true
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       PR: ${{ github.event.pull_request.number }}
       PR_BODY: ${{ github.event.pull_request.body }}
       LIMIT: "400"
+      # Only same-repository branches get a token that can write. Forks, and
+      # runs Dependabot triggers, get a read-only one.
+      CAN_COMMENT: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
     steps:
       - name: Count changed lines outside evals/cases/
         id: size
         run: |
-          lines=$(gh api --paginate "repos/$REPO/pulls/$PR/files" \
+          # Fetch first, then sum, so a failed API call fails the step instead
+          # of counting as zero lines.
+          if ! gh api --paginate "repos/$REPO/pulls/$PR/files" \
             --jq '.[] | select(.filename | startswith("evals/cases/") | not) | .additions + .deletions' \
-            | awk '{s += $1} END {print s + 0}')
+            > "$RUNNER_TEMP/counts.txt"; then
+            {
+              echo "### size-check"
+              echo
+              echo "Couldn't list the pull request's files through the GitHub API, so the size is unknown. Re-run this check."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=size-check::Couldn't list the pull request's files through the GitHub API."
+            exit 1
+          fi
+          lines=$(awk '{s += $1} END {print s + 0}' "$RUNNER_TEMP/counts.txt")
           echo "lines=$lines" >> "$GITHUB_OUTPUT"
           echo "Changed lines outside evals/cases/: $lines"
 
@@ -51,24 +77,56 @@ jobs:
             echo "linked=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Leave, keep or remove the note
+      - name: Write the note to the job summary
+        id: note
         env:
           LINES: ${{ steps.size.outputs.lines }}
           LINKED: ${{ steps.issue.outputs.linked }}
         run: |
-          marker='<!-- riverbed:size-check -->'
-          id=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
-            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n 1)
-
           if [ "$LINES" -gt "$LIMIT" ] && [ "$LINKED" = "false" ]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
             cat > "$RUNNER_TEMP/note.md" <<NOTE
-          $marker
+          <!-- riverbed:size-check -->
           Thanks for this. It changes $LINES lines outside \`evals/cases/\`, and the description doesn't link an issue yet.
 
           For changes this size, please open an issue first (or link an existing one in the description, for example \`#12\`), so we can agree it fits before you or the reviewer spend more time on it. Smaller pull requests and new test cases don't need one. See [CONTRIBUTING.md]($GITHUB_SERVER_URL/$REPO/blob/master/CONTRIBUTING.md).
 
           _This note is advice, not a required check. It goes away once an issue is linked._
           NOTE
+            {
+              echo "### size-check"
+              echo
+              tail -n +2 "$RUNNER_TEMP/note.md"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### size-check"
+              echo
+              if [ "$LINKED" = "true" ]; then
+                echo "$LINES changed lines outside \`evals/cases/\`, and the description links an issue. Nothing to ask."
+              else
+                echo "$LINES changed lines outside \`evals/cases/\` (limit $LIMIT). Nothing to ask."
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Leave, keep or remove the comment
+        if: env.CAN_COMMENT == 'true'
+        env:
+          NEEDED: ${{ steps.note.outputs.needed }}
+        run: |
+          marker='<!-- riverbed:size-check -->'
+          # If the lookup fails, fail rather than post a duplicate or miss a delete.
+          if ! gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" \
+            > "$RUNNER_TEMP/ids.txt"; then
+            echo "::error title=size-check::Couldn't list the pull request's comments, so the note wasn't updated. It is in the job summary."
+            exit 1
+          fi
+          id=$(head -n 1 "$RUNNER_TEMP/ids.txt")
+
+          if [ "$NEEDED" = "true" ]; then
             if [ -n "$id" ]; then
               gh api -X PATCH "repos/$REPO/issues/comments/$id" -F "body=@$RUNNER_TEMP/note.md" > /dev/null
             else
@@ -77,3 +135,9 @@ jobs:
           elif [ -n "$id" ]; then
             gh api -X DELETE "repos/$REPO/issues/comments/$id"
           fi
+
+      - name: Fail instead of commenting (forks)
+        if: env.CAN_COMMENT != 'true' && steps.note.outputs.needed == 'true'
+        run: |
+          echo "::error title=size-check::This pull request is large and links no issue. See the job summary."
+          exit 1

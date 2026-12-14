@@ -11,6 +11,14 @@ All notable changes to Riverbed are listed here. The format follows
 
 - The fake keys in the evals are labelled as fake, and a test fails if any
   other token-shaped string is committed.
+- The `focused-read` and `size-check` checks run on `pull_request` instead of
+  `pull_request_target`, which GitHub now restricts on public repositories.
+  Both write their result to the run's Summary page; they still comment on
+  branches in this repository. On a fork, `size-check` fails instead of
+  commenting when a large pull request links no issue.
+- The `focused-read` check's comment and summary start with a line saying
+  the sort is by rules only, and that running `/riverbed:focused-read` with
+  your agent gives a full read.
 
 ### Removed
 

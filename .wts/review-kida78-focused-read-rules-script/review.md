@@ -42,3 +42,9 @@
 ### Strengths
 
 - All 83 eval tests passed on Python 3.10.14. The new regressions verify that collapsed rows keep their task note without changing pile order and that quoted passphrases with spaces or escaped quotes receive a credential Stop.
+
+## Limit ruling
+
+The updated patch addresses all five Required findings from round 2. I verified that all 87 evals pass on Python 3.10.14. The worker also reported 87 passing on Python 3.8 and confirmed that the PR description was corrected to say substring matching.
+
+Carry one limitation into the report. Comment filtering works line by line, so text inside a multiline block comment can still affect authentication or task hints when the opening delimiter is outside the changed lines.

@@ -79,10 +79,6 @@ wrote is Skim. rules.json has 16 rules, down from 18, each with a one-line
   the sort is by rules only, and that running `/riverbed:focused-read` with
   your agent gives a full read.
 
-### Removed
-
-- Removed the wts plugin from the marketplace listing.
-
 ## [0.8.0] - 2026-12-14
 
 ### Added

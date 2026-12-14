@@ -1133,3 +1133,23 @@ def test_specific_phrase_is_dropped_when_the_row_also_says_changes_that_name():
         _hunk_at(30, [" export function POST() {", "-  total = a + b;", "+  total = a - b;"]),
     )
     assert _row(diff) == "changes POST — lines 10, 30"
+
+
+def test_sign_in_definition_names_stay_out_of_the_reason():
+    diff = _file("src/users.ts", _hunk_at(10, [" ", "+export function loginUser(u) {", "+  return u;", "+}"]))
+    assert _row(diff) == "sign-in code — lines 10-14"
+    diff = _file("src/users.ts", _hunk_at(10, [" ", "+export function loginUser(u) {", "+}", "+export function listUsers() {", "+}"]))
+    assert _row(diff) == "sign-in code; also adds listUsers() — lines 10-14"
+
+
+def test_pr47_short_rows_render_on_one_line():
+    diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
+    out = focused_read.render_text(triage_diff(diff_text), None)
+    for path, reason in (
+        ("lib/ai-check/anthropic-client.ts", "sign-in code; new file — lines 1-91"),
+        ("lib/ai-check/anthropic-session.ts", "sign-in module — lines 97, 121"),
+        ("lib/ai-check/anthropic-client.test.ts", "test credential values — lines 1-7"),
+        ("lib/ai-check/output-judge.ts", "changes createAnthropicOutputJudge — lines 479-498"),
+    ):
+        line = next(l for l in out.splitlines() if f" {path} " in l)
+        assert line.rstrip().endswith(reason), line

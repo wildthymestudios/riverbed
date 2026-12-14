@@ -1032,6 +1032,9 @@ def _file_group_reason(file_items, file_status):
     specific = [ph for ph in specific if re.sub(r"'s$", "", ph.split(" ", 1)[0]) not in changed]
     phrases = list(rule_phrases) + specific
     new_names = [] if is_test else _new_function_names(file_items)
+    # "sign-in code" already covers the sign-in definitions; their names stay out of the reason.
+    sign_in_names = {n for it in file_items for sig in it.get("signals", []) if sig["rule"] == "auth_definition" for n in sig.get("names", [])}
+    new_names = [n for n in new_names if n not in sign_in_names]
     if file_status == "added":
         if new_names and file_pile == "stop":
             # The Stop reason already says what matters; the new names are in the file.

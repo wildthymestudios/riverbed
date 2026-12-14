@@ -209,7 +209,8 @@ def classify_file_path(path, rules):
 
 
 def _strip_inline_comment(line):
-    """The line up to a trailing // or whitespace-# comment that starts outside a string."""
+    """The line without comments that start outside a string: /* ... */ blocks,
+    and a trailing // or whitespace-# comment."""
     quote = None
     i = 0
     while i < len(line):
@@ -221,6 +222,12 @@ def _strip_inline_comment(line):
                 quote = None
         elif c in "\"'`":
             quote = c
+        elif line.startswith("/*", i):
+            end = line.find("*/", i + 2)
+            if end < 0:
+                return line[:i]
+            line = line[:i] + " " + line[end + 2:]
+            continue
         elif line.startswith("//", i) or (c == "#" and (i == 0 or line[i - 1].isspace())):
             return line[:i]
         i += 1
@@ -250,7 +257,12 @@ def classify_hunk_content(hunk, rules, path=""):
 # <your-key>, %(var)s.
 SECRET_REFERENCE_RE = re.compile(r"^(\$[{(]?\w|\$\(|\{\{|<|%\(|process\.env|os\.environ)")
 # The whole quoted literal, spaces and escaped quotes included.
-SECRET_QUOTED_VALUE = r"""["']?\s*[:=]\s*(?P<quote>["'`])(?P<value>(?:\\.|(?!(?P=quote))[^\\])*)(?P=quote)"""
+# The whole quoted literal, and it must be the whole value: "abc".trim() or "abc" + x is not a literal.
+SECRET_QUOTED_VALUE = (
+    r"""["']?\s*[:=]\s*(?P<quote>["'`])(?P<value>(?:\\.|(?!(?P=quote))[^\\])*)(?P=quote)"""
+    r"""(?=\s*(?:[,;)}\]]|$|#|//|/\*))"""
+)
+SHELL_FILE_RE = re.compile(r"(?i)\.(sh|bash|zsh)$|(^|/)\.env(\..+)?$|\.env$")
 SECRET_UNQUOTED_VALUE = r"""["']?\s*[:=]\s*(?P<value>[^\s"'`#,;]+)"""
 PREFIX_BOUNDARY = r"(?<![A-Za-z0-9_\-])"
 
@@ -290,6 +302,8 @@ def detect_secret(hunk, path, rules):
         for pat in named:
             for m in pat.finditer(line):
                 value = m.group("value")
+                if m.groupdict().get("quote") == "`" and SHELL_FILE_RE.search(path):
+                    continue  # `command` in a shell script is command substitution.
                 if len(value) < cfg["min_value_length"] or SECRET_REFERENCE_RE.match(value) or "${" in value:
                     continue
                 (fake if _is_fake_value(value, cfg) else real).append("")
@@ -1070,7 +1084,7 @@ def _item_words(item):
         words.update(_name_words(part))
     hunk = item.get("_hunk")
     if hunk is not None:
-        for ident in _identifiers(_code_lines(hunk.added + hunk.removed)):
+        for ident in _identifiers(_strip_inline_comment(l) for l in _code_lines(hunk.added + hunk.removed)):
             words.update(_name_words(ident))
     return words
 

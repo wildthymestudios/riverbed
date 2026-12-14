@@ -1040,7 +1040,7 @@ def test_generic_sk_dash_words_are_ignored():
 def test_auth_words_match_anywhere_in_the_file_name():
     for path in (
         "lib/anthropic-session.ts", "src/userSession.ts", "src/vercel_identity.py", "src/OAuthProvider.ts", "src/auth.py",
-        "src/reauth.ts",
+        "src/reauth.ts", "app/Session.tsx", "src/LoginForm.jsx",
     ):
         items = triage_diff(_one_hunk(path, ["-x = 1", "+x = 2"]))
         assert items[0]["pile"] == "stop" and items[0]["rule"] == "auth_module", path
@@ -1145,3 +1145,28 @@ def test_collapsed_row_keeps_the_task_note():
     assert with_task[0]["location"] == "src/billing/ (4 files)"
     assert with_task[0]["reason_lines"][-1] == "Relates to the task (currency)."
     assert "Relates to the task" not in " ".join(without[0]["reason_lines"])
+
+
+def test_shell_backticks_are_command_substitution():
+    assert ("stop", "secret_value") not in _signals(_one_hunk("deploy/run.sh", ["+password=`loadPassword`"]))
+    key = "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"
+    assert ("stop", "secret_value") in _signals(_one_hunk("deploy/run.sh", [f"+token=`echo {key}`"]))
+
+
+def test_literal_must_be_the_whole_value():
+    for line in ('+const token = "abcdefghij".trim();', '+const token = "abcdefghij" + suffix;'):
+        assert ("stop", "secret_value") not in _signals(_one_hunk("src/a.ts", [line])), line
+    for line in ('+const token = "abcdefghij";', '+  token: "abcdefghij", // old', '+f(token="abcdefghij")'):
+        assert ("stop", "secret_value") in _signals(_one_hunk("src/a.ts", [line])), line
+
+
+def test_block_comment_is_not_auth_content():
+    assert triage_diff(_one_hunk("src/a.ts", ["+  retry(req); /* Bearer tokens expire */"]))[0]["rule"] != "auth_content"
+    item = triage_diff(_one_hunk("src/a.ts", ['+  const h = "Bearer " + t; /* header */']))[0]
+    assert item["rule"] == "auth_content"
+
+
+def test_task_words_ignore_comments_in_changed_code():
+    diff = _one_hunk("src/a.ts", ["-const status = 0;", "+const status = 1; // update currency"])
+    rows = focused_read.build_rows(triage_diff(diff), "Show the currency")
+    assert "relates to the task" not in " ".join(rows[0]["reason_lines"])

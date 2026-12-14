@@ -20,3 +20,25 @@
 ### Strengths
 
 - The PR #47 fixture checks the two authentication Stops, the identity-token pass-through, and the fake-value Look. All 78 tests passed on Python 3.10.14.
+
+## Review round 2
+
+### Required
+
+- [Bug] `skills/focused-read/focused_read.py:290`: In a shell script, ``password=`loadPassword` `` still produces a credential Stop. Treat shell backticks as command substitution in the named-value check and preserve independent known-prefix scanning.
+- [Bug] `skills/focused-read/focused_read.py:253`: `const token = "abcdefgh".trim()` produces a credential Stop even though the assigned value is a call result. Check that the matched literal is the complete value before emitting `secret_value`.
+- [Bug] `skills/focused-read/rules.json:29`: `Session.tsx` misses the filename-based authentication Stop because the extension list omits TSX, which the new auth-definition detector already treats as code. Include JSX and TSX in the filename rule and extend the basename regression test.
+- [Bug] `skills/focused-read/focused_read.py:224`: `retry(req); /* Bearer tokens expire */` still fires `auth_content` from the comment alone. Skip C-style block comments while retaining authentication words in actual header strings.
+- [Bug] `skills/focused-read/focused_read.py:1072`: `const status = 1; // update currency` gets a task note for `update currency` because the identifier scan includes trailing comments. Strip comments before extracting task words from changed code.
+
+### Notes
+
+- [Minor] `skills/focused-read/rules.json:29`: Update the PR description to say the filename rule uses substring matching. It still describes the earlier word-boundary behavior.
+
+### Declined to judge
+
+- Fake-marker collisions in real keys were accepted in the supplied intent.
+
+### Strengths
+
+- All 83 eval tests passed on Python 3.10.14. The new regressions verify that collapsed rows keep their task note without changing pile order and that quoted passphrases with spaces or escaped quotes receive a credential Stop.

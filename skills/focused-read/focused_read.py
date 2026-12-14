@@ -67,19 +67,38 @@ class Hunk:
     prose: set = field(default_factory=set)
     # A Python file: # starts a comment and // is an operator.
     python: bool = False
+    _views: dict = field(default_factory=dict, repr=False, compare=False)
+
+    def code_view(self, side):
+        """The code on one side of the hunk: the old side ("-", unchanged and
+        removed lines) or the new one ("+", unchanged and added lines).
+
+        This is the one place that decides what is code. Returns (index into
+        body, code) pairs in order, with docstrings, comment lines and
+        comments inside lines left out. A /* ... */ block is followed across
+        lines. Every rule that reads names or statements reads this.
+
+        Example: [" /* note", " oldName */", "-x = 1"] on the old side -> [(2, "x = 1")].
+        """
+        if side not in self._views:
+            self._views[side] = _code_lines(
+                [(i, t) for i, (k, t) in enumerate(self.body) if k in (" ", side) and i not in self.prose], self.python
+            )
+        return self._views[side]
+
+    def side_code(self, side):
+        """The code lines of one side, unchanged lines included (see code_view)."""
+        return [code for _, code in self.code_view(side)]
 
     @property
     def added_code(self):
-        """Added lines that are code, comments stripped: no blank, comment or docstring lines."""
-        return _code_lines((t for i, (k, t) in enumerate(self.body) if k == "+" and i not in self.prose), self.python)
+        """Added lines that are code (see code_view)."""
+        return [code for i, code in self.code_view("+") if self.body[i][0] == "+"]
 
     @property
     def removed_code(self):
-        return _code_lines((t for i, (k, t) in enumerate(self.body) if k == "-" and i not in self.prose), self.python)
-
-    def side_code(self, side):
-        """The old ("-") or new ("+") side's code lines in order, unchanged lines included, comments stripped."""
-        return _code_lines((t for i, (k, t) in enumerate(self.body) if k in (" ", side) and i not in self.prose), self.python)
+        """Removed lines that are code (see code_view)."""
+        return [code for i, code in self.code_view("-") if self.body[i][0] == "-"]
 
 
 @dataclass
@@ -176,13 +195,16 @@ def parse_diff(text):
 TRIPLE_QUOTE_RE = re.compile(r'"""|\'\'\'')
 
 
-# A line that reads as code: a keyword start, an assignment or comparison, a
-# method call, or a line that ends in punctuation code ends with.
-CODE_SHAPE_RE = re.compile(
+# A line that is surely code: a keyword start, an assignment or comparison, or a method call.
+STRONG_CODE_RE = re.compile(
     r"^(def|class|async|await|return|if|elif|else|for|while|try|except|finally|with|import|from|raise|yield"
     r"|assert|del|pass|break|continue|global|nonlocal|lambda|@)\b"
-    r"|\s=\s|\s[=!]=\s|\w\.\w+\(|[:,(\[{})\];]$"
+    r"|\s=\s|\s[=!]=\s|\w\.\w+\("
 )
+
+
+# A line that reads as code: surely code, or ending in punctuation code ends with.
+CODE_SHAPE_RE = re.compile(STRONG_CODE_RE.pattern + r"|[:,(\[{})\];]$")
 
 
 PROSE_WORDS_RE = re.compile(r"[A-Za-z][a-z']+")
@@ -223,10 +245,9 @@ def _starts_inside_string(body, side):
     Example: a side whose first quoted line is a triple quote followed by
     "Read the items." starts outside a string.
     """
+    lines = [text for kind, text in body if kind in (" ", side) and text.strip()]
     prev = None
-    for kind, text in body:
-        if kind not in (" ", side) or not text.strip():
-            continue
+    for n, text in enumerate(lines):
         m = TRIPLE_QUOTE_RE.search(text)
         if m:
             if prev is not None:
@@ -235,15 +256,38 @@ def _starts_inside_string(body, side):
                     return False
                 if _looks_like_prose(p):
                     return True
-            before = re.sub(r"^\s*[rRbBuUfF]?$", "", text[: m.start()]).strip()
-            after = text[m.end():].strip()
+            before, after = _around_quote(text, m)
             closes = re.fullmatch(r"[)\]},;]*", after) is not None
             if re.search(r"([:(,=\[]|\breturn)$", before) or (not before and not closes):
                 return False
             if (before or after) and closes and len(TRIPLE_QUOTE_RE.findall(text)) == 1:
                 return True
+            if not before and not after:
+                return _bare_quote_closes(lines[n + 1:])
             return None
         prev = text
+    return None
+
+
+def _around_quote(text, m):
+    """The text before a triple quote (a string prefix such as r or f left out) and after it."""
+    return re.sub(r"^\s*[rRbBuUfF]?$", "", text[: m.start()]).strip(), text[m.end():].strip()
+
+
+def _bare_quote_closes(rest):
+    """For a line that is only a triple quote: whether it closes a string,
+    judged by the next triple quote on the same side. A def or class line in
+    between, or a next quote that plainly opens a string (x = followed by a
+    triple quote), means this one closed a string. Otherwise the next quote
+    closes what this one opened. None when no other quote is in sight.
+    """
+    for text in rest:
+        if re.match(r"\s*(async\s+)?(def|class)\b", text):
+            return True
+        m = TRIPLE_QUOTE_RE.search(text)
+        if m:
+            before, _ = _around_quote(text, m)
+            return bool(re.search(r"([:(,=\[]|\breturn)$", before))
     return None
 
 
@@ -258,8 +302,8 @@ def _prose_lines(body):
     reading that puts fewer prose-looking lines in code, and fewer
     code-looking lines in prose, wins. A tie reads it as starting outside.
     With no triple quote on the side at all, it is read as inside a string
-    only when none of its lines looks like code: misreading code as prose
-    would hide it.
+    only when none of its lines is surely code (STRONG_CODE_RE): misreading
+    code as prose would hide it.
     When the line before the first triple quote settles it (a def line or an
     open bracket before an opening quote; prose before a closing one), that
     wins instead: docstrings often hold code samples, which the count would
@@ -278,7 +322,7 @@ def _prose_lines(body):
         for inside in (False, True):
             marked = _prose_for_side(body, side, inside)
             if inside and not quoted and any(
-                i in marked and CODE_SHAPE_RE.search(t.strip()) for i, (k, t) in enumerate(body) if k in (" ", side)
+                i in marked and STRONG_CODE_RE.search(t.strip()) for i, (k, t) in enumerate(body) if k in (" ", side)
             ):
                 # No quote in sight: the side is docstring text only if no line of it looks like code.
                 continue
@@ -377,14 +421,21 @@ def _is_import_line(line):
     return any(pat.match(s) for pat in IMPORT_LINE_RES)
 
 
-def _strip_inline_comment(line, python=False):
-    """The line without comments that start outside a string.
+def _strip_comments(line, python=False, in_block=False):
+    """The line without its comments, and whether a /* block is still open at its end.
 
-    In Python that is a # comment; // is floor division there. Elsewhere it
-    is a /* ... */ block, and a trailing // or whitespace-# comment.
+    In Python a comment is # to the end of the line; // is floor division.
+    Elsewhere it is a /* ... */ block, which may have opened on an earlier
+    line (in_block), and a trailing // or whitespace-# comment. Comment
+    markers inside strings are text.
 
-    Example: "retry(req); // Bearer tokens expire" -> "retry(req); ".
+    Example: "retry(req); /* why" -> ("retry(req); ", True).
     """
+    if in_block:
+        end = line.find("*/")
+        if end < 0:
+            return "", True
+        line = " " * (end + 2) + line[end + 2:]
     quote = None
     i = 0
     while i < len(line):
@@ -398,28 +449,35 @@ def _strip_inline_comment(line, python=False):
             quote = c
         elif python:
             if c == "#":
-                return line[:i]
+                return line[:i], False
         elif line.startswith("/*", i):
             end = line.find("*/", i + 2)
             if end < 0:
-                return line[:i]
+                return line[:i], True
             line = line[:i] + " " + line[end + 2:]
             continue
         elif line.startswith("//", i) or (c == "#" and (i == 0 or line[i - 1].isspace())):
-            return line[:i]
+            return line[:i], False
         i += 1
-    return line
+    return line, False
 
 
-def _code_lines(lines, python=False):
-    """Lines that are code: comments stripped, then blank and comment lines left out."""
+def _code_lines(numbered, python=False):
+    """(index, line) pairs that are code, comments stripped (see _strip_comments).
+    Blank lines and plain comment lines are left out; a comment a tool acts on
+    (eslint-disable, noqa) is kept as it is."""
     out = []
-    for l in lines:
-        if not l.strip() or _is_plain_comment_line(l):
+    in_block = False
+    for i, l in numbered:
+        if not in_block and _is_comment_line(l) and not l.strip().startswith("/*"):
+            if not _is_plain_comment_line(l):
+                out.append((i, l.strip()))
             continue
-        code = _strip_inline_comment(l, python).strip() if not _is_comment_line(l) else l.strip()
-        if code:
-            out.append(code)
+        code, in_block = _strip_comments(l, python, in_block)
+        if not code.strip() and not in_block and _is_comment_line(l) and not _is_plain_comment_line(l):
+            out.append((i, l.strip()))
+        elif code.strip():
+            out.append((i, code.strip()))
     return out
 
 
@@ -517,17 +575,25 @@ def _identifiers(lines):
 ONE_WORD_STRING_RE = re.compile(r"^[\w$.:/-]+$")
 
 
-def _line_names(line):
-    """The names a code line uses: its identifiers, and the text of any string
-    literal that is a single word or key. Prose in a string is left out.
+# Where the code uses a string as a key: headers["k"], {"k": v}, or the first
+# argument of a lookup such as get("k"), set("k", v), setHeader("k", v).
+KEY_BEFORE_RE = re.compile(r"\[\s*$|(?:^|[^\w$])(\w*(?:get|set|has|delete|remove|append|header|headers|cookie|cookies)\w*)\s*\(\s*$", re.I)
+KEY_AFTER_RE = re.compile(r"^\s*(?:\]|:(?!:))")
 
-    Example: headers["Authorization"] = log("token expired") ->
-    headers, Authorization, log.
+
+def _line_names(line):
+    """The names a code line uses: its identifiers, and the text of a string
+    the code uses as a key (a subscript, a mapping key, or the first argument
+    of a get, set or header call) when it is one word. Ignores every other
+    string, so log("login") and log("token expired") give only log.
+
+    Example: headers["Authorization"] = log("login") -> headers, Authorization, log.
     """
     names = []
     for m in STRING_RE.finditer(line):
         text = m.group(0)[1:-1].strip()
-        if ONE_WORD_STRING_RE.match(text):
+        keyed = KEY_BEFORE_RE.search(line[: m.start()]) or KEY_AFTER_RE.match(line[m.end():])
+        if keyed and ONE_WORD_STRING_RE.match(text):
             names.extend(ANY_IDENT_RE.findall(text))
     names.extend(ANY_IDENT_RE.findall(STRING_RE.sub('""', line)))
     return names
@@ -855,25 +921,28 @@ def detect_boundary(hunk, path, rules):
     request_limits, access_rules and transport in rules.json that matches.
 
     Each is a vocabulary matched against the names on changed code lines
-    (identifiers, and one-word strings). Request limits and access rules also
-    need the line to decide something: a condition, comparison, return, raise
-    or throw, or a number assigned to the limit. So passing a setting along
-    is not a Stop. Ignores comments, docstrings, imports, prose in strings
-    (log("socket closed")), and tests, docs and examples. The names that
-    matched are kept in the signal.
+    (see _line_names), on a line that does something. Request limits and
+    access rules need the line to decide something: a condition, comparison,
+    return, raise or throw, or a number assigned to the limit. Transport
+    needs a call or a construction: opening, binding or connecting. So
+    passing a setting along, or a field's type, is not a Stop. Ignores
+    comments, docstrings, imports, strings that are not keys
+    (log("socket")), and tests, docs and examples. The names that matched
+    are kept in the signal.
 
     Example: "+    if len(body) > max_body_size:" -> Stop, request_limits.
     """
     if not _is_product_code(path):
         return None
-    decision = re.compile(rules["sections"]["limits_and_protections"]["decision_pattern"])
+    section = rules["sections"]["limits_and_protections"]
+    needs = {"decision": re.compile(section["decision_pattern"]), "call": re.compile(section["call_pattern"])}
     lines = [l for l in hunk.added_code + hunk.removed_code if not _is_import_line(l)]
     for rule_name in BOUNDARY_RULES:
         r = rule(rules, rule_name)
         unless = set(r.get("unless_words", []))
         names = []
         for line in lines:
-            if r["needs_decision"] and not decision.search(STRING_RE.sub('""', line)):
+            if not needs[r["needs"]].search(STRING_RE.sub('""', line)):
                 continue
             for ident in _line_names(line):
                 words = _name_words(ident)
@@ -902,18 +971,31 @@ BRACKET_DEPTH = {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}
 MAX_STATEMENT_LINES = 20
 
 
+def _collapse_outside_strings(text):
+    """Whitespace collapsed to single spaces, except inside string literals."""
+    parts, last = [], 0
+    for m in STRING_RE.finditer(text):
+        parts += [" ".join(text[last:m.start()].split()), m.group(0)]
+        last = m.end()
+    parts.append(" ".join(text[last:].split()))
+    return " ".join(p for p in parts if p)
+
+
 def _assertion_statements(lines, pattern):
-    """The assertion statements in code lines, each joined into one line with
-    its whitespace collapsed. A statement starts on a line the pattern
-    matches and runs on while a bracket is open, or while the next line goes
-    on with a method call (.toBe(...)).
+    """The assertion statements in code lines, each joined into one line.
+
+    A statement starts on a line where the pattern matches outside string
+    literals, and runs on while a bracket is open, or while the next line
+    goes on with a method call (.toBe(...)). Whitespace is collapsed outside
+    literals only, so a changed space inside an expected string is a change.
 
     Example: ["expect(total)", "  .toBe(80);", "render();"] -> ["expect(total) .toBe(80);"].
+    log.info("expect(x)") is not an assertion.
     """
     statements = []
     k = 0
     while k < len(lines):
-        if not re.search(pattern, lines[k]):
+        if not re.search(pattern, STRING_RE.sub('""', lines[k])):
             k += 1
             continue
         parts, depth = [], 0
@@ -923,7 +1005,7 @@ def _assertion_statements(lines, pattern):
             k += 1
             if depth <= 0 and not (k < len(lines) and lines[k].startswith(".")):
                 break
-        statements.append(" ".join(" ".join(parts).split()))
+        statements.append(_collapse_outside_strings(" ".join(parts)))
     return statements
 
 
@@ -1300,19 +1382,21 @@ def detect_pure_rename(file_diff):
 GENERATED_RULES = frozenset({"lockfile", "generated"})
 
 
-def detect_generated_marker(hunk, rules):
-    """Skim a file that says, in a comment in its first lines, that it was
-    generated: the generated rule's marker in rules.json. Ignores the marker
-    in code, and further down the file.
+def detect_generated_marker(file_diff, rules):
+    """Skim every hunk of a file that says, in a comment in its first lines,
+    that it was generated: the generated rule's marker in rules.json. Read
+    once per file, from whichever hunk shows the top of the file. Ignores
+    the marker in code, and further down the file.
 
     Example: "// Code generated by protoc-gen-go. DO NOT EDIT." on line 1.
     """
     r = rule(rules, "generated")
-    if hunk.start_line > 5:
-        return None
-    head = [t for k, t in hunk.body[:8] if k != "-"]
-    if any(_is_comment_line(t) and re.search(r["marker"], t) for t in head):
-        return Signal(r["pile"], r["reason"], r["name"])
+    for hunk in file_diff.hunks:
+        if hunk.start_line > 5:
+            continue
+        head = [t for k, t in hunk.body[:8] if k != "-"]
+        if any(_is_comment_line(t) and re.search(r["marker"], t) for t in head):
+            return Signal(r["pile"], r["reason"], r["name"])
     return None
 
 
@@ -1359,7 +1443,7 @@ def classify_hunk(file_diff, hunk, rules):
     new_fn = detect_new_function(hunk)
     if new_fn:
         signals.append(new_fn)
-    path_signal = classify_file_path(path, rules) or detect_generated_marker(hunk, rules)
+    path_signal = classify_file_path(path, rules) or detect_generated_marker(file_diff, rules)
     if path_signal:
         signals.append(path_signal)
     if path_signal and path_signal.rule in GENERATED_RULES:
@@ -1402,7 +1486,10 @@ def triage(diff_text, rules):
             )
             continue
         if f.is_binary and not f.hunks:
-            binary_signal = Signal("look", "Binary file changed; contents cannot be inspected as text.", "binary_file")
+            binary_signal = classify_file_path(f.path, rules)
+            if not binary_signal or binary_signal.rule not in GENERATED_RULES:
+                # A binary lockfile (bun.lockb) is still a lockfile.
+                binary_signal = Signal("look", "Binary file changed; contents cannot be inspected as text.", "binary_file")
             results.append(
                 {
                     "file": f.path,

@@ -1,5 +1,5 @@
 {
-  "_comment": "focused-read's rules, in the same sections and order as focused_read.py. Every rule has a name and a one-line why. A rule that gives one result has a pile and a reason; one that gives several lists them under outcomes, each named as it appears in a report's rule field. A rule with path matches the file's path, and one with content matches the hunk's changed lines; the detector in that rule's section of focused_read.py reads the rest. When several path rules match one file, the first in precedence wins; content rules report in precedence order. Words and pairs match the words of a name split on camelCase, snake_case and kebab-case, so accessToken is access + token.",
+  "_comment": "focused-read's rules, in the same sections and order as focused_read.py. Every rule has a name and a one-line why. A rule that gives one result has a pile and a reason; one that gives several lists them under outcomes, each named as it appears in a report's rule field. A rule with path matches the file's path, and one with content matches the hunk's changed lines; the detector in that rule's section of focused_read.py reads the rest. Precedence orders only the path and content rules: when several path rules match one file the first wins, and content rules report in that order. Across everything that fires on a hunk, the highest pile wins; on a tie, the first in focused_read.py's classify_hunk order (detectors, then content rules, then tests, new functions, path rules). Words and pairs match the words of a name split on camelCase, snake_case and kebab-case, so accessToken is access + token.",
   "precedence": [
     "secrets_file",
     "deploy_config",
@@ -118,13 +118,14 @@
   "limits_and_protections": {
     "about": "Code that decides a security boundary: how much a caller may send, what a sandboxed or less trusted caller may reach, and how processes and hosts talk to each other. Product code only. Timeouts are left out: a timeout change is too often unrelated to security to stop on.",
     "decision_pattern": "(^|[^\\w$.])(if|elif|while|unless|when|match|case|assert|raise|throw|return)\\b|&&|\\|\\||\\s\\?\\s|[!=]==?|\\s[<>]=?\\s|\\.(some|every|includes|has|contains|startsWith|endsWith)\\(|\\bnot\\s|\\bis\\s|\\bin\\s|[:=]\\s*-?\\d",
+    "call_pattern": "[\\w$>)\\]]\\s*(::\\s*\\w+\\s*)?\\(|\\bnew\\s+\\w",
     "rules": [
       {
         "name": "request_limits",
         "pile": "stop",
         "reason": "Request limits.",
         "why": "A limit on request size, rate or connections is what keeps one caller from exhausting a server.",
-        "needs_decision": true,
+        "needs": "decision",
         "words": ["quota", "throttle", "throttling", "ratelimit", "ratelimiter"],
         "pairs": [
           [
@@ -138,7 +139,7 @@
         "pile": "stop",
         "reason": "Sandbox or access rules.",
         "why": "Sandbox, permission and allow/deny rules decide what code or a caller may reach.",
-        "needs_decision": true,
+        "needs": "decision",
         "words": [
           "permission", "permissions", "allowlist", "denylist", "blocklist", "whitelist", "blacklist", "acl",
           "acls", "privilege", "privileges", "chroot", "seccomp", "csp", "cors"
@@ -165,7 +166,7 @@
         "pile": "stop",
         "reason": "Process or network transport.",
         "why": "Changing how processes or hosts connect changes who can reach them and what can be read on the way.",
-        "needs_decision": false,
+        "needs": "call",
         "words": ["tcp", "udp", "socket", "sockets", "loopback", "ipc", "tls", "ssl", "mtls"],
         "pairs": [],
         "unless_words": ["web", "websocket", "websockets"]

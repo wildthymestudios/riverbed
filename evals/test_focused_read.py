@@ -1647,6 +1647,11 @@ def test_drop_column_reads_code_not_comments_or_docstrings():
     assert "drop_column" not in {r for _, r in _signals(diff)}
     diff = _one_hunk("app/models.py", ["+    run('ALTER TABLE orders DROP COLUMN legacy_sku')"])
     assert ("stop", "drop_column") in _signals(diff)
+    # The keywords alone, as in a list of patterns, are not a statement.
+    diff = _one_hunk("app/scan.py", ['+TRIGGERS = "drop column|removefield|remove_column|removecolumn"'])
+    assert "drop_column" not in {r for _, r in _signals(diff)}
+    diff = _one_hunk("db/migrate/2_drop.rb", ["+    remove_column :orders, :legacy_sku"])
+    assert ("stop", "drop_column") in _signals(diff)
 
 
 def test_content_rules_read_code_not_comments():
@@ -1692,7 +1697,8 @@ def test_no_unlabelled_token_shaped_strings_in_repo():
         elif name.endswith(".py"):
             # In code, the label sits on the line or the line above. (An eval case's
             # change.diff keeps it in expected.json, so the detector reads a bare key.)
-            lines = (REPO_ROOT / name).read_text().splitlines()
+            staged = subprocess.run(["git", "show", f":{name}"], cwd=str(REPO_ROOT), stdout=subprocess.PIPE, check=True)
+            lines = staged.stdout.decode("utf-8", errors="replace").splitlines()
             n = int(line) - 1
             if not any(FAKE_LABEL in l for l in lines[max(n - 1, 0):n + 1]):
                 unlabelled.append(f"{name}:{line}")

@@ -877,7 +877,9 @@ def detect_sign_in(hunk, path, rules):
 # ============================================================================
 
 
-DROP_COLUMN_TRIGGER_RE = re.compile(r"(?i)drop\s+column|removefield|remove_column|removecolumn")
+# The statement itself, not just its keyword: DROP COLUMN followed by a name,
+# or a call to removeField, remove_column or removeColumn.
+DROP_COLUMN_TRIGGER_RE = re.compile(r"(?i)drop\s+column\s+[`\"\[]?\w|removefield\s*\(|remove_column[\s(]|removecolumn\s*\(")
 
 
 DROP_COLUMN_NAME_RES = [

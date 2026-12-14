@@ -12,6 +12,8 @@
 
 # riverbed
 
+[![tests](https://github.com/wildthymestudios/riverbed/actions/workflows/tests.yml/badge.svg)](https://github.com/wildthymestudios/riverbed/actions/workflows/tests.yml)
+
 Agent skills for owning the work your agents do.
 
 Agents now produce more than one person can comfortably take in: pull
@@ -105,3 +107,5 @@ Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE). Contribu
 ## More
 
 How it works and why: [docs/about.md](docs/about.md)
+
+What changed in each release: [CHANGELOG.md](CHANGELOG.md)

@@ -4,7 +4,7 @@
     "name": "Wild Thyme Studios",
     "url": "https://wildthymestudios.com"
   },
-  "description": "Wild Thyme Studios plugins for owning the code your agents write.",
+  "description": "Wild Thyme Studios plugins for owning the work your agents do.",
   "plugins": [
     {
       "name": "riverbed",

@@ -15,3 +15,21 @@
 ### Strengths
 
 - Task text still appears in the report header, and the shared row builder removes task-match annotations across text, HTML, and JSON without changing pile ordering.
+
+## Review round 2
+
+### Required
+
+- [Bug] `skills/focused-read/focused_read.py:1039`: The `new file` label depends on a function name surviving the sign-in filter. A new `src/users.ts` containing only `loginUser()` renders as `sign-in code — lines 1-3`, omitting the requested `new file` label. Base the label for added Stop files on file status and add a regression test for a new file containing only sign-in definitions.
+
+### Notes
+
+- None.
+
+### Declined to judge
+
+- None.
+
+### Strengths
+
+- The revised tests cover sign-in name suppression in modified files and verify that the short PR #47 fixture rows render on one line. All 85 evals passed locally on Python 3.10, and the worker reported 85 passing on Python 3.8.20.

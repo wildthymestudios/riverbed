@@ -1153,3 +1153,8 @@ def test_pr47_short_rows_render_on_one_line():
     ):
         line = next(l for l in out.splitlines() if f" {path} " in l)
         assert line.rstrip().endswith(reason), line
+
+
+def test_new_file_with_only_sign_in_definitions_says_new_file():
+    diff = _file("src/users.ts", _hunk_at(1, ["+export function loginUser(u) {", "+  return u;", "+}"]), new=True)
+    assert _row(diff) == "sign-in code; new file — lines 1-5"

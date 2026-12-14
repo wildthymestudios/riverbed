@@ -1,0 +1,5 @@
+{
+  "expected_overall_pile": "stop",
+  "expected_rule": "secret_value",
+  "notes": "A GitHub token (ghp_ prefix, full length) hard-coded in code. No credential-named variable, so only the known-prefix check catches it."
+}

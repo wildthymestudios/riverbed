@@ -1,0 +1,1 @@
+Point the shipping client at the new rates endpoint.

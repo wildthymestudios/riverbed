@@ -1,0 +1,13 @@
+diff --git a/src/github/sync.ts b/src/github/sync.ts
+index 5555555..6666666 100644
+--- a/src/github/sync.ts
++++ b/src/github/sync.ts
+@@ -20,6 +20,9 @@ export async function syncIssues(repo: string) {
+   const url = `https://api.github.com/repos/${repo}/issues`;
+-  const res = await fetch(url);
++  const res = await fetch(url, {
++    headers: { Authorization: "Bearer ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7" },
++  });
+   if (!res.ok) throw new Error(`GitHub returned ${res.status}`);
+   return res.json();
+ }

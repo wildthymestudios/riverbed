@@ -941,3 +941,220 @@ def test_data_file_gets_no_description():
     item = triage_diff(diff)[0]
     assert "starts using" not in item["reason"]
     assert _row(diff) == "new file — lines 1-5"
+
+
+# --- credentials, authentication and the task (0.8.0) ---------------------------------
+
+
+def _signals(diff_text):
+    return [(s["pile"], s["rule"]) for item in triage_diff(diff_text) for s in item["signals"]]
+
+
+def _items_by_file(diff_text, task=None):
+    obj = focused_read.to_json_obj(triage_diff(diff_text), task)
+    by_file = {}
+    for item in obj["items"]:
+        by_file.setdefault(item["file"], []).append(item)
+    return obj, by_file
+
+
+def test_pr47_sign_in_files_stop_for_sign_in():
+    diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
+    _, by_file = _items_by_file(diff_text)
+    for path in ("lib/ai-check/anthropic-client.ts", "lib/ai-check/anthropic-session.ts"):
+        assert all(i["pile"] == "stop" for i in by_file[path]), by_file[path]
+        assert all(i["reason"].startswith("Sign-in ") for i in by_file[path]), by_file[path]
+
+
+def test_pr47_identity_token_pass_through_is_not_a_credential():
+    diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
+    _, by_file = _items_by_file(diff_text)
+    for path in ("app/api/ai-check/route.ts", "lib/ai-check/output-judge.ts"):
+        for item in by_file[path]:
+            assert item["pile"] != "stop", item
+            assert "secret_value" not in {s["rule"] for s in item["signals"]}, item
+
+
+def test_pr47_fake_test_values_are_look():
+    diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
+    _, by_file = _items_by_file(diff_text)
+    (item,) = by_file["lib/ai-check/anthropic-client.test.ts"]
+    assert item["pile"] == "look"
+    assert item["rule"] == "test_secret_value"
+    assert item["reason"] == "Test credential values."
+
+
+def test_function_call_or_identifier_is_never_a_credential():
+    for line in (
+        "+  const identityToken = vercelIdentityForRequest();",
+        "+  token: AccessToken | null;",
+        "+  const apiKey = process.env.ANTHROPIC_API_KEY;",
+        "+  password = settings.DB_PASSWORD",
+    ):
+        assert ("stop", "secret_value") not in _signals(_one_hunk("src/a.ts", [line])), line
+
+
+def test_unquoted_value_counts_only_in_config_files():
+    line = "+api_key: 7Gq2Lm9vRt4Wz8Np1Xc6Hb3Js5Kd0Fy"
+    assert ("stop", "secret_value") in _signals(_one_hunk("config/app.yml", [line]))
+    assert ("stop", "secret_value") in _signals(_one_hunk("deploy/env.sh", ["+export API_TOKEN=7Gq2Lm9vRt4Wz8Np1Xc6"]))
+    assert ("stop", "secret_value") not in _signals(_one_hunk("src/a.py", ["+api_key = 7Gq2Lm9vRt4Wz8Np1Xc6Hb3"]))
+
+
+def test_reference_in_config_file_is_not_a_credential():
+    for line in ("+password: ${DB_PASSWORD}", "+api_key: {{ .Values.apiKey }}", "+token: <your-token-here>"):
+        sigs = _signals(_one_hunk("config/app.yaml", [line]))
+        assert ("stop", "secret_value") not in sigs, line
+
+
+def test_known_prefix_stops_quoted_or_not():
+    key = "sk-ant-api03-" + "R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7Lq4Mn8Vb6Ch1Zk3Wr9Dt5"
+    assert ("stop", "secret_value") in _signals(_one_hunk("src/a.ts", [f'+const client = new Anthropic({{ apiKey: "{key}" }});']))
+    assert ("stop", "secret_value") in _signals(_one_hunk("src/a.py", [f"+# old key {key}"]))
+    assert ("stop", "secret_value") in _signals(_one_hunk("src/a.go", ['+var k = "AKIAJ7QX2LM9VRT4WZ8N"']))
+    assert ("stop", "secret_value") in _signals(_one_hunk("keys/id.txt", ["+-----BEGIN OPENSSH PRIVATE KEY-----"]))
+
+
+def test_short_or_marked_prefix_values_are_test_values():
+    for line in (
+        '+  ANTHROPIC_API_KEY: "sk-ant-x",',
+        '+const k = "ghp_abc123";',
+        '+const k = "AKIAIOSFODNN7EXAMPLE";',
+        '+  password: "dummy-password-123",',
+        "+  res.end(JSON.stringify({ access_token: `sk-ant-oat01-minted-${n}` }));",
+    ):
+        sigs = _signals(_one_hunk("src/a.ts", [line]))
+        assert ("stop", "secret_value") not in sigs, line
+        assert ("look", "test_secret_value") in sigs, line
+
+
+def test_generic_sk_dash_words_are_ignored():
+    sigs = _signals(_one_hunk("src/a.py", ["+# pip install sk-learn for the risk-free path"]))
+    assert not any(rule in ("secret_value", "test_secret_value") for _, rule in sigs)
+
+
+def test_auth_words_match_anywhere_in_the_file_name():
+    for path in (
+        "lib/anthropic-session.ts", "src/userSession.ts", "src/vercel_identity.py", "src/OAuthProvider.ts", "src/auth.py",
+        "src/reauth.ts", "app/Session.tsx", "src/LoginForm.jsx",
+    ):
+        items = triage_diff(_one_hunk(path, ["-x = 1", "+x = 2"]))
+        assert items[0]["pile"] == "stop" and items[0]["rule"] == "auth_module", path
+    # Directory names are not file names.
+    for path in ("src/cart.ts", "src/sessions/readme_parser.ts", "src/auth/helpers.ts"):
+        items = triage_diff(_one_hunk(path, ["-x = 1", "+x = 2"]))
+        assert items[0]["rule"] != "auth_module", path
+
+
+def test_auth_content_words_raise_to_look_never_stop():
+    for line in ('+  headers: { Authorization: `Bearer ${token}` },', "+const provider = oidcFederationProvider(opts);"):
+        items = triage_diff(_one_hunk("src/fetcher.ts", [line]))
+        assert items[0]["pile"] == "look", line
+        assert items[0]["rule"] == "auth_content", line
+        assert items[0]["reason"] == "Touches sign-in."
+    # Not on imports, docs or lockfiles.
+    assert triage_diff(_one_hunk("src/a.ts", ['+import { getVercelOidcToken } from "@vercel/oidc";']))[0]["pile"] == "skim"
+    assert triage_diff(_one_hunk("docs/oidc.md", ["+Uses a Bearer token."]))[0]["pile"] == "skim"
+    assert triage_diff(_one_hunk("pnpm-lock.yaml", ["+  '@vercel/oidc': 3.0.0"]))[0]["pile"] == "skim"
+
+
+def test_auth_helper_in_a_test_file_is_not_auth_code():
+    diff = _one_hunk("src/checkout.test.ts", ["+function loginAs(user) {", "+  return user;", "+}"])
+    assert "auth_definition" not in {rule for _, rule in _signals(diff)}
+    diff = _one_hunk("src/checkout.ts", ["+export function loginAs(user) {", "+  return user;", "+}"])
+    assert ("stop", "auth_definition") in _signals(diff)
+
+
+def test_shell_command_substitution_is_not_a_credential():
+    assert ("stop", "secret_value") not in _signals(_one_hunk("deploy/run.sh", ["+password=$(loadPassword)"]))
+    assert ("stop", "secret_value") in _signals(_one_hunk("deploy/run.sh", ["+password=hunter2hunter2"]))
+
+
+def test_quoted_value_with_spaces_or_escaped_quotes_is_a_credential():
+    assert ("stop", "secret_value") in _signals(_one_hunk("src/a.py", ['+password = "correct horse battery staple"']))
+    assert ("stop", "secret_value") in _signals(_one_hunk("src/a.py", ['+password = "abc\\"defghijk"']))
+
+
+def test_auth_content_ignores_comments_and_data_files():
+    assert triage_diff(_one_hunk("src/a.ts", ["+  retry(req); // Bearer tokens expire"]))[0]["rule"] != "auth_content"
+    assert triage_diff(_one_hunk("etc/app.conf", ["+service = oidc"]))[0]["rule"] != "auth_content"
+    item = triage_diff(_one_hunk("src/a.ts", ['+  const h = { authorization: "Bearer " + t }; // set header']))[0]
+    assert item["rule"] == "auth_content"
+
+
+def test_auth_definition_needs_code_and_a_real_declaration():
+    assert "auth_definition" not in {r for _, r in _signals(_one_hunk("docs/auth-guide.md", ["+function resolveAuth() {"]))}
+    assert "auth_definition" not in {r for _, r in _signals(_one_hunk("src/a.ts", ["+const auth = (existingAuth);"]))}
+    for line in (
+        "+export const getSession = async (req) => {",
+        "+const checkLogin = function () {",
+        "+def authenticate(user):",
+        "+export class AuthUnavailableError extends Error {",
+        "+class SessionStore:",
+    ):
+        assert ("stop", "auth_definition") in _signals(_one_hunk("src/a.ts", [line])), line
+
+
+def test_shell_backticks_are_command_substitution():
+    assert ("stop", "secret_value") not in _signals(_one_hunk("deploy/run.sh", ["+password=`loadPassword`"]))
+    key = "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"
+    assert ("stop", "secret_value") in _signals(_one_hunk("deploy/run.sh", [f"+token=`echo {key}`"]))
+
+
+def test_literal_must_be_the_whole_value():
+    for line in ('+const token = "abcdefghij".trim();', '+const token = "abcdefghij" + suffix;'):
+        assert ("stop", "secret_value") not in _signals(_one_hunk("src/a.ts", [line])), line
+    for line in ('+const token = "abcdefghij";', '+  token: "abcdefghij", // old', '+f(token="abcdefghij")'):
+        assert ("stop", "secret_value") in _signals(_one_hunk("src/a.ts", [line])), line
+
+
+def test_block_comment_is_not_auth_content():
+    assert triage_diff(_one_hunk("src/a.ts", ["+  retry(req); /* Bearer tokens expire */"]))[0]["rule"] != "auth_content"
+    item = triage_diff(_one_hunk("src/a.ts", ['+  const h = "Bearer " + t; /* header */']))[0]
+    assert item["rule"] == "auth_content"
+
+
+def test_pr47_read_list_has_one_short_reason_per_row():
+    diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
+    rows = focused_read.build_rows(triage_diff(diff_text))
+    assert [(r["pile"], r["location"], " ".join(r["reason_lines"])) for r in rows] == [
+        ("stop", "lib/ai-check/anthropic-client.ts", "sign-in code; new file — lines 1-91"),
+        ("stop", "lib/ai-check/anthropic-session.ts", "sign-in module — lines 97, 121"),
+        ("look", "app/api/ai-check/route.ts", "POST adds identityToken, from vercelIdentityForRequest() — lines 164-171"),
+        ("look", "lib/ai-check/anthropic-client.test.ts", "test credential values — lines 1-7"),
+        ("look", "lib/ai-check/output-judge.ts", "changes createAnthropicOutputJudge — lines 479-498"),
+    ]
+
+
+def test_specific_phrase_is_dropped_when_the_row_also_says_changes_that_name():
+    diff = _file(
+        "src/a.ts",
+        _hunk_at(10, [" export function POST() {", "+  const id = readId();"]),
+        _hunk_at(30, [" export function POST() {", "-  total = a + b;", "+  total = a - b;"]),
+    )
+    assert _row(diff) == "changes POST — lines 10, 30"
+
+
+def test_sign_in_definition_names_stay_out_of_the_reason():
+    diff = _file("src/users.ts", _hunk_at(10, [" ", "+export function loginUser(u) {", "+  return u;", "+}"]))
+    assert _row(diff) == "sign-in code — lines 10-14"
+    diff = _file("src/users.ts", _hunk_at(10, [" ", "+export function loginUser(u) {", "+}", "+export function listUsers() {", "+}"]))
+    assert _row(diff) == "sign-in code; also adds listUsers() — lines 10-14"
+
+
+def test_pr47_short_rows_render_on_one_line():
+    diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
+    out = focused_read.render_text(triage_diff(diff_text), None)
+    for path, reason in (
+        ("lib/ai-check/anthropic-client.ts", "sign-in code; new file — lines 1-91"),
+        ("lib/ai-check/anthropic-session.ts", "sign-in module — lines 97, 121"),
+        ("lib/ai-check/anthropic-client.test.ts", "test credential values — lines 1-7"),
+        ("lib/ai-check/output-judge.ts", "changes createAnthropicOutputJudge — lines 479-498"),
+    ):
+        line = next(l for l in out.splitlines() if f" {path} " in l)
+        assert line.rstrip().endswith(reason), line
+
+
+def test_new_file_with_only_sign_in_definitions_says_new_file():
+    diff = _file("src/users.ts", _hunk_at(1, ["+export function loginUser(u) {", "+  return u;", "+}"]), new=True)
+    assert _row(diff) == "sign-in code; new file — lines 1-5"

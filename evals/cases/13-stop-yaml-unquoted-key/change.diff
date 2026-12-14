@@ -1,0 +1,9 @@
+diff --git a/deploy/values.yaml b/deploy/values.yaml
+index 3333333..4444444 100644
+--- a/deploy/values.yaml
++++ b/deploy/values.yaml
+@@ -12,3 +12,4 @@ shipping:
+   base_url: https://api.shiprates.io
+   timeout_seconds: 10
+   retries: 2
++  api_key: 7Gq2Lm9vRt4Wz8Np1Xc6Hb3Js5Kd0Fy

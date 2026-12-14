@@ -208,16 +208,160 @@ def classify_file_path(path, rules):
     return None
 
 
-def classify_hunk_content(hunk, rules):
+def _strip_inline_comment(line):
+    """The line without comments that start outside a string: /* ... */ blocks,
+    and a trailing // or whitespace-# comment."""
+    quote = None
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if quote:
+            if c == "\\":
+                i += 1
+            elif c == quote:
+                quote = None
+        elif c in "\"'`":
+            quote = c
+        elif line.startswith("/*", i):
+            end = line.find("*/", i + 2)
+            if end < 0:
+                return line[:i]
+            line = line[:i] + " " + line[end + 2:]
+            continue
+        elif line.startswith("//", i) or (c == "#" and (i == 0 or line[i - 1].isspace())):
+            return line[:i]
+        i += 1
+    return line
+
+
+def classify_hunk_content(hunk, rules, path=""):
     signals = []
     added_text = "\n".join(hunk.added)
     removed_text = "\n".join(hunk.removed)
     texts = {"added": added_text, "removed": removed_text, "both": added_text + "\n" + removed_text}
     for rule in rules["content_rules"]:
+        if rule.get("exclude_path") and re.search(rule["exclude_path"], path):
+            continue
         text = texts[rule.get("target", "added")]
+        if rule.get("code_only"):
+            changed = {"added": hunk.added, "removed": hunk.removed}.get(rule.get("target"), hunk.added + hunk.removed)
+            text = "\n".join(_strip_inline_comment(l) for l in _code_lines(changed) if not _is_import_line(l))
         if re.search(rule["pattern"], text, re.MULTILINE):
             signals.append(Signal(rule["pile"], rule["reason"], rule["name"]))
     return signals
+
+
+# A value that stands for another value rather than being one: ${VAR}, $VAR, {{ var }}, <your-key>, %(var)s.
+# A value that stands for another value rather than being one: ${VAR}, $VAR, $(command), {{ var }},
+# <your-key>, %(var)s.
+SECRET_REFERENCE_RE = re.compile(r"^(\$[{(]?\w|\$\(|\{\{|<|%\(|process\.env|os\.environ)")
+# The whole quoted literal, spaces and escaped quotes included.
+# The whole quoted literal, and it must be the whole value: "abc".trim() or "abc" + x is not a literal.
+SECRET_QUOTED_VALUE = (
+    r"""["']?\s*[:=]\s*(?P<quote>["'`])(?P<value>(?:\\.|(?!(?P=quote))[^\\])*)(?P=quote)"""
+    r"""(?=\s*(?:[,;)}\]]|$|#|//|/\*))"""
+)
+SHELL_FILE_RE = re.compile(r"(?i)\.(sh|bash|zsh)$|(^|/)\.env(\..+)?$|\.env$")
+SECRET_UNQUOTED_VALUE = r"""["']?\s*[:=]\s*(?P<value>[^\s"'`#,;]+)"""
+PREFIX_BOUNDARY = r"(?<![A-Za-z0-9_\-])"
+
+
+def _is_fake_value(value, cfg):
+    """A value holding a fake marker, or far shorter than a real key with its prefix."""
+    low = value.lower()
+    if any(marker in low for marker in cfg["fake_markers"]):
+        return True
+    for prefix in cfg["known_prefixes"]:
+        m = re.match(prefix["pattern"], value)
+        if m and len(m.group(0)) < prefix["real_min_length"]:
+            return True
+    return False
+
+
+def detect_secret(hunk, path, rules):
+    """Stop on a credential value that was added; Look when the value looks like a test value.
+
+    A named value (api_key = ..., "token": ...) counts only when it is a quoted
+    string literal, or unquoted in a config/data file. A function call or bare
+    identifier never counts. Known key prefixes (sk-ant-, ghp_, AKIA, ...)
+    count anywhere, quoted or not. Judged by the value alone: a value holding
+    a fake marker (test, example, ...) or far shorter than a real key of its
+    prefix is a test value.
+    """
+    cfg = rules.get("secrets")
+    if not cfg:
+        return None
+    is_config = bool(re.search(cfg["config_file_pattern"], path))
+    named = [re.compile(cfg["name_pattern"] + SECRET_QUOTED_VALUE)]
+    if is_config:
+        named.append(re.compile(cfg["name_pattern"] + SECRET_UNQUOTED_VALUE))
+    # Each found value is recorded by its prefix label, or "" when it has no known prefix.
+    real, fake = [], []
+    for line in hunk.added:
+        for pat in named:
+            for m in pat.finditer(line):
+                value = m.group("value")
+                if m.groupdict().get("quote") == "`" and SHELL_FILE_RE.search(path):
+                    continue  # `command` in a shell script is command substitution.
+                if len(value) < cfg["min_value_length"] or SECRET_REFERENCE_RE.match(value) or "${" in value:
+                    continue
+                (fake if _is_fake_value(value, cfg) else real).append("")
+        for prefix in cfg["known_prefixes"]:
+            for m in re.finditer(PREFIX_BOUNDARY + prefix["pattern"], line):
+                if _is_fake_value(m.group(0), cfg):
+                    fake.append(prefix["label"])
+                else:
+                    real.append(prefix["label"])
+    if real:
+        labels = [l for l in real if l]
+        if labels:
+            return Signal("stop", f"A credential-looking value was added ({labels[0]} key).", "secret_value")
+        return Signal("stop", "A credential-looking value was added.", "secret_value")
+    if fake:
+        return Signal("look", "Test credential values.", "test_secret_value")
+    return None
+
+
+AUTH_DEFINITION_RES = [
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\s*\*?|def)\s+(\w+)\s*[<(]"),
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(?:class|interface)\s+(\w+)\s*(?:[<({:]|extends\b|implements\b|$)"),
+    re.compile(r"^\s*(?:export\s+)?type\s+(\w+)\s*(?:<[^>]*>)?\s*="),
+    re.compile(r"^func\s+(?:\([^)]*\)\s*)?(\w+)\s*\("),
+    # const name = function ..., const name = (args) => ..., const name = arg => ...
+    re.compile(
+        r"^\s*(?:export\s+)?(?:const|let|var)\s+(\w+)\s*(?::[^=]+)?=\s*(?:async\s+)?"
+        r"(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|\w+\s*=>)"
+    ),
+]
+CODE_FILE_RE = re.compile(r"\.(py|js|jsx|mjs|cjs|ts|tsx|go|rb|java|kt|cs|php|rs|swift)$")
+
+
+def _name_words(name):
+    """Lowercase words in a camelCase, PascalCase, snake_case or kebab-case name."""
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
+    return [w.lower() for w in re.split(r"[^A-Za-z0-9]+", spaced) if w]
+
+
+def detect_auth_definition(hunk, path, rules):
+    """Stop when added code defines a function, class or type named for sign-in.
+
+    The reason does not list the names; they are in the signal's names.
+
+    Only code files count, and test files are left out: a loginAs() helper in a
+    test is not sign-in code.
+    """
+    if _is_test_path(path) or not CODE_FILE_RE.search(path):
+        return None
+    words = set(rules["special"].get("auth_words", []))
+    names = []
+    for line in hunk.added:
+        m = next((pat.match(line) for pat in AUTH_DEFINITION_RES if pat.match(line)), None)
+        if m and words.intersection(_name_words(m.group(1))) and m.group(1) not in names:
+            names.append(m.group(1))
+    if names:
+        return Signal("stop", "Sign-in code.", "auth_definition", names)
+    return None
 
 
 def detect_drop_column(hunk):
@@ -564,7 +708,11 @@ def classify_hunk(file_diff, hunk, rules):
     drop = detect_drop_column(hunk)
     if drop:
         signals.append(drop)
-    signals.extend(classify_hunk_content(hunk, rules))
+    # Before the content rules, so a test-value Look outranks a content-word Look.
+    for s in (detect_secret(hunk, file_diff.path, rules), detect_auth_definition(hunk, file_diff.path, rules)):
+        if s:
+            signals.append(s)
+    signals.extend(classify_hunk_content(hunk, rules, file_diff.path))
     for detector in (detect_removed_assertion, detect_removed_test_function, detect_new_test_function):
         s = detector(hunk, rules)
         if s:
@@ -879,10 +1027,20 @@ def _file_group_reason(file_items, file_status):
     if file_pile == "look":
         new_tests = new_tests or any(i["rule"] == "new_test_function" for i in look_items)
 
+    # A specific phrase about NAME says the same as "changes NAME" at greater
+    # length, so it is dropped when the row will also say "changes NAME".
+    specific = [ph for ph in specific if re.sub(r"'s$", "", ph.split(" ", 1)[0]) not in changed]
     phrases = list(rule_phrases) + specific
     new_names = [] if is_test else _new_function_names(file_items)
+    # "sign-in code" already covers the sign-in definitions; their names stay out of the reason.
+    sign_in_names = {n for it in file_items for sig in it.get("signals", []) if sig["rule"] == "auth_definition" for n in sig.get("names", [])}
+    defines_functions = bool(new_names)
+    new_names = [n for n in new_names if n not in sign_in_names]
     if file_status == "added":
-        if new_names:
+        if defines_functions and file_pile == "stop":
+            # The Stop reason already says what matters; the new names are in the file.
+            phrases.append("new file")
+        elif new_names:
             phrases.append("new file, new functions")
         elif not phrases and not new_tests:
             phrases.append("new file")

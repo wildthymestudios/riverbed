@@ -1,0 +1,1 @@
+Sign in to Anthropic with Vercel workload identity in production.

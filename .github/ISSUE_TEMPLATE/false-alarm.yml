@@ -1,33 +1,44 @@
+# When a new Riverbed tool ships, add it to the "Which tool?" dropdown below.
+
 name: False alarm or miss
-description: focused-read sorted a change into the wrong pile, or missed something.
+description: A Riverbed tool flagged something it shouldn't have, or missed something it should have caught.
 title: "False alarm or miss: "
 body:
-  - type: textarea
-    id: diff
+  - type: dropdown
+    id: tool
     attributes:
-      label: The diff
-      description: The diff, or a trimmed piece of it that still shows the problem. Remove anything private.
-      render: diff
+      label: Which tool?
+      options:
+        - focused-read
+        - Other / not sure
+    validations:
+      required: true
+  - type: textarea
+    id: input
+    attributes:
+      label: What you ran it on
+      description: The input, for example a diff or a trimmed piece of it that still shows the problem. Remove anything private.
+      render: text
     validations:
       required: true
   - type: textarea
     id: task
     attributes:
-      label: The task
-      description: The task the change was for, if there was one. Write "none" if there wasn't.
+      label: Task, if any
+      description: The task the change was for, if there was one.
     validations:
-      required: true
+      required: false
   - type: textarea
     id: said
     attributes:
-      label: What focused-read said
-      description: The pile it chose (Skim, Look or Stop) and the reason it gave.
+      label: What the tool said
+      description: Its output, or the part of it that was wrong.
     validations:
       required: true
   - type: textarea
     id: should-have-said
     attributes:
       label: What it should have said
-      description: The pile you expected, and why.
+      description: What you expected, and why.
     validations:
       required: true

@@ -109,24 +109,18 @@ def test_task_line_present_or_placeholder():
     assert without_task.startswith("Task: (not provided -- pass --task to include it)")
 
 
-def _first_row(items, task):
-    rows = focused_read.build_rows(items, task)
-    return " ".join(rows[0]["reason_lines"])
-
-
 def test_drop_column_reason_captures_column_name():
     diff_text = (CASES_DIR / "07-stop-migration-drop-column" / "change.diff").read_text()
     items = triage_diff(diff_text)
-    assert _first_row(items, None) == "drops column legacy_sku — lines 1-7"
-    assert _first_row(items, "drop legacy sku") == "drops column legacy_sku; relates to the task (drop) — lines 1-7"
+    out = focused_read.render_text(items, "drop legacy sku")
+    assert "drops column legacy_sku — lines 1-7" in out
 
 
 def test_new_function_reason_captures_function_name():
     diff_text = (CASES_DIR / "03-look-new-discount-function" / "change.diff").read_text()
     items = triage_diff(diff_text)
-    assert _first_row(items, "add discount helper") == (
-        "new function apply_percentage_discount() added; relates to the task (discount) — lines 15-23"
-    )
+    out = focused_read.render_text(items, "add discount helper")
+    assert "new function apply_percentage_discount() added — lines 15-23" in out
 
 
 def test_new_test_function_reason():
@@ -140,7 +134,8 @@ def test_new_test_function_reason():
         "+    assert apply_percentage_discount(100, 0) == 100\n"
     )
     items = triage_diff(diff_text)
-    assert _first_row(items, "add discount tests") == "new tests; relates to the task (discount) — lines 1-2"
+    out = focused_read.render_text(items, "add discount tests")
+    assert "new tests — lines 1-2" in out
 
 
 def test_new_file_with_new_function_phrase():
@@ -155,7 +150,8 @@ def test_new_file_with_new_function_phrase():
         "+  return x;\n"
     )
     items = triage_diff(diff_text)
-    assert _first_row(items, "add commercial lane") == "new file, new functions; relates to the task (lane) — lines 1-2"
+    out = focused_read.render_text(items, "add commercial lane")
+    assert "new file, new functions — lines 1-2" in out
 
 
 def test_dependency_and_broad_except_phrases():
@@ -962,12 +958,12 @@ def _items_by_file(diff_text, task=None):
     return obj, by_file
 
 
-def test_pr47_sign_in_files_stop_for_authentication():
+def test_pr47_sign_in_files_stop_for_sign_in():
     diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
     _, by_file = _items_by_file(diff_text)
     for path in ("lib/ai-check/anthropic-client.ts", "lib/ai-check/anthropic-session.ts"):
         assert all(i["pile"] == "stop" for i in by_file[path]), by_file[path]
-        assert all("authentication" in i["reason"].lower() for i in by_file[path]), by_file[path]
+        assert all(i["reason"].startswith("Sign-in ") for i in by_file[path]), by_file[path]
 
 
 def test_pr47_identity_token_pass_through_is_not_a_credential():
@@ -985,7 +981,7 @@ def test_pr47_fake_test_values_are_look():
     (item,) = by_file["lib/ai-check/anthropic-client.test.ts"]
     assert item["pile"] == "look"
     assert item["rule"] == "test_secret_value"
-    assert "looks like a test value" in item["reason"]
+    assert item["reason"] == "Test credential values."
 
 
 def test_function_call_or_identifier_is_never_a_credential():
@@ -1055,45 +1051,11 @@ def test_auth_content_words_raise_to_look_never_stop():
         items = triage_diff(_one_hunk("src/fetcher.ts", [line]))
         assert items[0]["pile"] == "look", line
         assert items[0]["rule"] == "auth_content", line
-        assert "authentication" in items[0]["reason"].lower()
+        assert items[0]["reason"] == "Touches sign-in."
     # Not on imports, docs or lockfiles.
     assert triage_diff(_one_hunk("src/a.ts", ['+import { getVercelOidcToken } from "@vercel/oidc";']))[0]["pile"] == "skim"
     assert triage_diff(_one_hunk("docs/oidc.md", ["+Uses a Bearer token."]))[0]["pile"] == "skim"
     assert triage_diff(_one_hunk("pnpm-lock.yaml", ["+  '@vercel/oidc': 3.0.0"]))[0]["pile"] == "skim"
-
-
-def test_task_words_drop_stopwords():
-    assert focused_read.task_words("Add a discount to the cart total, via the new API") == ["discount", "cart", "total", "api"]
-    assert focused_read.task_words(None) == []
-
-
-def test_task_adds_a_reason_but_never_moves_a_pile():
-    diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
-    items = triage_diff(diff_text)
-    without = focused_read.build_rows(items)
-    with_task = focused_read.build_rows(items, "Sign in to Anthropic with Vercel identity")
-    assert [(r["pile"], r["location"]) for r in without] == [(r["pile"], r["location"]) for r in with_task]
-    assert not any("relates to the task" in " ".join(r["reason_lines"]) for r in without)
-    route = next(r for r in with_task if r["location"] == "app/api/ai-check/route.ts")
-    assert "relates to the task (vercel)" in " ".join(route["reason_lines"])
-
-
-def test_task_is_not_matched_on_unrelated_files():
-    diff_text = (CASES_DIR / "05-stop-login-loosened" / "change.diff").read_text()
-    rows = focused_read.build_rows(triage_diff(diff_text), (CASES_DIR / "05-stop-login-loosened" / "task.txt").read_text())
-    login = next(r for r in rows if r["location"] == "src/login.py")
-    discount = next(r for r in rows if r["location"] == "src/discount.py")
-    assert "relates to the task" not in " ".join(login["reason_lines"])
-    assert "relates to the task (discount)" in " ".join(discount["reason_lines"])
-
-
-def test_json_without_task_is_unchanged_by_task_matching():
-    diff_text = (CASES_DIR / "03-look-new-discount-function" / "change.diff").read_text()
-    obj, _ = _items_by_file(diff_text)
-    assert all("task_word" not in i and "Relates to the task" not in i["reason"] for i in obj["items"])
-    obj, _ = _items_by_file(diff_text, "add discount helper")
-    assert obj["items"][0]["task_word"] == "discount"
-    assert obj["items"][0]["reason"].endswith("Relates to the task (discount).")
 
 
 def test_auth_helper_in_a_test_file_is_not_auth_code():
@@ -1133,20 +1095,6 @@ def test_auth_definition_needs_code_and_a_real_declaration():
         assert ("stop", "auth_definition") in _signals(_one_hunk("src/a.ts", [line])), line
 
 
-def test_collapsed_row_keeps_the_task_note():
-    diff_text = "".join(
-        make_file_diff(f"src/billing/{name}.ts", "  return fetchRates(region);", "  return fetchRates(region, currency);")
-        for name in ("alpha", "beta", "gamma", "delta")
-    )
-    items = triage_diff(diff_text)
-    without = focused_read.build_rows(items)
-    with_task = focused_read.build_rows(items, "Pass currency to the rates lookup")
-    assert [(r["pile"], r["location"]) for r in without] == [(r["pile"], r["location"]) for r in with_task]
-    assert with_task[0]["location"] == "src/billing/ (4 files)"
-    assert with_task[0]["reason_lines"][-1] == "Relates to the task (currency)."
-    assert "Relates to the task" not in " ".join(without[0]["reason_lines"])
-
-
 def test_shell_backticks_are_command_substitution():
     assert ("stop", "secret_value") not in _signals(_one_hunk("deploy/run.sh", ["+password=`loadPassword`"]))
     key = "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"
@@ -1166,7 +1114,22 @@ def test_block_comment_is_not_auth_content():
     assert item["rule"] == "auth_content"
 
 
-def test_task_words_ignore_comments_in_changed_code():
-    diff = _one_hunk("src/a.ts", ["-const status = 0;", "+const status = 1; // update currency"])
-    rows = focused_read.build_rows(triage_diff(diff), "Show the currency")
-    assert "relates to the task" not in " ".join(rows[0]["reason_lines"])
+def test_pr47_read_list_has_one_short_reason_per_row():
+    diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
+    rows = focused_read.build_rows(triage_diff(diff_text))
+    assert [(r["pile"], r["location"], " ".join(r["reason_lines"])) for r in rows] == [
+        ("stop", "lib/ai-check/anthropic-client.ts", "sign-in code; new file — lines 1-91"),
+        ("stop", "lib/ai-check/anthropic-session.ts", "sign-in module — lines 97, 121"),
+        ("look", "app/api/ai-check/route.ts", "POST adds identityToken, from vercelIdentityForRequest() — lines 164-171"),
+        ("look", "lib/ai-check/anthropic-client.test.ts", "test credential values — lines 1-7"),
+        ("look", "lib/ai-check/output-judge.ts", "changes createAnthropicOutputJudge — lines 479-498"),
+    ]
+
+
+def test_specific_phrase_is_dropped_when_the_row_also_says_changes_that_name():
+    diff = _file(
+        "src/a.ts",
+        _hunk_at(10, [" export function POST() {", "+  const id = readId();"]),
+        _hunk_at(30, [" export function POST() {", "-  total = a + b;", "+  total = a - b;"]),
+    )
+    assert _row(diff) == "changes POST — lines 10, 30"

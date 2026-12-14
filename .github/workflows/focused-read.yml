@@ -1,0 +1,80 @@
+# Posts focused-read's sort of each pull request as one comment, updated on every push.
+#
+# Non-blocking: this is advice for the reviewer. Do not make it a required check.
+#
+# Safe for pull requests from forks. It runs on pull_request_target, so it has a
+# token that can comment, and for that reason it never checks out or runs code
+# from the pull request. It checks out the BASE branch, fetches the pull
+# request's diff as text through the GitHub API, and runs the base branch's
+# focused_read.py on that text. The diff is only ever read as data.
+
+name: focused-read
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: focused-read-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  sort:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      PR_TITLE: ${{ github.event.pull_request.title }}
+    steps:
+      - name: Check out the base branch (never the pull request)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Fetch the pull request's diff through the API
+        id: diff
+        run: |
+          if gh api "repos/$REPO/pulls/$PR" -H "Accept: application/vnd.github.diff" > "$RUNNER_TEMP/pr.diff"; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run the base branch's focused_read.py on the diff
+        run: |
+          marker='<!-- riverbed:focused-read -->'
+          {
+            echo "$marker"
+            echo "### focused-read"
+            echo
+            if [ "${{ steps.diff.outputs.ok }}" = "true" ]; then
+              echo '```'
+              python skills/focused-read/focused_read.py --text --task "$PR_TITLE" "$RUNNER_TEMP/pr.diff" | head -c 60000
+              echo '```'
+            else
+              echo "The diff was too large to fetch through the API, so focused-read did not run."
+            fi
+            echo
+            echo "_Advice only, not a required check. Updated on each push; the pull request title is used as the task._"
+          } > "$RUNNER_TEMP/comment.md"
+
+      - name: Create or update the comment
+        run: |
+          id=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- riverbed:focused-read -->"))) | .id' | head -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null
+          else
+            gh api -X POST "repos/$REPO/issues/$PR/comments" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null
+          fi

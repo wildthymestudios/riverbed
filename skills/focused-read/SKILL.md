@@ -26,6 +26,10 @@ matters.
    if you're elsewhere. Use `--html out.html` if a shareable report is useful.
    If you don't have a one-line task description, omit `--task` — the
    script will say so rather than guess one.
+   With `--task`, a Stop or Look row whose file path or changed names share a
+   word with the task ends in `relates to the task (<word>)`. That note never
+   moves a row between piles. A row without it can still belong to the task:
+   the match is on words, so judge the outside-the-task bullets yourself.
 3. Write a `What this change does:` block and place it directly under the
    `Task:` line the script printed, above the `N files, M hunks.` line.
    This is the only part of the report you produce; everything else is the

@@ -88,8 +88,8 @@ Outside the stated task:
 3 files, 3 hunks.
 
 READ IN THIS ORDER
-  1. STOP  src/notify/client.py   assertions removed or changed; also adds send_batch() —
-                                  lines 10-16
+  1. STOP  src/notify/client.py   assertions removed or changed; also adds send_batch();
+                                  relates to the task (send) — lines 10-16
 
 SKIM: 2 hunks
   imports  1

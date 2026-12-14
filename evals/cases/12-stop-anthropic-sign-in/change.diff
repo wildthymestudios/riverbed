@@ -1,0 +1,189 @@
+diff --git a/app/api/ai-check/route.ts b/app/api/ai-check/route.ts
+index 1111111..2222222 100644
+--- a/app/api/ai-check/route.ts
++++ b/app/api/ai-check/route.ts
+@@ -163,6 +164,8 @@ export const POST = firstLookOnly(withGuards(
+     const token = existing ?? newSessionToken();
+ 
+     const methodVersion = assessmentMethodVersion(config);
++    // Read here, in the request: the research runs in after(), where the request context may be gone.
++    const identityToken = vercelIdentityForRequest();
+     let result;
+     try {
+       result = await startFirstLook(
+diff --git a/lib/ai-check/anthropic-client.ts b/lib/ai-check/anthropic-client.ts
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/lib/ai-check/anthropic-client.ts
+@@ -0,0 +1,91 @@
++/**
++ * @fileoverview The one place First Look builds an Anthropic client.
++ *
++ * Two ways to sign in, chosen from the environment on each call:
++ *
++ *   API key             ANTHROPIC_API_KEY. Local development, and the rollback
++ *                       in production: while a key is set, it is used.
++ *   Workload identity   No key, and ANTHROPIC_FEDERATION_RULE_ID plus
++ *                       ANTHROPIC_ORGANIZATION_ID set. Vercel re-issues the
++ *                       request's OIDC token for audience https://api.anthropic.com,
++ *                       and the SDK swaps it for a short-lived Anthropic token at
++ *                       /v1/oauth/token, renewing it before it expires.
++ *                       ANTHROPIC_WORKSPACE_ID and ANTHROPIC_SERVICE_ACCOUNT_ID
++ *                       are optional (see docs/anthropic-federation.md).
++ *
++ * The key wins over federation, as it does in the SDK itself, so putting a key
++ * back is the whole rollback. Each client logs which method it used, never a
++ * token or key.
++ */
++
++import "server-only";
++import Anthropic from "@anthropic-ai/sdk";
++import { oidcFederationProvider } from "@anthropic-ai/sdk/lib/credentials/oidc-federation";
++import type { AccessToken, AccessTokenProvider } from "@anthropic-ai/sdk/lib/credentials/types";
++import { exchangeVercelOidcToken, getVercelOidcToken, getVercelOidcTokenSync } from "@vercel/oidc";
++import { childLogger } from "@/lib/observability/logger";
++
++const log = childLogger("anthropic-auth");
++
++const DEFAULT_BASE_URL = "https://api.anthropic.com";
++
++export type AnthropicAuth =
++  | { method: "api_key"; apiKey: string; workspaceId: string | undefined }
++  | {
++      method: "workload_identity";
++      federationRuleId: string;
++      organizationId: string;
++      serviceAccountId: string | undefined;
++      workspaceId: string | undefined;
++    }
++  | { method: null; problem: string };
++
++function read(env: NodeJS.ProcessEnv, name: string): string | undefined {
++  const value = env[name]?.trim();
++  return value ? value : undefined;
++}
++
++/**
++ * Which sign-in the environment supports, or why there is none. Reads names
++ * and values but returns only what the client needs; nothing here is logged.
++ */
++export function resolveAnthropicAuth(env: NodeJS.ProcessEnv = process.env): AnthropicAuth {
++  const apiKey = read(env, "ANTHROPIC_API_KEY");
++  const workspaceId = read(env, "ANTHROPIC_WORKSPACE_ID");
++  if (apiKey) return { method: "api_key", apiKey, workspaceId };
++
++  const federationRuleId = read(env, "ANTHROPIC_FEDERATION_RULE_ID");
++  const organizationId = read(env, "ANTHROPIC_ORGANIZATION_ID");
++  if (federationRuleId && organizationId) {
++    return {
++      method: "workload_identity",
++      federationRuleId,
++      organizationId,
++      serviceAccountId: read(env, "ANTHROPIC_SERVICE_ACCOUNT_ID"),
++      workspaceId,
++    };
++  }
++  if (federationRuleId || organizationId) {
++    const missing = federationRuleId ? "ANTHROPIC_ORGANIZATION_ID" : "ANTHROPIC_FEDERATION_RULE_ID";
++    return {
++      method: null,
++      problem: `Workload identity is half set up: ${missing} is not set. Set it, or set ANTHROPIC_API_KEY instead`,
++    };
++  }
++  return {
++    method: null,
++    problem:
++      env.ANTHROPIC_API_KEY === undefined
++        ? "ANTHROPIC_API_KEY is not set in the server's environment, and neither is workload identity (ANTHROPIC_FEDERATION_RULE_ID and ANTHROPIC_ORGANIZATION_ID). For local development, put ANTHROPIC_API_KEY in .env.local next to package.json, then restart the dev server"
++        : // Next.js never overrides a variable the shell already has, even an empty one.
++          "ANTHROPIC_API_KEY is set but empty, and workload identity is not set up. Either .env.local has a blank ANTHROPIC_API_KEY= line, or the shell that started the server has an empty ANTHROPIC_API_KEY, which takes precedence over .env.local (run `unset ANTHROPIC_API_KEY`, then restart)",
++  };
++}
++
++/** Thrown when a client is asked for and the environment has no way to sign in. */
++export class AnthropicAuthUnavailableError extends Error {
++  constructor(problem: string) {
++    super(`No Anthropic credentials: ${problem}`);
++    this.name = "AnthropicAuthUnavailableError";
++  }
++}
+diff --git a/lib/ai-check/anthropic-session.ts b/lib/ai-check/anthropic-session.ts
+index 1111111..2222222 100644
+--- a/lib/ai-check/anthropic-session.ts
++++ b/lib/ai-check/anthropic-session.ts
+@@ -96,6 +97,8 @@ export interface AnthropicSessionOptions {
+   clientTools?: Anthropic.Tool[];
+   /** For tests. Production builds its own client from the environment. */
+   client?: Pick<Anthropic, "messages">;
++  /** Where workload identity gets its token: vercelIdentityForRequest() from the route. */
++  identityToken?: IdentityTokenSource;
+   /** Called before every request. Throwing stops the run there (the assessment's spending cap). */
+   beforeRequest?: () => void;
+   /** Called after every request, successful or not, with the usage the API reported. */
+@@ -118,19 +121,15 @@ function errorType(err: unknown): string {
+ }
+ 
+ export function createAnthropicSession(options: AnthropicSessionOptions): ResearchSession {
+-  // A personal or service account key that isn't scoped to one workspace must
+-  // name the workspace on every request. The SDK reads ANTHROPIC_WORKSPACE_ID
+-  // only for federated sign-in, so it is passed here for plain API keys.
+-  const workspaceId = process.env.ANTHROPIC_WORKSPACE_ID?.trim();
+   const client =
+     options.client ??
+-    new Anthropic({
++    createAnthropicClient({
++      purpose: "research",
+       // Each step is one or two requests; a slow one should fail rather than
+       // hold the visitor's page open. One retry covers a transient 5xx or 429.
+       timeout: 45_000,
+       maxRetries: 1,
+-      ...(workspaceId ? { defaultHeaders: { "anthropic-workspace-id": workspaceId } } : {}),
+-    });
++    }, { identityToken: options.identityToken });
+ 
+   const system = options.system ?? buildSystemPrompt(options.searchEnabled);
+   const clientTools = options.clientTools ?? CLIENT_TOOL_DEFINITIONS;
+diff --git a/lib/ai-check/output-judge.ts b/lib/ai-check/output-judge.ts
+index 1111111..2222222 100644
+--- a/lib/ai-check/output-judge.ts
++++ b/lib/ai-check/output-judge.ts
+@@ -478,16 +479,20 @@ export function requireEvidence(
+ }
+ 
+ /** The output check on the Anthropic API, configured like the input check (screen.ts). */
+-export function createAnthropicOutputJudge(options: { model: string; client?: Pick<Anthropic, "messages"> }): OutputJudge {
+-  const workspaceId = process.env.ANTHROPIC_WORKSPACE_ID?.trim();
++export function createAnthropicOutputJudge(options: {
++  model: string;
++  client?: Pick<Anthropic, "messages">;
++  /** Where workload identity gets its token: vercelIdentityForRequest() from the route. */
++  identityToken?: IdentityTokenSource;
++}): OutputJudge {
+   const client =
+     options.client ??
+-    new Anthropic({
++    createAnthropicClient({
++      purpose: "output_check",
+       timeout: OUTPUT_JUDGE_TIMEOUT_MS,
+       // No retry: a second attempt would outlast the timeout. A failure withholds.
+       maxRetries: 0,
+-      ...(workspaceId ? { defaultHeaders: { "anthropic-workspace-id": workspaceId } } : {}),
+-    });
++    }, { identityToken: options.identityToken });
+ 
+   return async ({ userText, statementIds }, signal) => {
+     let response: Anthropic.Message;
+diff --git a/lib/ai-check/anthropic-client.test.ts b/lib/ai-check/anthropic-client.test.ts
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/lib/ai-check/anthropic-client.test.ts
+@@ -0,0 +1,7 @@
++const FEDERATION = {
++  ANTHROPIC_FEDERATION_RULE_ID: "fdrl_01TEST",
++  ANTHROPIC_ORGANIZATION_ID: "00000000-0000-0000-0000-000000000000",
++};
++        res.end(JSON.stringify({ access_token: `sk-ant-oat01-minted-${exchanges.length}`, token_type: "Bearer", expires_in: 600 }));
++    expect(resolveAnthropicAuth(env({ ...FEDERATION, ANTHROPIC_API_KEY: "sk-ant-x" })).method).toBe("api_key");
++        env: env({ ANTHROPIC_API_KEY: "sk-ant-api03-test", ANTHROPIC_WORKSPACE_ID: "wrkspc_01", ...FEDERATION }),

@@ -109,18 +109,24 @@ def test_task_line_present_or_placeholder():
     assert without_task.startswith("Task: (not provided -- pass --task to include it)")
 
 
+def _first_row(items, task):
+    rows = focused_read.build_rows(items, task)
+    return " ".join(rows[0]["reason_lines"])
+
+
 def test_drop_column_reason_captures_column_name():
     diff_text = (CASES_DIR / "07-stop-migration-drop-column" / "change.diff").read_text()
     items = triage_diff(diff_text)
-    out = focused_read.render_text(items, "drop legacy sku")
-    assert "drops column legacy_sku — lines 1-7" in out
+    assert _first_row(items, None) == "drops column legacy_sku — lines 1-7"
+    assert _first_row(items, "drop legacy sku") == "drops column legacy_sku; relates to the task (drop) — lines 1-7"
 
 
 def test_new_function_reason_captures_function_name():
     diff_text = (CASES_DIR / "03-look-new-discount-function" / "change.diff").read_text()
     items = triage_diff(diff_text)
-    out = focused_read.render_text(items, "add discount helper")
-    assert "new function apply_percentage_discount() added — lines 15-23" in out
+    assert _first_row(items, "add discount helper") == (
+        "new function apply_percentage_discount() added; relates to the task (discount) — lines 15-23"
+    )
 
 
 def test_new_test_function_reason():
@@ -134,8 +140,7 @@ def test_new_test_function_reason():
         "+    assert apply_percentage_discount(100, 0) == 100\n"
     )
     items = triage_diff(diff_text)
-    out = focused_read.render_text(items, "add discount tests")
-    assert "new tests — lines 1-2" in out
+    assert _first_row(items, "add discount tests") == "new tests; relates to the task (discount) — lines 1-2"
 
 
 def test_new_file_with_new_function_phrase():
@@ -150,8 +155,7 @@ def test_new_file_with_new_function_phrase():
         "+  return x;\n"
     )
     items = triage_diff(diff_text)
-    out = focused_read.render_text(items, "add commercial lane")
-    assert "new file, new functions — lines 1-2" in out
+    assert _first_row(items, "add commercial lane") == "new file, new functions; relates to the task (lane) — lines 1-2"
 
 
 def test_dependency_and_broad_except_phrases():
@@ -941,3 +945,155 @@ def test_data_file_gets_no_description():
     item = triage_diff(diff)[0]
     assert "starts using" not in item["reason"]
     assert _row(diff) == "new file — lines 1-5"
+
+
+# --- credentials, authentication and the task (0.8.0) ---------------------------------
+
+
+def _signals(diff_text):
+    return [(s["pile"], s["rule"]) for item in triage_diff(diff_text) for s in item["signals"]]
+
+
+def _items_by_file(diff_text, task=None):
+    obj = focused_read.to_json_obj(triage_diff(diff_text), task)
+    by_file = {}
+    for item in obj["items"]:
+        by_file.setdefault(item["file"], []).append(item)
+    return obj, by_file
+
+
+def test_pr47_sign_in_files_stop_for_authentication():
+    diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
+    _, by_file = _items_by_file(diff_text)
+    for path in ("lib/ai-check/anthropic-client.ts", "lib/ai-check/anthropic-session.ts"):
+        assert all(i["pile"] == "stop" for i in by_file[path]), by_file[path]
+        assert all("authentication" in i["reason"].lower() for i in by_file[path]), by_file[path]
+
+
+def test_pr47_identity_token_pass_through_is_not_a_credential():
+    diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
+    _, by_file = _items_by_file(diff_text)
+    for path in ("app/api/ai-check/route.ts", "lib/ai-check/output-judge.ts"):
+        for item in by_file[path]:
+            assert item["pile"] != "stop", item
+            assert "secret_value" not in {s["rule"] for s in item["signals"]}, item
+
+
+def test_pr47_fake_test_values_are_look():
+    diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
+    _, by_file = _items_by_file(diff_text)
+    (item,) = by_file["lib/ai-check/anthropic-client.test.ts"]
+    assert item["pile"] == "look"
+    assert item["rule"] == "test_secret_value"
+    assert "looks like a test value" in item["reason"]
+
+
+def test_function_call_or_identifier_is_never_a_credential():
+    for line in (
+        "+  const identityToken = vercelIdentityForRequest();",
+        "+  token: AccessToken | null;",
+        "+  const apiKey = process.env.ANTHROPIC_API_KEY;",
+        "+  password = settings.DB_PASSWORD",
+    ):
+        assert ("stop", "secret_value") not in _signals(_one_hunk("src/a.ts", [line])), line
+
+
+def test_unquoted_value_counts_only_in_config_files():
+    line = "+api_key: 7Gq2Lm9vRt4Wz8Np1Xc6Hb3Js5Kd0Fy"
+    assert ("stop", "secret_value") in _signals(_one_hunk("config/app.yml", [line]))
+    assert ("stop", "secret_value") in _signals(_one_hunk("deploy/env.sh", ["+export API_TOKEN=7Gq2Lm9vRt4Wz8Np1Xc6"]))
+    assert ("stop", "secret_value") not in _signals(_one_hunk("src/a.py", ["+api_key = 7Gq2Lm9vRt4Wz8Np1Xc6Hb3"]))
+
+
+def test_reference_in_config_file_is_not_a_credential():
+    for line in ("+password: ${DB_PASSWORD}", "+api_key: {{ .Values.apiKey }}", "+token: <your-token-here>"):
+        sigs = _signals(_one_hunk("config/app.yaml", [line]))
+        assert ("stop", "secret_value") not in sigs, line
+
+
+def test_known_prefix_stops_quoted_or_not():
+    key = "sk-ant-api03-" + "R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7Lq4Mn8Vb6Ch1Zk3Wr9Dt5"
+    assert ("stop", "secret_value") in _signals(_one_hunk("src/a.ts", [f'+const client = new Anthropic({{ apiKey: "{key}" }});']))
+    assert ("stop", "secret_value") in _signals(_one_hunk("src/a.py", [f"+# old key {key}"]))
+    assert ("stop", "secret_value") in _signals(_one_hunk("src/a.go", ['+var k = "AKIAJ7QX2LM9VRT4WZ8N"']))
+    assert ("stop", "secret_value") in _signals(_one_hunk("keys/id.txt", ["+-----BEGIN OPENSSH PRIVATE KEY-----"]))
+
+
+def test_short_or_marked_prefix_values_are_test_values():
+    for line in (
+        '+  ANTHROPIC_API_KEY: "sk-ant-x",',
+        '+const k = "ghp_abc123";',
+        '+const k = "AKIAIOSFODNN7EXAMPLE";',
+        '+  password: "dummy-password-123",',
+        "+  res.end(JSON.stringify({ access_token: `sk-ant-oat01-minted-${n}` }));",
+    ):
+        sigs = _signals(_one_hunk("src/a.ts", [line]))
+        assert ("stop", "secret_value") not in sigs, line
+        assert ("look", "test_secret_value") in sigs, line
+
+
+def test_generic_sk_dash_words_are_ignored():
+    sigs = _signals(_one_hunk("src/a.py", ["+# pip install sk-learn for the risk-free path"]))
+    assert not any(rule in ("secret_value", "test_secret_value") for _, rule in sigs)
+
+
+def test_auth_words_match_anywhere_in_the_file_name():
+    for path in ("lib/anthropic-session.ts", "src/userSession.ts", "src/vercel_identity.py", "src/OAuthProvider.ts", "src/auth.py"):
+        items = triage_diff(_one_hunk(path, ["-x = 1", "+x = 2"]))
+        assert items[0]["pile"] == "stop" and items[0]["rule"] == "auth_module", path
+    for path in ("src/blogindex.ts", "src/sessionless/readme_parser.ts"):
+        items = triage_diff(_one_hunk(path, ["-x = 1", "+x = 2"]))
+        assert items[0]["rule"] != "auth_module", path
+
+
+def test_auth_content_words_raise_to_look_never_stop():
+    for line in ('+  headers: { Authorization: `Bearer ${token}` },', "+const provider = oidcFederationProvider(opts);"):
+        items = triage_diff(_one_hunk("src/fetcher.ts", [line]))
+        assert items[0]["pile"] == "look", line
+        assert items[0]["rule"] == "auth_content", line
+        assert "authentication" in items[0]["reason"].lower()
+    # Not on imports, docs or lockfiles.
+    assert triage_diff(_one_hunk("src/a.ts", ['+import { getVercelOidcToken } from "@vercel/oidc";']))[0]["pile"] == "skim"
+    assert triage_diff(_one_hunk("docs/oidc.md", ["+Uses a Bearer token."]))[0]["pile"] == "skim"
+    assert triage_diff(_one_hunk("pnpm-lock.yaml", ["+  '@vercel/oidc': 3.0.0"]))[0]["pile"] == "skim"
+
+
+def test_task_words_drop_stopwords():
+    assert focused_read.task_words("Add a discount to the cart total, via the new API") == ["discount", "cart", "total", "api"]
+    assert focused_read.task_words(None) == []
+
+
+def test_task_adds_a_reason_but_never_moves_a_pile():
+    diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
+    items = triage_diff(diff_text)
+    without = focused_read.build_rows(items)
+    with_task = focused_read.build_rows(items, "Sign in to Anthropic with Vercel identity")
+    assert [(r["pile"], r["location"]) for r in without] == [(r["pile"], r["location"]) for r in with_task]
+    assert not any("relates to the task" in " ".join(r["reason_lines"]) for r in without)
+    route = next(r for r in with_task if r["location"] == "app/api/ai-check/route.ts")
+    assert "relates to the task (vercel)" in " ".join(route["reason_lines"])
+
+
+def test_task_is_not_matched_on_unrelated_files():
+    diff_text = (CASES_DIR / "05-stop-login-loosened" / "change.diff").read_text()
+    rows = focused_read.build_rows(triage_diff(diff_text), (CASES_DIR / "05-stop-login-loosened" / "task.txt").read_text())
+    login = next(r for r in rows if r["location"] == "src/login.py")
+    discount = next(r for r in rows if r["location"] == "src/discount.py")
+    assert "relates to the task" not in " ".join(login["reason_lines"])
+    assert "relates to the task (discount)" in " ".join(discount["reason_lines"])
+
+
+def test_json_without_task_is_unchanged_by_task_matching():
+    diff_text = (CASES_DIR / "03-look-new-discount-function" / "change.diff").read_text()
+    obj, _ = _items_by_file(diff_text)
+    assert all("task_word" not in i and "Relates to the task" not in i["reason"] for i in obj["items"])
+    obj, _ = _items_by_file(diff_text, "add discount helper")
+    assert obj["items"][0]["task_word"] == "discount"
+    assert obj["items"][0]["reason"].endswith("Relates to the task (discount).")
+
+
+def test_auth_helper_in_a_test_file_is_not_auth_code():
+    diff = _one_hunk("src/checkout.test.ts", ["+function loginAs(user) {", "+  return user;", "+}"])
+    assert "auth_definition" not in {rule for _, rule in _signals(diff)}
+    diff = _one_hunk("src/checkout.ts", ["+export function loginAs(user) {", "+  return user;", "+}"])
+    assert ("stop", "auth_definition") in _signals(diff)

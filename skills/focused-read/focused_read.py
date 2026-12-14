@@ -208,16 +208,115 @@ def classify_file_path(path, rules):
     return None
 
 
-def classify_hunk_content(hunk, rules):
+def classify_hunk_content(hunk, rules, path=""):
     signals = []
     added_text = "\n".join(hunk.added)
     removed_text = "\n".join(hunk.removed)
     texts = {"added": added_text, "removed": removed_text, "both": added_text + "\n" + removed_text}
     for rule in rules["content_rules"]:
+        if rule.get("exclude_path") and re.search(rule["exclude_path"], path):
+            continue
         text = texts[rule.get("target", "added")]
-        if re.search(rule["pattern"], text, re.MULTILINE):
-            signals.append(Signal(rule["pile"], rule["reason"], rule["name"]))
+        if rule.get("code_only"):
+            changed = {"added": hunk.added, "removed": hunk.removed}.get(rule.get("target"), hunk.added + hunk.removed)
+            text = "\n".join(l for l in _code_lines(changed) if not _is_import_line(l))
+        m = re.search(rule["pattern"], text, re.MULTILINE)
+        if m:
+            signals.append(Signal(rule["pile"], rule["reason"].replace("{match}", m.group(0)), rule["name"]))
     return signals
+
+
+# A value that stands for another value rather than being one: ${VAR}, $VAR, {{ var }}, <your-key>, %(var)s.
+SECRET_REFERENCE_RE = re.compile(r"^(\$\{?\w|\{\{|<|%\(|process\.env|os\.environ)")
+SECRET_QUOTED_VALUE = r"""["']?\s*[:=]\s*(?P<quote>["'`])(?P<value>[^"'`\s]+)(?P=quote)"""
+SECRET_UNQUOTED_VALUE = r"""["']?\s*[:=]\s*(?P<value>[^\s"'`#,;]+)"""
+PREFIX_BOUNDARY = r"(?<![A-Za-z0-9_\-])"
+
+
+def _is_fake_value(value, cfg):
+    """A value holding a fake marker, or far shorter than a real key with its prefix."""
+    low = value.lower()
+    if any(marker in low for marker in cfg["fake_markers"]):
+        return True
+    for prefix in cfg["known_prefixes"]:
+        m = re.match(prefix["pattern"], value)
+        if m and len(m.group(0)) < prefix["real_min_length"]:
+            return True
+    return False
+
+
+def detect_secret(hunk, path, rules):
+    """Stop on a credential value that was added; Look when the value looks like a test value.
+
+    A named value (api_key = ..., "token": ...) counts only when it is a quoted
+    string literal, or unquoted in a config/data file. A function call or bare
+    identifier never counts. Known key prefixes (sk-ant-, ghp_, AKIA, ...)
+    count anywhere, quoted or not. Judged by the value alone: a value holding
+    a fake marker (test, example, ...) or far shorter than a real key of its
+    prefix is a test value.
+    """
+    cfg = rules.get("secrets")
+    if not cfg:
+        return None
+    is_config = bool(re.search(cfg["config_file_pattern"], path))
+    named = [re.compile(cfg["name_pattern"] + SECRET_QUOTED_VALUE)]
+    if is_config:
+        named.append(re.compile(cfg["name_pattern"] + SECRET_UNQUOTED_VALUE))
+    # Each found value is recorded by its prefix label, or "" when it has no known prefix.
+    real, fake = [], []
+    for line in hunk.added:
+        for pat in named:
+            for m in pat.finditer(line):
+                value = m.group("value")
+                if len(value) < cfg["min_value_length"] or SECRET_REFERENCE_RE.match(value) or "${" in value:
+                    continue
+                (fake if _is_fake_value(value, cfg) else real).append("")
+        for prefix in cfg["known_prefixes"]:
+            for m in re.finditer(PREFIX_BOUNDARY + prefix["pattern"], line):
+                if _is_fake_value(m.group(0), cfg):
+                    fake.append(prefix["label"])
+                else:
+                    real.append(prefix["label"])
+    if real:
+        labels = [l for l in real if l]
+        if labels:
+            return Signal("stop", f"A credential-looking value was added ({labels[0]} key).", "secret_value")
+        return Signal("stop", "A credential-looking value was added.", "secret_value")
+    if fake:
+        return Signal("look", "A credential-looking value was added; it looks like a test value.", "test_secret_value")
+    return None
+
+
+AUTH_DEFINITION_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(?:async\s+)?"
+    r"(?:function\s*\*?|class|interface|type|def|func(?:\s*\([^)]*\))?|(?:const|let|var)(?=\s+\w+\s*=\s*(?:async\s*)?(?:\(|function)))"
+    r"\s+(\w+)"
+)
+
+
+def _name_words(name):
+    """Lowercase words in a camelCase, PascalCase, snake_case or kebab-case name."""
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
+    return [w.lower() for w in re.split(r"[^A-Za-z0-9]+", spaced) if w]
+
+
+def detect_auth_definition(hunk, path, rules):
+    """Stop when added code defines a function, class or type named for authentication.
+
+    Test files are left out: a loginAs() helper in a test is not sign-in code.
+    """
+    if _is_test_path(path):
+        return None
+    words = set(rules["special"].get("auth_words", []))
+    names = []
+    for line in hunk.added:
+        m = AUTH_DEFINITION_RE.match(line)
+        if m and words.intersection(_name_words(m.group(1))) and m.group(1) not in names:
+            names.append(m.group(1))
+    if names:
+        return Signal("stop", f"Authentication code: defines {_join_names(names, limit=3)}.", "auth_definition", names)
+    return None
 
 
 def detect_drop_column(hunk):
@@ -564,7 +663,11 @@ def classify_hunk(file_diff, hunk, rules):
     drop = detect_drop_column(hunk)
     if drop:
         signals.append(drop)
-    signals.extend(classify_hunk_content(hunk, rules))
+    # Before the content rules, so a test-value Look outranks a content-word Look.
+    for s in (detect_secret(hunk, file_diff.path, rules), detect_auth_definition(hunk, file_diff.path, rules)):
+        if s:
+            signals.append(s)
+    signals.extend(classify_hunk_content(hunk, rules, file_diff.path))
     for detector in (detect_removed_assertion, detect_removed_test_function, detect_new_test_function):
         s = detector(hunk, rules)
         if s:
@@ -905,6 +1008,57 @@ def _file_group_reason(file_items, file_status):
     return file_pile, reason_text
 
 
+# Words too common to say a hunk relates to the task.
+TASK_STOPWORDS = frozenset(
+    """
+    a about above after again all also an and any are as at be because been before being below between both
+    but by can could did do does doing done down during each few for from further had has have having he her
+    here him his how i if in into is it its itself just me more most my no nor not now of off on once only
+    or other our out over own same she should so some such than that the their them then there these they
+    this those through to too under until up very was we were what when where which while who whom why will
+    with would you your via per using use uses make makes made add adds added fix fixes fixed update updates
+    updated change changes changed new code file files work way get set run sure instead first last next
+    """.split()
+)
+
+
+def task_words(task):
+    """The significant words of a one-line task, lowercased, in order, without repeats."""
+    if not task:
+        return []
+    words = []
+    for w in _name_words(task):
+        if len(w) >= 3 and not w.isdigit() and w not in TASK_STOPWORDS and w not in words:
+            words.append(w)
+    return words
+
+
+def _item_words(item):
+    """Lowercase words in an item's file path and in the names its changed code uses."""
+    words = set()
+    for part in Path(item["file"]).with_suffix("").parts:
+        words.update(_name_words(part))
+    hunk = item.get("_hunk")
+    if hunk is not None:
+        for ident in _identifiers(_code_lines(hunk.added + hunk.removed)):
+            words.update(_name_words(ident))
+    return words
+
+
+def task_word_for(items, words):
+    """The first task word (in task order) that a Stop or Look item's path or names share, or None."""
+    if not words:
+        return None
+    seen = set()
+    for item in items:
+        if item["pile"] in ("stop", "look"):
+            seen |= _item_words(item)
+    for w in words:
+        if w in seen or w + "s" in seen or (w.endswith("s") and w[:-1] in seen):
+            return w
+    return None
+
+
 def _lines_clause(file_items):
     lined = [i for i in file_items if i["lines"]]
     if not lined:
@@ -915,9 +1069,13 @@ def _lines_clause(file_items):
     return "lines " + ", ".join(str(s) for s in starts)
 
 
-def _row_from_file(file_path, file_items):
+def _row_from_file(file_path, file_items, words=None):
     file_status = file_items[0].get("status", "modified")
     file_pile, reason_text = _file_group_reason(file_items, file_status)
+    word = task_word_for(file_items, words)
+    if word:
+        related = f"relates to the task ({word})"
+        reason_text = f"{reason_text}; {related}" if reason_text else related
     lines_text = _lines_clause(file_items)
 
     if reason_text and lines_text:
@@ -933,11 +1091,11 @@ def _row_from_file(file_path, file_items):
     }
 
 
-def _file_rows(remaining_items):
+def _file_rows(remaining_items, words=None):
     by_file = {}
     for it in remaining_items:
         by_file.setdefault(it["file"], []).append(it)
-    return [_row_from_file(file_path, file_items) for file_path, file_items in sorted(by_file.items())]
+    return [_row_from_file(file_path, file_items, words) for file_path, file_items in sorted(by_file.items())]
 
 
 def _row_from_group(chosen_items):
@@ -970,13 +1128,15 @@ def _row_from_group(chosen_items):
     }
 
 
-def build_rows(items):
+def build_rows(items, task=None):
+    """The READ IN THIS ORDER rows. A task only adds "relates to the task" to
+    reasons; it never moves a row between piles."""
     stops = [i for i in items if i["pile"] == "stop"]
     looks = [i for i in items if i["pile"] == "look"]
     collapsed_groups, used_ids = find_collapse_groups(looks)
     remaining = [i for i in (stops + looks) if id(i) not in used_ids]
 
-    rows = _file_rows(remaining)
+    rows = _file_rows(remaining, task_words(task))
     rows.extend(_row_from_group(g) for g in collapsed_groups)
 
     stop_rows = sorted((r for r in rows if r["pile"] == "stop"), key=lambda r: r["sort_key"])
@@ -1055,7 +1215,7 @@ def render_text(items, task=None):
         if footnote_files:
             lines.append(f"  {_strays_line(footnote_files)}")
 
-    rows = build_rows(items)
+    rows = build_rows(items, task)
     if rows:
         lines.append("")
         lines.append("READ IN THIS ORDER")
@@ -1084,7 +1244,7 @@ def render_html(items, task=None):
     else:
         groups_html = f"<p>{html.escape(header)}</p>"
 
-    rows = build_rows(items)
+    rows = build_rows(items, task)
     rows_html = ""
     if rows:
         li = "".join(
@@ -1114,8 +1274,17 @@ def render_html(items, task=None):
     )
 
 
-def _json_items(items):
-    return [{k: v for k, v in i.items() if k != "_hunk"} for i in items]
+def _json_items(items, task=None):
+    words = task_words(task)
+    out = []
+    for i in items:
+        item = {k: v for k, v in i.items() if k != "_hunk"}
+        word = task_word_for([i], words)
+        if word:
+            item["reason"] = f"{item['reason']} Relates to the task ({word})."
+            item["task_word"] = word
+        out.append(item)
+    return out
 
 
 def to_json_obj(items, task=None):
@@ -1125,7 +1294,7 @@ def to_json_obj(items, task=None):
     show_groups = _should_show_groups(n_files, n_hunks, groups_counts)
     groups = [{"label": label, "files": count} for label, count in sorted(groups_counts.items())] if show_groups else []
 
-    rows = build_rows(items)
+    rows = build_rows(items, task)
     read_order = [
         {"pile": r["pile"], "location": r["location"], "reason": " ".join(r["reason_lines"])}
         for r in rows
@@ -1138,7 +1307,7 @@ def to_json_obj(items, task=None):
     return {
         "task": task,
         "summary": summarize(items),
-        "items": _json_items(items),
+        "items": _json_items(items, task),
         "groups": groups,
         "read_order": read_order,
         "skim_categories": skim_categories,

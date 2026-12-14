@@ -40,7 +40,9 @@ suggestion when a diff spans several coherent areas, sorting every hunk
 into Stop (read this), Look (probably read this), or Skim (safe to skip)
 and printing that as a read-in-order list, collapsing the same change
 repeated across many files into a single row instead of listing it N
-times, and summarizing what got skimmed and why. Nothing here guesses at
+times, and summarizing what got skimmed and why. Given the task line, it
+also marks the Stop and Look rows whose paths or changed names share a word
+with it, without moving any row between piles. Nothing here guesses at
 intent.
 
 The one thing the script can't do is say what the change actually does.

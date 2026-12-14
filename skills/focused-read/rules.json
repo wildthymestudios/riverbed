@@ -26,7 +26,7 @@
     },
     {
       "name": "auth_module",
-      "pattern": "(^|/)(auth|authn|authz|permissions?|login|session)[^/]*\\.(py|js|ts|go|rb|java)$",
+      "pattern": "(^|/)([^/]*?([-_.]|(?<=[a-z0-9])(?=[A-Z])))?(?i:auth|oauth|login|session|identity|credential|permission)[^/]*\\.(py|js|ts|go|rb|java)$",
       "pile": "stop",
       "reason": "Authentication/permissions module."
     },
@@ -69,13 +69,6 @@
   ],
   "content_rules": [
     {
-      "name": "secret_value",
-      "target": "added",
-      "pattern": "(?i)(api[_-]?key|secret[_-]?key|access[_-]?key|password|token)\\s*[:=]\\s*[\"']?[A-Za-z0-9/+_\\-]{8,}",
-      "pile": "stop",
-      "reason": "A credential-looking value was added."
-    },
-    {
       "name": "delete_data",
       "target": "added",
       "pattern": "(?i)(delete\\s+from|truncate\\s+table|\\.destroy_all\\(|\\.objects\\.all\\(\\)\\.delete\\()",
@@ -88,10 +81,102 @@
       "pattern": "(except\\s*(Exception)?\\s*:|catch\\s*\\(\\s*(Exception|Error|\\w*Throwable)\\s*\\)|catch\\s*\\{)",
       "pile": "look",
       "reason": "A broad exception handler was added."
+    },
+    {
+      "name": "auth_content",
+      "target": "both",
+      "pattern": "(?i)oidc|federation|authorization|bearer|api[_-]?key",
+      "exclude_path": "(?i)\\.(md|rst|txt|json|ya?ml|toml|lock|ini|cfg)$",
+      "pile": "look",
+      "reason": "Touches authentication ({match}).",
+      "code_only": true
     }
   ],
   "special": {
     "assert_pattern": "^\\s*assert\\b|assert\\s*\\(|assert\\.\\w|self\\.assert\\w+\\(|expect\\s*\\(|\\.toBe\\b|\\.toEqual\\b|\\.toThrow\\b|\\.toHaveLength\\b|\\.toHaveBeen\\w*|\\.not\\.|\\.toMatch\\b|\\.toContain\\b|\\.resolves\\b|\\.rejects\\b",
-    "test_function_pattern": "^\\s*(def test_\\w+|it\\(|test\\(|func Test\\w+)"
+    "test_function_pattern": "^\\s*(def test_\\w+|it\\(|test\\(|func Test\\w+)",
+    "auth_words": [
+      "auth",
+      "authn",
+      "authz",
+      "oauth",
+      "login",
+      "session",
+      "sessions",
+      "identity",
+      "credential",
+      "credentials",
+      "permission",
+      "permissions",
+      "authenticate",
+      "authentication"
+    ]
+  },
+  "secrets": {
+    "_comment": "Read by detect_secret in focused_read.py. A named value is a credential only when it is a quoted string literal, or unquoted in a config/data file. Known key prefixes count anywhere. Values with a fake marker, or far shorter than a real key of their prefix, go to Look.",
+    "name_pattern": "(?i)(api[_-]?key|secret[_-]?key|access[_-]?key|client[_-]?secret|password|token)",
+    "config_file_pattern": "(?i)\\.(ya?ml|json|toml|ini|cfg|conf|properties|sh|bash|zsh)$|(^|/)\\.env(\\..+)?$|\\.env$",
+    "min_value_length": 8,
+    "known_prefixes": [
+      {
+        "label": "sk-ant-",
+        "pattern": "sk-ant-[A-Za-z0-9_\\-]*",
+        "real_min_length": 40
+      },
+      {
+        "label": "sk-",
+        "pattern": "sk-(?!ant-)[A-Za-z0-9_\\-]{17,}",
+        "real_min_length": 20
+      },
+      {
+        "label": "sk_live_",
+        "pattern": "[sr]k_live_[A-Za-z0-9]*",
+        "real_min_length": 20
+      },
+      {
+        "label": "ghp_",
+        "pattern": "ghp_[A-Za-z0-9]*",
+        "real_min_length": 30
+      },
+      {
+        "label": "gho_",
+        "pattern": "gho_[A-Za-z0-9]*",
+        "real_min_length": 30
+      },
+      {
+        "label": "github_pat_",
+        "pattern": "github_pat_[A-Za-z0-9_]*",
+        "real_min_length": 40
+      },
+      {
+        "label": "AKIA",
+        "pattern": "AKIA[0-9A-Z]{16}",
+        "real_min_length": 20
+      },
+      {
+        "label": "xoxb-",
+        "pattern": "xoxb-[A-Za-z0-9\\-]*",
+        "real_min_length": 30
+      },
+      {
+        "label": "xoxp-",
+        "pattern": "xoxp-[A-Za-z0-9\\-]*",
+        "real_min_length": 30
+      },
+      {
+        "label": "private key",
+        "pattern": "-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        "real_min_length": 0
+      }
+    ],
+    "fake_markers": [
+      "test",
+      "fake",
+      "dummy",
+      "example",
+      "placeholder",
+      "minted",
+      "xxx"
+    ]
   }
 }

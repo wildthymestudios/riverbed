@@ -1,182 +1,264 @@
 {
-  "path_rules": [
-    {
-      "name": "secrets_file",
-      "pattern": "(^|/)\\.env(\\..+)?$",
-      "pile": "stop",
-      "reason": "Environment/secrets file."
-    },
-    {
-      "name": "ci_config",
-      "pattern": "(^|/)\\.github/workflows/.*\\.ya?ml$",
-      "pile": "stop",
-      "reason": "CI workflow configuration."
-    },
-    {
-      "name": "infra_config",
-      "pattern": "(^|/)(Dockerfile|docker-compose\\.ya?ml|\\.circleci/config\\.ya?ml|Jenkinsfile)$",
-      "pile": "stop",
-      "reason": "Deployment/infrastructure configuration."
-    },
-    {
-      "name": "migration",
-      "pattern": "(^|/)(migrations?|db/migrate)/.*\\.(py|sql|rb|js|ts)$",
-      "pile": "stop",
-      "reason": "Database migration file."
-    },
-    {
-      "name": "auth_module",
-      "pattern": "(^|/)[^/]*(?i:auth|login|session|identity|credential|permission)[^/]*\\.(py|js|jsx|ts|tsx|go|rb|java)$",
-      "pile": "stop",
-      "reason": "Sign-in module."
-    },
-    {
-      "name": "payments_module",
-      "pattern": "(^|/)(payment|billing|checkout|invoice)[^/]*\\.(py|js|ts|go|rb|java)$",
-      "pile": "stop",
-      "reason": "Payments/checkout module."
-    },
-    {
-      "name": "dependency_manifest",
-      "pattern": "(^|/)(requirements.*\\.txt|package\\.json|pyproject\\.toml|Pipfile|Gemfile|go\\.mod|pom\\.xml|build\\.gradle)$",
-      "pile": "look",
-      "reason": "Dependency manifest changed."
-    },
-    {
-      "name": "lockfile",
-      "pattern": "(^|/)(package-lock\\.json|yarn\\.lock|pnpm-lock\\.ya?ml|Gemfile\\.lock|poetry\\.lock|Cargo\\.lock)$",
-      "pile": "skim",
-      "reason": "Lockfile, auto-generated."
-    },
-    {
-      "name": "generated_path",
-      "pattern": "(^|/)(dist|build|generated|vendor|node_modules)/",
-      "pile": "skim",
-      "reason": "Generated or vendored path."
-    },
-    {
-      "name": "docs",
-      "pattern": "\\.(md|rst|txt)$",
-      "pile": "skim",
-      "reason": "Documentation file."
-    },
-    {
-      "name": "test_file",
-      "pattern": "(^|/)(test_.*\\.py|.*_test\\.py|.*\\.test\\.[jt]sx?|.*\\.spec\\.[jt]sx?)$",
-      "pile": "skim",
-      "reason": "Test file."
-    }
+  "_comment": "focused-read's rules, in the same sections and order as focused_read.py. Every rule has a name, the pile it puts a hunk in, the reason the reviewer sees, and why it belongs in that pile. A rule with path matches the file's path, and one with content matches the hunk's changed lines; any other rule is read by the detector of the same name in focused_read.py. When several path rules match one file, the first in precedence wins; content rules report in precedence order.",
+  "precedence": [
+    "secrets_file",
+    "ci_config",
+    "infra_config",
+    "migration",
+    "auth_module",
+    "payments_module",
+    "dependency_manifest",
+    "lockfile",
+    "generated_path",
+    "docs",
+    "test_file",
+    "delete_data",
+    "broad_except",
+    "auth_content"
   ],
-  "content_rules": [
-    {
-      "name": "delete_data",
-      "target": "added",
-      "pattern": "(?i)(delete\\s+from|truncate\\s+table|\\.destroy_all\\(|\\.objects\\.all\\(\\)\\.delete\\()",
-      "pile": "stop",
-      "reason": "Bulk data deletion."
-    },
-    {
-      "name": "broad_except",
-      "target": "added",
-      "pattern": "(except\\s*(Exception)?\\s*:|catch\\s*\\(\\s*(Exception|Error|\\w*Throwable)\\s*\\)|catch\\s*\\{)",
-      "pile": "look",
-      "reason": "A broad exception handler was added."
-    },
-    {
-      "name": "auth_content",
-      "target": "both",
-      "pattern": "(?i)oidc|federation|authorization|bearer|api[_-]?key",
-      "exclude_path": "(?i)\\.(md|rst|txt|json|ya?ml|toml|lock|ini|cfg|conf|properties|xml|csv|tsv|env)$|(^|/)\\.env(\\..+)?$",
-      "pile": "look",
-      "reason": "Touches sign-in.",
-      "code_only": true
-    }
-  ],
-  "special": {
-    "assert_pattern": "^\\s*assert\\b|assert\\s*\\(|assert\\.\\w|self\\.assert\\w+\\(|expect\\s*\\(|\\.toBe\\b|\\.toEqual\\b|\\.toThrow\\b|\\.toHaveLength\\b|\\.toHaveBeen\\w*|\\.not\\.|\\.toMatch\\b|\\.toContain\\b|\\.resolves\\b|\\.rejects\\b",
-    "test_function_pattern": "^\\s*(def test_\\w+|it\\(|test\\(|func Test\\w+)",
-    "auth_words": [
-      "auth",
-      "authn",
-      "authz",
-      "oauth",
-      "login",
-      "session",
-      "sessions",
-      "identity",
-      "credential",
-      "credentials",
-      "permission",
-      "permissions",
-      "authenticate",
-      "authentication"
+  "secrets": {
+    "about": "A credential in a diff is leaked the moment it is pushed: always Stop.",
+    "rules": [
+      {
+        "name": "secrets_file",
+        "pile": "stop",
+        "reason": "Environment/secrets file.",
+        "why": "An environment file usually holds live credentials.",
+        "path": "(^|/)\\.env(\\..+)?$"
+      },
+      {
+        "name": "secret_value",
+        "pile": "stop",
+        "reason": "A credential-looking value was added.",
+        "why": "A real key in code or config is a leak; a test value is only worth a Look.",
+        "name_pattern": "(?i)(api[_-]?key|secret[_-]?key|access[_-]?key|client[_-]?secret|password|token)",
+        "config_file_pattern": "(?i)\\.(ya?ml|json|toml|ini|cfg|conf|properties|sh|bash|zsh)$|(^|/)\\.env(\\..+)?$|\\.env$",
+        "min_value_length": 8,
+        "known_prefixes": [
+          {
+            "label": "sk-ant-",
+            "pattern": "sk-ant-[A-Za-z0-9_\\-]*",
+            "real_min_length": 40
+          },
+          {
+            "label": "sk-",
+            "pattern": "sk-(?!ant-)[A-Za-z0-9_\\-]{17,}",
+            "real_min_length": 20
+          },
+          {
+            "label": "sk_live_",
+            "pattern": "[sr]k_live_[A-Za-z0-9]*",
+            "real_min_length": 20
+          },
+          {
+            "label": "ghp_",
+            "pattern": "ghp_[A-Za-z0-9]*",
+            "real_min_length": 30
+          },
+          {
+            "label": "gho_",
+            "pattern": "gho_[A-Za-z0-9]*",
+            "real_min_length": 30
+          },
+          {
+            "label": "github_pat_",
+            "pattern": "github_pat_[A-Za-z0-9_]*",
+            "real_min_length": 40
+          },
+          {
+            "label": "AKIA",
+            "pattern": "AKIA[0-9A-Z]{16}",
+            "real_min_length": 20
+          },
+          {
+            "label": "xoxb-",
+            "pattern": "xoxb-[A-Za-z0-9\\-]*",
+            "real_min_length": 30
+          },
+          {
+            "label": "xoxp-",
+            "pattern": "xoxp-[A-Za-z0-9\\-]*",
+            "real_min_length": 30
+          },
+          {
+            "label": "private key",
+            "pattern": "-----BEGIN [A-Z ]*PRIVATE KEY-----",
+            "real_min_length": 0
+          }
+        ],
+        "fake_markers": [
+          "test",
+          "fake",
+          "dummy",
+          "example",
+          "placeholder",
+          "minted",
+          "xxx"
+        ],
+        "_comment": "Read by detect_secret in focused_read.py. A named value is a credential only when it is a quoted string literal, or unquoted in a config/data file. Known key prefixes count anywhere. Values with a fake marker, or far shorter than a real key of their prefix, go to Look."
+      }
     ]
   },
-  "secrets": {
-    "_comment": "Read by detect_secret in focused_read.py. A named value is a credential only when it is a quoted string literal, or unquoted in a config/data file. Known key prefixes count anywhere. Values with a fake marker, or far shorter than a real key of their prefix, go to Look.",
-    "name_pattern": "(?i)(api[_-]?key|secret[_-]?key|access[_-]?key|client[_-]?secret|password|token)",
-    "config_file_pattern": "(?i)\\.(ya?ml|json|toml|ini|cfg|conf|properties|sh|bash|zsh)$|(^|/)\\.env(\\..+)?$|\\.env$",
-    "min_value_length": 8,
-    "known_prefixes": [
+  "sign_in": {
+    "about": "Sign-in code decides who gets in. A mistake there locks people out or lets the wrong people in.",
+    "rules": [
       {
-        "label": "sk-ant-",
-        "pattern": "sk-ant-[A-Za-z0-9_\\-]*",
-        "real_min_length": 40
+        "name": "auth_module",
+        "pile": "stop",
+        "reason": "Sign-in module.",
+        "why": "A file named for sign-in holds sign-in code.",
+        "path": "(^|/)[^/]*(?i:auth|login|session|identity|credential|permission)[^/]*\\.(py|js|jsx|ts|tsx|go|rb|java)$"
       },
       {
-        "label": "sk-",
-        "pattern": "sk-(?!ant-)[A-Za-z0-9_\\-]{17,}",
-        "real_min_length": 20
+        "name": "auth_definition",
+        "pile": "stop",
+        "reason": "Sign-in code.",
+        "why": "A new function, class or type named for sign-in is new sign-in code.",
+        "words": [
+          "auth",
+          "authn",
+          "authz",
+          "oauth",
+          "login",
+          "session",
+          "sessions",
+          "identity",
+          "credential",
+          "credentials",
+          "permission",
+          "permissions",
+          "authenticate",
+          "authentication"
+        ]
       },
       {
-        "label": "sk_live_",
-        "pattern": "[sr]k_live_[A-Za-z0-9]*",
-        "real_min_length": 20
-      },
-      {
-        "label": "ghp_",
-        "pattern": "ghp_[A-Za-z0-9]*",
-        "real_min_length": 30
-      },
-      {
-        "label": "gho_",
-        "pattern": "gho_[A-Za-z0-9]*",
-        "real_min_length": 30
-      },
-      {
-        "label": "github_pat_",
-        "pattern": "github_pat_[A-Za-z0-9_]*",
-        "real_min_length": 40
-      },
-      {
-        "label": "AKIA",
-        "pattern": "AKIA[0-9A-Z]{16}",
-        "real_min_length": 20
-      },
-      {
-        "label": "xoxb-",
-        "pattern": "xoxb-[A-Za-z0-9\\-]*",
-        "real_min_length": 30
-      },
-      {
-        "label": "xoxp-",
-        "pattern": "xoxp-[A-Za-z0-9\\-]*",
-        "real_min_length": 30
-      },
-      {
-        "label": "private key",
-        "pattern": "-----BEGIN [A-Z ]*PRIVATE KEY-----",
-        "real_min_length": 0
+        "name": "auth_content",
+        "pile": "look",
+        "reason": "Touches sign-in.",
+        "why": "Auth headers, OIDC and API keys in code are close to sign-in; worth a Look, not a Stop.",
+        "content": "(?i)oidc|federation|authorization|bearer|api[_-]?key",
+        "target": "both",
+        "exclude_path": "(?i)\\.(md|rst|txt|json|ya?ml|toml|lock|ini|cfg|conf|properties|xml|csv|tsv|env)$|(^|/)\\.env(\\..+)?$",
+        "code_only": true
       }
-    ],
-    "fake_markers": [
-      "test",
-      "fake",
-      "dummy",
-      "example",
-      "placeholder",
-      "minted",
-      "xxx"
+    ]
+  },
+  "data_and_migrations": {
+    "about": "Changes to stored data, schemas and money are hard or impossible to undo.",
+    "rules": [
+      {
+        "name": "migration",
+        "pile": "stop",
+        "reason": "Database migration file.",
+        "why": "A migration changes the schema of live data.",
+        "path": "(^|/)(migrations?|db/migrate)/.*\\.(py|sql|rb|js|ts)$"
+      },
+      {
+        "name": "delete_data",
+        "pile": "stop",
+        "reason": "Bulk data deletion.",
+        "why": "Bulk deletes remove data that may not come back.",
+        "content": "(?i)(delete\\s+from|truncate\\s+table|\\.destroy_all\\(|\\.objects\\.all\\(\\)\\.delete\\()",
+        "target": "added"
+      },
+      {
+        "name": "payments_module",
+        "pile": "stop",
+        "reason": "Payments/checkout module.",
+        "why": "Payment code moves money.",
+        "path": "(^|/)(payment|billing|checkout|invoice)[^/]*\\.(py|js|ts|go|rb|java)$"
+      }
+    ]
+  },
+  "tests": {
+    "about": "A weakened test hides bugs; a new test is worth reading; other test edits are routine.",
+    "rules": [
+      {
+        "name": "removed_assertion",
+        "pile": "stop",
+        "reason": "An assertion was removed or changed.",
+        "why": "A test that asserts less can pass while the code is wrong.",
+        "pattern": "^\\s*assert\\b|assert\\s*\\(|assert\\.\\w|self\\.assert\\w+\\(|expect\\s*\\(|\\.toBe\\b|\\.toEqual\\b|\\.toThrow\\b|\\.toHaveLength\\b|\\.toHaveBeen\\w*|\\.not\\.|\\.toMatch\\b|\\.toContain\\b|\\.resolves\\b|\\.rejects\\b"
+      },
+      {
+        "name": "test_function",
+        "pile": "stop when deleted, look when added",
+        "reason": "A test function was deleted. / New test functions added.",
+        "why": "A deleted test is lost coverage; a new one shows what the change claims to do.",
+        "pattern": "^\\s*(def test_\\w+|it\\(|test\\(|func Test\\w+)"
+      },
+      {
+        "name": "test_file",
+        "pile": "skim",
+        "reason": "Test file.",
+        "why": "Other test edits follow the code they test.",
+        "path": "(^|/)(test_.*\\.py|.*_test\\.py|.*\\.test\\.[jt]sx?|.*\\.spec\\.[jt]sx?)$"
+      }
+    ]
+  },
+  "dependencies_and_config": {
+    "about": "Build, deploy and dependency changes reach every environment at once.",
+    "rules": [
+      {
+        "name": "ci_config",
+        "pile": "stop",
+        "reason": "CI workflow configuration.",
+        "why": "CI workflows run with the repository's secrets.",
+        "path": "(^|/)\\.github/workflows/.*\\.ya?ml$"
+      },
+      {
+        "name": "infra_config",
+        "pile": "stop",
+        "reason": "Deployment/infrastructure configuration.",
+        "why": "Deployment config changes what runs in production.",
+        "path": "(^|/)(Dockerfile|docker-compose\\.ya?ml|\\.circleci/config\\.ya?ml|Jenkinsfile)$"
+      },
+      {
+        "name": "dependency_manifest",
+        "pile": "look",
+        "reason": "Dependency manifest changed.",
+        "why": "A new dependency brings in code nobody here wrote.",
+        "path": "(^|/)(requirements.*\\.txt|package\\.json|pyproject\\.toml|Pipfile|Gemfile|go\\.mod|pom\\.xml|build\\.gradle)$"
+      }
+    ]
+  },
+  "code_worth_a_look": {
+    "about": "Patterns in ordinary code worth a second look.",
+    "rules": [
+      {
+        "name": "broad_except",
+        "pile": "look",
+        "reason": "A broad exception handler was added.",
+        "why": "A catch-all handler can swallow errors it was never meant to.",
+        "content": "(except\\s*(Exception)?\\s*:|catch\\s*\\(\\s*(Exception|Error|\\w*Throwable)\\s*\\)|catch\\s*\\{)",
+        "target": "added"
+      }
+    ]
+  },
+  "skim": {
+    "about": "Changes a reviewer can skim: produced by tools, or prose.",
+    "rules": [
+      {
+        "name": "lockfile",
+        "pile": "skim",
+        "reason": "Lockfile, auto-generated.",
+        "why": "A package manager writes lockfiles; the manifest is where to look.",
+        "path": "(^|/)(package-lock\\.json|yarn\\.lock|pnpm-lock\\.ya?ml|Gemfile\\.lock|poetry\\.lock|Cargo\\.lock)$"
+      },
+      {
+        "name": "generated_path",
+        "pile": "skim",
+        "reason": "Generated or vendored path.",
+        "why": "Generated and vendored files come from somewhere else in the repo.",
+        "path": "(^|/)(dist|build|generated|vendor|node_modules)/"
+      },
+      {
+        "name": "docs",
+        "pile": "skim",
+        "reason": "Documentation file.",
+        "why": "Documentation does not run.",
+        "path": "\\.(md|rst|txt)$"
+      }
     ]
   }
 }

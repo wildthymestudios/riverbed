@@ -28,64 +28,21 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
+
+# ============================================================================
+# READING THE DIFF
+#
+# Parses unified diff text into files and hunks. Sorts nothing.
+# ============================================================================
+
+
 PILE_ORDER = {"skim": 0, "look": 1, "stop": 2}
 
-REASON_WRAP_WIDTH = 60
-
-SKIM_CATEGORY_ORDER = ["imports", "comments", "formatting", "generated", "lockfile", "docs", "renames", "other"]
-
-SKIM_RULE_TO_CATEGORY = {
-    "import_only": "imports",
-    "comment_only": "comments",
-    "formatting_only": "formatting",
-    "generated_path": "generated",
-    "lockfile": "lockfile",
-    "docs": "docs",
-    "pure_rename": "renames",
-}
 
 DIFF_HEADER_RE = re.compile(r"^diff --git a/(.*) b/(.*)$")
+
+
 HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-
-DROP_COLUMN_TRIGGER_RE = re.compile(r"(?i)drop\s+column|removefield|remove_column|removecolumn")
-DROP_COLUMN_NAME_RES = [
-    re.compile(r"(?i)drop\s+column\s+[`\"\[]?(\w+)"),
-    re.compile(r"(?i)removefield\([^)]*\bname\s*=\s*[\"'](\w+)[\"']", re.DOTALL),
-    re.compile(r"(?i)remove_column[\s(]+:?\w+\s*,\s*:?(\w+)"),
-    re.compile(r"(?i)removecolumn\([^,]+,\s*[\"'](\w+)[\"']", re.DOTALL),
-]
-
-NEW_FUNCTION_NAME_RES = [
-    re.compile(r"^\s*(?:async\s+)?def\s+(?!test_)(\w+)\s*\("),
-    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*(\w+)\s*[<(]"),
-    re.compile(r"^\s*(?:export\s+)?const\s+(\w+)\s*=\s*(?:async\s*)?\("),
-]
-NEW_FUNCTION_FALLBACK_RES = [
-    re.compile(r"^\s*(?:export\s+)?(?:let|var)\s+\w+\s*=\s*(?:async\s*)?\(.*\)\s*=>"),
-    re.compile(r"^\s*\w+\s*:\s*(?:async\s*)?function\s*\("),
-]
-
-# A line that starts a named definition. Used to say which function or class
-# a hunk changes. Top-level const/let/var only (no indent), so a local
-# variable inside a function is not mistaken for the thing being changed.
-DEFINITION_RES = [
-    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*(\w+)"),
-    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+(\w+)"),
-    re.compile(r"^(?:export\s+)?(?:const|let|var)\s+(\w+)\s*[:=]"),
-    re.compile(r"^\s*(?:async\s+)?def\s+(\w+)"),
-    re.compile(r"^func\s+(?:\([^)]*\)\s*)?(\w+)"),
-]
-
-COMMENT_LINE_RE = re.compile(r"^(//|/\*|\*|\*/|#(?!\s*(include|define|if|ifdef|ifndef|else|elif|endif|pragma|import)\b)|<!--|-->)")
-
-IMPORT_LINE_RES = [
-    re.compile(r"^import\s+[\w.*]+(\s+as\s+\w+)?$"),
-    re.compile(r"^from\s+[\w.]+\s+import\s+.+$"),
-    re.compile(r"^import\s+.+\s+from\s+['\"].+['\"];?$"),
-    re.compile(r"^import\s*\{[^}]*\}\s*from\s*['\"].+['\"];?$"),
-    re.compile(r"^const\s+.+=\s*require\(['\"].+['\"]\);?$"),
-    re.compile(r"^import\s+['\"].+['\"];?$"),
-]
 
 
 @dataclass
@@ -196,16 +153,75 @@ def parse_diff(text):
 
 
 def load_rules(path=None):
+    """Read rules.json. Its sections each hold a list of named rules.
+
+    Returns {"by_name": every rule by name, "path_rules": the rules that match
+    a file path, "content_rules": the rules that match changed lines}. Both
+    lists follow the file's precedence list.
+    """
     if path is None:
         path = Path(__file__).parent / "rules.json"
-    return json.loads(Path(path).read_text())
+    raw = json.loads(Path(path).read_text())
+    by_name = {}
+    for key, section in raw.items():
+        if isinstance(section, dict) and "rules" in section:
+            for r in section["rules"]:
+                by_name[r["name"]] = r
+    ordered = [by_name[name] for name in raw["precedence"]]
+    return {
+        "by_name": by_name,
+        "path_rules": [r for r in ordered if "path" in r],
+        "content_rules": [r for r in ordered if "content" in r],
+    }
 
 
-def classify_file_path(path, rules):
-    for rule in rules["path_rules"]:
-        if re.search(rule["pattern"], path):
-            return Signal(rule["pile"], rule["reason"], rule["name"])
-    return None
+def rule(rules, name):
+    """One rule's settings from rules.json, by name."""
+    return rules["by_name"][name]
+
+
+# ============================================================================
+# SHARED HELPERS
+#
+# What every rule below needs: which lines are code, comments or imports, the
+# words in a name, and what kind of file a path is (code, test, docs or example).
+# ============================================================================
+
+
+COMMENT_LINE_RE = re.compile(r"^(//|/\*|\*|\*/|#(?!\s*(include|define|if|ifdef|ifndef|else|elif|endif|pragma|import)\b)|<!--|-->)")
+
+
+# Comments that tools act on. A hunk that touches one is not comment-only.
+DIRECTIVE_COMMENT_RE = re.compile(
+    r"eslint|@ts-|tslint|prettier-ignore|istanbul|c8 ignore|noqa|type:\s*ignore|pylint|pyright|mypy"
+    r"|nolint|rubocop|go:|#!|-\*-|@flow|@jsx|biome-ignore",
+    re.IGNORECASE,
+)
+
+
+def _is_comment_line(line):
+    return bool(COMMENT_LINE_RE.match(line.strip()))
+
+
+def _is_plain_comment_line(line):
+    return _is_comment_line(line) and not DIRECTIVE_COMMENT_RE.search(line)
+
+
+IMPORT_LINE_RES = [
+    re.compile(r"^import\s+[\w.*]+(\s+as\s+\w+)?$"),
+    re.compile(r"^from\s+[\w.]+\s+import\s+.+$"),
+    re.compile(r"^import\s+.+\s+from\s+['\"].+['\"];?$"),
+    re.compile(r"^import\s*\{[^}]*\}\s*from\s*['\"].+['\"];?$"),
+    re.compile(r"^const\s+.+=\s*require\(['\"].+['\"]\);?$"),
+    re.compile(r"^import\s+['\"].+['\"];?$"),
+]
+
+
+def _is_import_line(line):
+    s = line.strip()
+    if not s:
+        return True
+    return any(pat.match(s) for pat in IMPORT_LINE_RES)
 
 
 def _strip_inline_comment(line):
@@ -234,35 +250,167 @@ def _strip_inline_comment(line):
     return line
 
 
+def _code_lines(lines):
+    """Changed lines that are code: stripped, with blank and plain comment lines left out."""
+    return [l.strip() for l in lines if l.strip() and not _is_plain_comment_line(l)]
+
+
+CODE_FILE_RE = re.compile(r"\.(py|js|jsx|mjs|cjs|ts|tsx|go|rb|java|kt|cs|php|rs|swift)$")
+
+
+def _is_test_path(path):
+    return bool(re.search(r"(^|/)(test_[^/]*\.py|[^/]*_test\.py|[^/]*\.(test|spec)\.[jt]sx?|__tests__/[^/]*)$", path))
+
+
+def _name_words(name):
+    """Lowercase words in a camelCase, PascalCase, snake_case or kebab-case name."""
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
+    return [w.lower() for w in re.split(r"[^A-Za-z0-9]+", spaced) if w]
+
+
+IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
+
+
+TOKEN_RE = re.compile(r"[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|\S")
+
+
+STRING_RE = re.compile(r"\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|`[^`]*`")
+
+
+KEYWORDS = frozenset(
+    """
+    abstract and as async await break case catch class const continue def default del do elif else enum
+    except export extends false False finally for from func function if implements import in instanceof
+    interface is lambda let new nil None not null of or pass private protected public raise readonly
+    return self static super switch this throw true True try type typeof undefined var void while with
+    yield
+    """.split()
+)
+
+
+JSX_ATTR_RE = re.compile(r"(?<=\s)[\w$-]+=(?=[{\"'])")
+
+
+def _identifiers(lines):
+    seen = []
+    for line in lines:
+        # Strings and JSX attribute names (enabled={...}, id="...") are not names the code uses.
+        for ident in IDENT_RE.findall(JSX_ATTR_RE.sub("", STRING_RE.sub('""', line))):
+            if ident not in KEYWORDS and ident not in seen:
+                seen.append(ident)
+    return seen
+
+
+# A line that starts a named definition. Used to say which function or class
+# a hunk changes. Top-level const/let/var only (no indent), so a local
+# variable inside a function is not mistaken for the thing being changed.
+DEFINITION_RES = [
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*(\w+)"),
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+(\w+)"),
+    re.compile(r"^(?:export\s+)?(?:const|let|var)\s+(\w+)\s*[:=]"),
+    re.compile(r"^\s*(?:async\s+)?def\s+(\w+)"),
+    re.compile(r"^func\s+(?:\([^)]*\)\s*)?(\w+)"),
+]
+
+
+def _definition_name(line):
+    for pat in DEFINITION_RES:
+        m = pat.match(line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def enclosing_definition(hunk):
+    """The function or class the hunk's first code change sits in, or None.
+
+    Walks the hunk in order and remembers the last definition line it passed.
+    When the hunk shows none before the change, falls back to the function
+    name git puts after the @@ header. Comment and blank lines are skipped
+    when looking for the first change.
+    """
+    last = None
+    for kind, text in hunk.body:
+        name = _definition_name(text)
+        if kind == " ":
+            last = name or last
+            continue
+        if not text.strip() or _is_comment_line(text):
+            continue
+        return name or last or _definition_name(hunk.header.split("@@")[-1].strip())
+    return None
+
+
+def _join_names(names, limit=4):
+    if len(names) > limit:
+        names = names[:limit] + [f"{len(names) - limit} more"]
+    if len(names) == 1:
+        return names[0]
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def classify_file_path(path, rules):
+    """The first path rule in rules.json (in precedence order) that matches the
+    file's path, as a Signal, or None.
+
+    Example: .github/workflows/ci.yml matches ci_config (Stop).
+    """
+    for r in rules["path_rules"]:
+        if re.search(r["path"], path):
+            return Signal(r["pile"], r["reason"], r["name"])
+    return None
+
+
 def classify_hunk_content(hunk, rules, path=""):
+    """A Signal for every content rule in rules.json whose pattern matches the
+    hunk's changed lines. A code_only rule ignores comments and imports; an
+    exclude_path rule skips files its pattern matches.
+
+    Example: an added "except:" line matches broad_except (Look).
+    """
     signals = []
     added_text = "\n".join(hunk.added)
     removed_text = "\n".join(hunk.removed)
     texts = {"added": added_text, "removed": removed_text, "both": added_text + "\n" + removed_text}
-    for rule in rules["content_rules"]:
-        if rule.get("exclude_path") and re.search(rule["exclude_path"], path):
+    for r in rules["content_rules"]:
+        if r.get("exclude_path") and re.search(r["exclude_path"], path):
             continue
-        text = texts[rule.get("target", "added")]
-        if rule.get("code_only"):
-            changed = {"added": hunk.added, "removed": hunk.removed}.get(rule.get("target"), hunk.added + hunk.removed)
+        text = texts[r.get("target", "added")]
+        if r.get("code_only"):
+            changed = {"added": hunk.added, "removed": hunk.removed}.get(r.get("target"), hunk.added + hunk.removed)
             text = "\n".join(_strip_inline_comment(l) for l in _code_lines(changed) if not _is_import_line(l))
-        if re.search(rule["pattern"], text, re.MULTILINE):
-            signals.append(Signal(rule["pile"], rule["reason"], rule["name"]))
+        if re.search(r["content"], text, re.MULTILINE):
+            signals.append(Signal(r["pile"], r["reason"], r["name"]))
     return signals
 
 
-# A value that stands for another value rather than being one: ${VAR}, $VAR, {{ var }}, <your-key>, %(var)s.
+# ============================================================================
+# SECRETS AND CREDENTIALS -> Stop
+#
+# A credential in a diff is leaked as soon as it is pushed. A value that is
+# plainly a test value goes to Look instead.
+# ============================================================================
+
+
 # A value that stands for another value rather than being one: ${VAR}, $VAR, $(command), {{ var }},
 # <your-key>, %(var)s.
 SECRET_REFERENCE_RE = re.compile(r"^(\$[{(]?\w|\$\(|\{\{|<|%\(|process\.env|os\.environ)")
-# The whole quoted literal, spaces and escaped quotes included.
+
+
 # The whole quoted literal, and it must be the whole value: "abc".trim() or "abc" + x is not a literal.
 SECRET_QUOTED_VALUE = (
     r"""["']?\s*[:=]\s*(?P<quote>["'`])(?P<value>(?:\\.|(?!(?P=quote))[^\\])*)(?P=quote)"""
     r"""(?=\s*(?:[,;)}\]]|$|#|//|/\*))"""
 )
+
+
 SHELL_FILE_RE = re.compile(r"(?i)\.(sh|bash|zsh)$|(^|/)\.env(\..+)?$|\.env$")
+
+
 SECRET_UNQUOTED_VALUE = r"""["']?\s*[:=]\s*(?P<value>[^\s"'`#,;]+)"""
+
+
 PREFIX_BOUNDARY = r"(?<![A-Za-z0-9_\-])"
 
 
@@ -287,8 +435,11 @@ def detect_secret(hunk, path, rules):
     count anywhere, quoted or not. Judged by the value alone: a value holding
     a fake marker (test, example, ...) or far shorter than a real key of its
     prefix is a test value.
+
+    Example: password = "correct horse battery staple" is a Stop;
+    password = settings.DB_PASSWORD is nothing; "sk-ant-x" is a test value.
     """
-    cfg = rules.get("secrets")
+    cfg = rule(rules, "secret_value")
     if not cfg:
         return None
     is_config = bool(re.search(cfg["config_file_pattern"], path))
@@ -322,6 +473,14 @@ def detect_secret(hunk, path, rules):
     return None
 
 
+# ============================================================================
+# SIGN-IN -> Stop
+#
+# Sign-in code decides who gets in; a mistake locks people out or lets the
+# wrong people in.
+# ============================================================================
+
+
 AUTH_DEFINITION_RES = [
     re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\s*\*?|def)\s+(\w+)\s*[<(]"),
     re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(?:class|interface)\s+(\w+)\s*(?:[<({:]|extends\b|implements\b|$)"),
@@ -333,14 +492,6 @@ AUTH_DEFINITION_RES = [
         r"(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|\w+\s*=>)"
     ),
 ]
-CODE_FILE_RE = re.compile(r"\.(py|js|jsx|mjs|cjs|ts|tsx|go|rb|java|kt|cs|php|rs|swift)$")
-
-
-def _name_words(name):
-    """Lowercase words in a camelCase, PascalCase, snake_case or kebab-case name."""
-    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
-    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
-    return [w.lower() for w in re.split(r"[^A-Za-z0-9]+", spaced) if w]
 
 
 def detect_auth_definition(hunk, path, rules):
@@ -350,10 +501,12 @@ def detect_auth_definition(hunk, path, rules):
 
     Only code files count, and test files are left out: a loginAs() helper in a
     test is not sign-in code.
+
+    Example: "+export function resolveAnthropicAuth(env) {" is sign-in code.
     """
     if _is_test_path(path) or not CODE_FILE_RE.search(path):
         return None
-    words = set(rules["special"].get("auth_words", []))
+    words = set(rule(rules, "auth_definition")["words"])
     names = []
     for line in hunk.added:
         m = next((pat.match(line) for pat in AUTH_DEFINITION_RES if pat.match(line)), None)
@@ -364,7 +517,33 @@ def detect_auth_definition(hunk, path, rules):
     return None
 
 
+# ============================================================================
+# DATA AND MIGRATIONS -> Stop
+#
+# Schema changes and bulk deletes are hard or impossible to undo. (Migration
+# files, bulk deletes and payment code are path and content rules in
+# rules.json; dropped columns are found here.)
+# ============================================================================
+
+
+DROP_COLUMN_TRIGGER_RE = re.compile(r"(?i)drop\s+column|removefield|remove_column|removecolumn")
+
+
+DROP_COLUMN_NAME_RES = [
+    re.compile(r"(?i)drop\s+column\s+[`\"\[]?(\w+)"),
+    re.compile(r"(?i)removefield\([^)]*\bname\s*=\s*[\"'](\w+)[\"']", re.DOTALL),
+    re.compile(r"(?i)remove_column[\s(]+:?\w+\s*,\s*:?(\w+)"),
+    re.compile(r"(?i)removecolumn\([^,]+,\s*[\"'](\w+)[\"']", re.DOTALL),
+]
+
+
 def detect_drop_column(hunk):
+    """Stop when added lines drop a database column: SQL DROP COLUMN, Django
+    RemoveField, Rails remove_column, Knex/TypeORM removeColumn. Names the
+    column when it can.
+
+    Example: ALTER TABLE orders DROP COLUMN legacy_sku -> "Drops column legacy_sku."
+    """
     added_text = "\n".join(hunk.added)
     if not DROP_COLUMN_TRIGGER_RE.search(added_text):
         return None
@@ -375,15 +554,31 @@ def detect_drop_column(hunk):
     return Signal("stop", "Drops a column.", "drop_column")
 
 
+# ============================================================================
+# TESTS -> Stop, Look or Skim
+#
+# A test that asserts less, or is deleted, can hide a bug: Stop. A new test
+# shows what the change claims: Look. Other test edits are routine: Skim.
+# ============================================================================
+
+
 def detect_removed_assertion(hunk, rules):
-    pattern = rules["special"]["assert_pattern"]
+    """Stop when a hunk removes or changes an assertion line.
+
+    Example: "-    assert total == 80".
+    """
+    pattern = rule(rules, "removed_assertion")["pattern"]
     if any(re.search(pattern, l) for l in hunk.removed):
         return Signal("stop", "An assertion was removed or changed.", "removed_assertion")
     return None
 
 
 def detect_removed_test_function(hunk, rules):
-    pattern = rules["special"]["test_function_pattern"]
+    """Stop when a hunk removes a test function and adds none back.
+
+    Example: a removed "def test_refund():" with no new test in its place.
+    """
+    pattern = rule(rules, "test_function")["pattern"]
     removed_defs = [l for l in hunk.removed if re.search(pattern, l)]
     added_defs = [l for l in hunk.added if re.search(pattern, l)]
     if removed_defs and not added_defs:
@@ -392,13 +587,45 @@ def detect_removed_test_function(hunk, rules):
 
 
 def detect_new_test_function(hunk, rules):
-    pattern = rules["special"]["test_function_pattern"]
+    """Look when a hunk adds a test function.
+
+    Example: an added "it('refunds twice', ...)".
+    """
+    pattern = rule(rules, "test_function")["pattern"]
     if any(re.search(pattern, l) for l in hunk.added):
         return Signal("look", "New test functions added.", "new_test_function")
     return None
 
 
+# ============================================================================
+# CODE WORTH A LOOK -> Look
+#
+# Ordinary code changes. New functions are named; anything else gets a
+# one-line description from its text alone. (Dependency manifests and
+# broad exception handlers are path and content rules in rules.json.)
+# ============================================================================
+
+
+NEW_FUNCTION_NAME_RES = [
+    re.compile(r"^\s*(?:async\s+)?def\s+(?!test_)(\w+)\s*\("),
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*(\w+)\s*[<(]"),
+    re.compile(r"^\s*(?:export\s+)?const\s+(\w+)\s*=\s*(?:async\s*)?\("),
+]
+
+
+NEW_FUNCTION_FALLBACK_RES = [
+    re.compile(r"^\s*(?:export\s+)?(?:let|var)\s+\w+\s*=\s*(?:async\s*)?\(.*\)\s*=>"),
+    re.compile(r"^\s*\w+\s*:\s*(?:async\s*)?function\s*\("),
+]
+
+
 def detect_new_function(hunk):
+    """Look when added lines define a function that the removed lines did not.
+    Names every new function. Ignores a definition that was only edited, and
+    any text inside a docstring.
+
+    Example: "+def apply_discount(total):" -> "New function apply_discount() added."
+    """
     removed_names = {_new_function_name(l) for l in hunk.removed} - {None}
     names = []
     for line in hunk.added:
@@ -424,118 +651,23 @@ def _new_function_name(line):
     return None
 
 
-def _join_names(names, limit=4):
-    if len(names) > limit:
-        names = names[:limit] + [f"{len(names) - limit} more"]
-    if len(names) == 1:
-        return names[0]
-    return ", ".join(names[:-1]) + " and " + names[-1]
-
-
-def _is_import_line(line):
-    s = line.strip()
-    if not s:
-        return True
-    return any(pat.match(s) for pat in IMPORT_LINE_RES)
-
-
-def detect_import_only(hunk):
-    changed = hunk.added + hunk.removed
-    if not any(l.strip() for l in changed):
-        return None
-    if all(_is_import_line(l) for l in changed):
-        return Signal("skim", "Only import statements changed.", "import_only")
-    return None
-
-
-# Comments that tools act on. A hunk that touches one is not comment-only.
-DIRECTIVE_COMMENT_RE = re.compile(
-    r"eslint|@ts-|tslint|prettier-ignore|istanbul|c8 ignore|noqa|type:\s*ignore|pylint|pyright|mypy"
-    r"|nolint|rubocop|go:|#!|-\*-|@flow|@jsx|biome-ignore",
-    re.IGNORECASE,
-)
-
-
-def _is_comment_line(line):
-    return bool(COMMENT_LINE_RE.match(line.strip()))
-
-
-def _is_plain_comment_line(line):
-    return _is_comment_line(line) and not DIRECTIVE_COMMENT_RE.search(line)
-
-
-def detect_comment_only(hunk):
-    changed = [l for l in hunk.added + hunk.removed if l.strip()]
-    if changed and all(_is_plain_comment_line(l) for l in changed):
-        return Signal("skim", "Only comments changed.", "comment_only")
-    return None
-
-
-def _definition_name(line):
-    for pat in DEFINITION_RES:
-        m = pat.match(line)
-        if m:
-            return m.group(1)
-    return None
-
-
-def enclosing_definition(hunk):
-    """The function or class the hunk's first code change sits in, or None.
-
-    Walks the hunk in order and remembers the last definition line it passed.
-    When the hunk shows none before the change, falls back to the function
-    name git puts after the @@ header. Comment and blank lines are skipped
-    when looking for the first change.
-    """
-    last = None
-    for kind, text in hunk.body:
-        name = _definition_name(text)
-        if kind == " ":
-            last = name or last
-            continue
-        if not text.strip() or _is_comment_line(text):
-            continue
-        return name or last or _definition_name(hunk.header.split("@@")[-1].strip())
-    return None
-
-
-IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
-TOKEN_RE = re.compile(r"[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|\S")
-STRING_RE = re.compile(r"\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|`[^`]*`")
-KEYWORDS = frozenset(
-    """
-    abstract and as async await break case catch class const continue def default del do elif else enum
-    except export extends false False finally for from func function if implements import in instanceof
-    interface is lambda let new nil None not null of or pass private protected public raise readonly
-    return self static super switch this throw true True try type typeof undefined var void while with
-    yield
-    """.split()
-)
-JSX_ATTR_RE = re.compile(r"(?<=\s)[\w$-]+=(?=[{\"'])")
 LOCAL_DECL_RE = re.compile(r"^(?:const|let|var)\s+(\[[^\]]*\]|\{[^}]*\}|[\w$]+)\s*(?::[^=]+)?=\s*(?:await\s+)?(.*)$")
+
+
 CALL_RE = re.compile(r"^([\w$.]+)\s*\(")
+
+
 COND_PREFIX_RE = re.compile(r"^\{?\s*(!?[\w$.]+(?:\(\))?)\s*&&\s*")
+
+
 WRAP_OPEN_RES = [
     re.compile(r"^\{?\s*(!?[\w$.]+(?:\(\))?)\s*&&\s*\(?$"),
     re.compile(r"^(?:\}\s*else\s+)?if\s*\(\s*(.+?)\s*\)\s*\{?$"),
     re.compile(r"^(?:el)?if\s+(.+?)\s*:$"),
 ]
+
+
 WRAP_CLOSE_RE = re.compile(r"^[)}\]]+;?\}?$|^\}\s*else\s*\{$|^else\s*:$")
-
-
-def _code_lines(lines):
-    """Changed lines that are code: stripped, with blank and plain comment lines left out."""
-    return [l.strip() for l in lines if l.strip() and not _is_plain_comment_line(l)]
-
-
-def _identifiers(lines):
-    seen = []
-    for line in lines:
-        # Strings and JSX attribute names (enabled={...}, id="...") are not names the code uses.
-        for ident in IDENT_RE.findall(JSX_ATTR_RE.sub("", STRING_RE.sub('""', line))):
-            if ident not in KEYWORDS and ident not in seen:
-                seen.append(ident)
-    return seen
 
 
 def _subject(name):
@@ -653,8 +785,10 @@ def describe_identifiers(name, removed, added):
 
 MAX_LISTED_IDENTIFIERS = 6
 
+
 # Files whose lines are data, not code: the describers would read values as names.
 DATA_FILE_RE = re.compile(r"\.(json|ya?ml|toml|csv|tsv|xml|ini|lock|snap|svg)$", re.IGNORECASE)
+
 
 CHANGE_DESCRIBERS = [
     ("identifier_swap", describe_identifier_swap),
@@ -687,7 +821,45 @@ def describe_change(hunk, path=""):
     return Signal("look", f"{where}; no rule describes the change.", "default")
 
 
+# ============================================================================
+# SKIM
+#
+# Changes a reviewer can skip: imports, comments, formatting, renames, and
+# files a tool wrote. (Lockfiles, generated paths, docs and test files are
+# path rules in rules.json.)
+# ============================================================================
+
+
+def detect_import_only(hunk):
+    """Skim when every changed line is an import (or blank).
+
+    Example: "-import os" "+import os, sys".
+    """
+    changed = hunk.added + hunk.removed
+    if not any(l.strip() for l in changed):
+        return None
+    if all(_is_import_line(l) for l in changed):
+        return Signal("skim", "Only import statements changed.", "import_only")
+    return None
+
+
+def detect_comment_only(hunk):
+    """Skim when every changed line is a plain comment. A comment a tool acts on
+    (eslint-disable, noqa, type: ignore) does not count as plain.
+
+    Example: "- # Old wording." "+ # New wording."
+    """
+    changed = [l for l in hunk.added + hunk.removed if l.strip()]
+    if changed and all(_is_plain_comment_line(l) for l in changed):
+        return Signal("skim", "Only comments changed.", "comment_only")
+    return None
+
+
 def detect_formatting_only(hunk):
+    """Skim when the changed lines are the same once whitespace is stripped.
+
+    Example: a block re-indented from 2 spaces to 4.
+    """
     if not hunk.added or not hunk.removed:
         return None
     added_stripped = sorted(l.strip() for l in hunk.added)
@@ -698,12 +870,26 @@ def detect_formatting_only(hunk):
 
 
 def detect_pure_rename(file_diff):
+    """Skim a file that was renamed with no change to its content.
+
+    Example: git's "similarity index 100%" with no hunks.
+    """
     if file_diff.status == "renamed" and not file_diff.hunks:
         return Signal("skim", "File renamed, no content change.", "pure_rename")
     return None
 
 
+# ============================================================================
+# SORTING EACH HUNK
+#
+# Runs every detector on a hunk; the highest pile any of them gives wins.
+# ============================================================================
+
+
 def classify_hunk(file_diff, hunk, rules):
+    """Run every detector on one hunk. Returns the signal with the highest pile
+    (the first one on a tie) and the full list of signals.
+    """
     signals = []
     drop = detect_drop_column(hunk)
     if drop:
@@ -739,6 +925,9 @@ def classify_hunk(file_diff, hunk, rules):
 
 
 def triage(diff_text, rules):
+    """Sort every hunk of a diff: one item per hunk with its pile, reason, rule
+    and every signal that fired.
+    """
     results = []
     for f in parse_diff(diff_text):
         rename_signal = detect_pure_rename(f)
@@ -795,8 +984,12 @@ def summarize(items):
     return counts
 
 
-def skim_category(item):
-    return SKIM_RULE_TO_CATEGORY.get(item.get("rule"), "other")
+# ============================================================================
+# READING ORDER AND ROWS
+#
+# Turns sorted hunks into one row per file, in the order to read them, and
+# suggests how to split a large change.
+# ============================================================================
 
 
 MAX_SPLIT_GROUPS = 4
@@ -927,9 +1120,11 @@ def find_collapse_groups(looks, min_files=4):
 # "New function a() added." or "New functions a(), b() and c() added."
 NEW_FUNCTION_REASON_RE = re.compile(r"^New (functions?) (.+\)(?: and \d+ more)?) added\.$")
 
+
 # Describer reasons start with the name of the code they describe, which keeps
 # its case. Only these English openings are lowercased mid-sentence.
 LOWERCASE_OPENINGS = ("The code ", "Changes ")
+
 
 RULE_TO_PHRASE = {
     "removed_assertion": "assertions removed or changed",
@@ -967,7 +1162,11 @@ def _canonical_phrase(item, file_status):
 
 # "Changes NAME; ..." or "Changes NAME." from describe_identifiers / the default.
 CHANGES_NAME_RE = re.compile(r"^Changes (?!code\b)([\w$.]+)[;.]")
+
+
 SPECIFIC_DESCRIBER_RULES = frozenset({"identifier_swap", "wrapped_in_condition", "return_changed", "added_locals"})
+
+
 NAMES_PER_PHRASE = 3
 
 
@@ -981,10 +1180,6 @@ def _new_function_names(items):
                 if name not in names:
                     names.append(name)
     return names
-
-
-def _is_test_path(path):
-    return bool(re.search(r"(^|/)(test_[^/]*\.py|[^/]*_test\.py|[^/]*\.(test|spec)\.[jt]sx?|__tests__/[^/]*)$", path))
 
 
 def _file_group_reason(file_items, file_status):
@@ -1140,6 +1335,34 @@ def build_rows(items):
     stop_rows = sorted((r for r in rows if r["pile"] == "stop"), key=lambda r: r["sort_key"])
     look_rows = sorted((r for r in rows if r["pile"] == "look"), key=lambda r: r["sort_key"])
     return stop_rows + look_rows
+
+
+# ============================================================================
+# OUTPUT
+#
+# Text, HTML and JSON reports, and the command line.
+# ============================================================================
+
+
+SKIM_CATEGORY_ORDER = ["imports", "comments", "formatting", "generated", "lockfile", "docs", "renames", "other"]
+
+
+SKIM_RULE_TO_CATEGORY = {
+    "import_only": "imports",
+    "comment_only": "comments",
+    "formatting_only": "formatting",
+    "generated_path": "generated",
+    "lockfile": "lockfile",
+    "docs": "docs",
+    "pure_rename": "renames",
+}
+
+
+def skim_category(item):
+    return SKIM_RULE_TO_CATEGORY.get(item.get("rule"), "other")
+
+
+REASON_WRAP_WIDTH = 60
 
 
 def render_rows(rows):

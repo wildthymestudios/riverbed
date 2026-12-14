@@ -33,3 +33,7 @@
 ### Strengths
 
 - The revised tests cover sign-in name suppression in modified files and verify that the short PR #47 fixture rows render on one line. All 85 evals passed locally on Python 3.10, and the worker reported 85 passing on Python 3.8.20.
+
+## Limit ruling
+
+Both Required findings and the round-one note are resolved. The final regression test confirms that a new Stop file containing only sign-in functions retains `sign-in code; new file` in its READ reason. All 86 evals passed locally on Python 3.10, and the worker reported 86 passing on Python 3.8.20.

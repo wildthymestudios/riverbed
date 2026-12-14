@@ -9,7 +9,7 @@ All notable changes to Riverbed are listed here. The format follows
 
 ## [0.9.0] - 2026-12-14
 
-focused-read on large codebases it hasn't seen. Trial runs on six merged
+This release makes focused-read hold up on large codebases it hasn't seen. Trial runs on six merged
 pull requests from microsoft/vscode, fastapi/fastapi and vercel/next.js
 turned up false Stops, missed Stops and an unhelpful reading order. All six
 are now eval cases. The fixes follow a few rules of thumb rather than one
@@ -38,6 +38,8 @@ wrote is Skim. rules.json has 16 rules, down from 18, each with a one-line
 
 ### Changed
 
+- The "False alarm or miss" issue form works for every Riverbed tool,
+  not only focused-read.
 - focused-read: sign-in is decided by what the changed code handles:
   passwords, sign-in tokens (access, refresh, id, session), cookies, auth
   headers, API keys. That is a Stop in a file or new function named for
@@ -76,10 +78,6 @@ wrote is Skim. rules.json has 16 rules, down from 18, each with a one-line
 - The `focused-read` check's comment and summary start with a line saying
   the sort is by rules only, and that running `/riverbed:focused-read` with
   your agent gives a full read.
-
-### Removed
-
-- Removed the wts plugin from the marketplace listing.
 
 ## [0.8.0] - 2026-12-14
 

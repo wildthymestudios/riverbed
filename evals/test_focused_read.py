@@ -232,7 +232,7 @@ def test_stop_file_also_notes_new_function():
     )
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "report on sign-ins")
-    assert "sign-in module; also adds buildReport()" in out
+    assert "authentication module, matched `last_login`; also adds buildReport()" in " ".join(out.split())
     assert out.count("STOP") == 1
 
 
@@ -994,16 +994,16 @@ def _items_by_file(diff_text, task=None):
     return obj, by_file
 
 
-def test_pr47_sign_in_files_stop_for_sign_in():
-    diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
+def test_pr47_authentication_files_stop():
+    diff_text = (CASES_DIR / "12-stop-anthropic-api-authentication" / "change.diff").read_text()
     _, by_file = _items_by_file(diff_text)
     for path in ("lib/ai-check/anthropic-client.ts", "lib/ai-check/anthropic-session.ts"):
         assert all(i["pile"] == "stop" for i in by_file[path]), by_file[path]
-        assert all(i["reason"].startswith("Sign-in ") for i in by_file[path]), by_file[path]
+        assert all(i["reason"].startswith("Authentication ") for i in by_file[path]), by_file[path]
 
 
 def test_pr47_identity_token_pass_through_is_not_a_credential():
-    diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
+    diff_text = (CASES_DIR / "12-stop-anthropic-api-authentication" / "change.diff").read_text()
     _, by_file = _items_by_file(diff_text)
     for path in ("app/api/ai-check/route.ts", "lib/ai-check/output-judge.ts"):
         for item in by_file[path]:
@@ -1012,7 +1012,7 @@ def test_pr47_identity_token_pass_through_is_not_a_credential():
 
 
 def test_pr47_fake_test_values_are_look():
-    diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
+    diff_text = (CASES_DIR / "12-stop-anthropic-api-authentication" / "change.diff").read_text()
     _, by_file = _items_by_file(diff_text)
     (item,) = by_file["lib/ai-check/anthropic-client.test.ts"]
     assert item["pile"] == "look"
@@ -1075,7 +1075,7 @@ def test_generic_sk_dash_words_are_ignored():
     assert not any(rule in ("secret_value", "test_secret_value") for _, rule in sigs)
 
 
-def test_sign_in_file_name_stops_only_with_credential_content():
+def test_authentication_file_name_stops_only_with_credential_content():
     # The name is a hint; what the code does decides.
     for path in (
         "src/OAuthProvider.ts", "src/auth.py", "src/reauth.ts", "src/LoginForm.jsx", "src/SignInButton.tsx",
@@ -1092,7 +1092,7 @@ def test_sign_in_file_name_stops_only_with_credential_content():
 
 
 def test_session_or_identity_file_stops_only_with_credential_content():
-    # A chat session, an agent session or an identity map is not sign-in.
+    # A chat session, an agent session or an identity map is not authentication.
     for path in ("lib/anthropic-session.ts", "src/userSession.ts", "src/vercel_identity.py", "app/Session.tsx", "src/chatSessionsService.ts"):
         items = triage_diff(_one_hunk(path, ["-x = 1", "+x = 2"]))
         assert items[0]["pile"] != "stop", path
@@ -1121,7 +1121,7 @@ def test_auth_content_words_raise_to_look_never_stop():
         items = triage_diff(_one_hunk("src/fetcher.ts", [line]))
         assert items[0]["pile"] == "look", line
         assert items[0]["rule"] == "auth_content", line
-        assert items[0]["reason"] == "Touches sign-in."
+        assert items[0]["reason"].startswith("References authentication or credentials: matched `")
     # Not on imports, docs or lockfiles.
     assert triage_diff(_one_hunk("src/a.ts", ['+import { getVercelOidcToken } from "@vercel/oidc";']))[0]["pile"] == "skim"
     assert triage_diff(_one_hunk("docs/oidc.md", ["+Uses a Bearer token."]))[0]["pile"] == "skim"
@@ -1163,9 +1163,9 @@ def test_auth_definition_needs_code_and_a_real_declaration():
     ):
         diff = _one_hunk("src/a.ts", [line, "+  check(user.password);"])
         assert ("stop", "auth_definition") in _signals(diff), line
-        # A sign-in name alone, with nothing in the code about credentials, is not a Stop.
+        # An authentication word in a name alone, with no credential name in the code, is not a Stop.
         assert "auth_definition" not in {r for _, r in _signals(_one_hunk("src/a.ts", [line, "+  return 1;"]))}, line
-    # A session-named definition is sign-in code only next to credential content.
+    # A session-named definition is authentication logic only next to a credential name.
     for line in ("+export const getSession = async (req) => {", "+class SessionStore:"):
         assert ("stop", "auth_definition") not in _signals(_one_hunk("src/a.ts", [line])), line
     diff = _one_hunk("src/a.ts", ["+export const getSession = async (req) => {", "+  return decode(req.cookies.sid);"])
@@ -1193,15 +1193,23 @@ def test_block_comment_is_not_auth_content():
 
 
 def test_pr47_read_list_has_one_short_reason_per_row():
-    diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
+    diff_text = (CASES_DIR / "12-stop-anthropic-api-authentication" / "change.diff").read_text()
     rows = focused_read.build_rows(triage_diff(diff_text))
     assert [(r["pile"], r["location"], " ".join(r["reason_lines"])) for r in rows] == [
-        ("stop", "lib/ai-check/anthropic-client.ts", "sign-in code; new file — lines 1-91"),
-        ("stop", "lib/ai-check/anthropic-session.ts", "sign-in module — lines 97, 121"),
+        ("stop", "lib/ai-check/anthropic-client.ts", "authentication logic, matched `apiKey` and `ANTHROPIC_API_KEY`; new file — lines 1-91"),
+        (
+            "stop",
+            "lib/ai-check/anthropic-session.ts",
+            "authentication module, matched `identityToken` and `IdentityTokenSource` — lines 97, 121",
+        ),
         # Code before tests; the bigger change first.
-        # Both pass a workload identity token along: credential content, but no sign-in code here.
-        ("look", "lib/ai-check/output-judge.ts", "touches sign-in — lines 479-498"),
-        ("look", "app/api/ai-check/route.ts", "touches sign-in — lines 164-171"),
+        # Both pass a workload identity token along: a credential name, but no authentication definition here.
+        (
+            "look",
+            "lib/ai-check/output-judge.ts",
+            "references authentication or credentials, matched `identityToken` and `IdentityTokenSource` — lines 479-498",
+        ),
+        ("look", "app/api/ai-check/route.ts", "references authentication or credentials, matched `identityToken` — lines 164-171"),
         ("look", "lib/ai-check/anthropic-client.test.ts", "test credential values — lines 1-7"),
     ]
 
@@ -1215,29 +1223,81 @@ def test_specific_phrase_is_dropped_when_the_row_also_says_changes_that_name():
     assert _row(diff) == "changes POST — lines 10, 30"
 
 
-def test_sign_in_definition_names_stay_out_of_the_reason():
+def test_authentication_definition_names_stay_out_of_the_row():
     diff = _file("src/users.ts", _hunk_at(10, [" ", "+export function loginUser(u) {", "+  return u.password;", "+}"]))
-    assert _row(diff) == "sign-in code — lines 10-14"
+    assert _row(diff) == "authentication logic, matched `password` — lines 10-14"
     diff = _file("src/users.ts", _hunk_at(10, [" ", "+export function loginUser(u) {", "+}", "+export function listUsers() {", "+  check(u.password) }"]))
-    assert _row(diff) == "sign-in code; also adds listUsers() — lines 10-14"
+    assert _row(diff) == "authentication logic, matched `password`; also adds listUsers() — lines 10-14"
 
 
 def test_pr47_short_rows_render_on_one_line():
-    diff_text = (CASES_DIR / "12-stop-anthropic-sign-in" / "change.diff").read_text()
+    diff_text = (CASES_DIR / "12-stop-anthropic-api-authentication" / "change.diff").read_text()
     out = focused_read.render_text(triage_diff(diff_text), None)
-    for path, reason in (
-        ("lib/ai-check/anthropic-client.ts", "sign-in code; new file — lines 1-91"),
-        ("lib/ai-check/anthropic-session.ts", "sign-in module — lines 97, 121"),
-        ("lib/ai-check/anthropic-client.test.ts", "test credential values — lines 1-7"),
-        ("lib/ai-check/output-judge.ts", "touches sign-in — lines 479-498"),
-    ):
+    for path, reason in (("lib/ai-check/anthropic-client.test.ts", "test credential values — lines 1-7"),):
         line = next(l for l in out.splitlines() if f" {path} " in l)
         assert line.rstrip().endswith(reason), line
+    diff_text = (CASES_DIR / "05-stop-login-loosened" / "change.diff").read_text()
+    out = focused_read.render_text(triage_diff(diff_text), None)
+    line = next(l for l in out.splitlines() if " src/login.py " in l)
+    assert line.rstrip().endswith("authentication module, matched `is_authorized` — lines 5-6"), line
 
 
-def test_new_file_with_only_sign_in_definitions_says_new_file():
+def test_new_file_with_only_authentication_definitions_says_new_file():
     diff = _file("src/users.ts", _hunk_at(1, ["+export function loginUser(u) {", "+  return u.password;", "+}"]), new=True)
-    assert _row(diff) == "sign-in code; new file — lines 1-5"
+    assert _row(diff) == "authentication logic, matched `password`; new file — lines 1-5"
+
+
+# --- reasons say what was matched, not what the code does ---------------------------------
+
+
+def test_authentication_reasons_name_the_match_and_its_line():
+    # A key for an external API is a credential name, not a user signing in: the reason says only what matched.
+    diff = _file("src/fetcher.ts", _hunk_at(40, [" ", " ", "+  const res = await fetch(url, { headers: { key: accessToken } });"]))
+    (item,) = triage_diff(diff)
+    assert (item["pile"], item["rule"]) == ("look", "auth_content")
+    assert item["reason"] == "References authentication or credentials: matched `accessToken` on line 42."
+    assert item["signals"][0]["matched"] == [{"name": "accessToken", "line": 42, "where": "added"}]
+    # A removed line counts on the old side of the diff.
+    diff = _file("src/fetcher.ts", "@@ -40,2 +40,1 @@\n \n-  send(apiKey);\n")
+    assert triage_diff(diff)[0]["reason"] == "References authentication or credentials: matched `apiKey` on removed line 41."
+
+
+def test_authentication_stop_reasons_name_the_definition_or_the_file():
+    diff = _file("src/users.ts", _hunk_at(10, [" ", "+export function loginUser(u) {", "+  return u.password;", "+}"]))
+    assert triage_diff(diff)[0]["reason"] == (
+        "Authentication logic: matched `password` on line 12; new definition `loginUser` on line 11."
+    )
+    diff = _file("src/session.py", _hunk_at(5, ["+    if not check_password(user, form.password):"]))
+    assert triage_diff(diff)[0]["reason"] == (
+        "Authentication module: matched `check_password` on line 5 and `password` on line 5; file name `session.py`."
+    )
+    # The function the change sits in is named as that, with no line of its own.
+    diff = _file("src/a.py", _hunk_at(5, [" def is_authorized(user):", "-    return user.admin", "+    return user.staff"]))
+    assert triage_diff(diff)[0]["reason"] == (
+        "References authentication or credentials: matched `is_authorized`, the definition the change is in."
+    )
+
+
+def test_reasons_list_three_matches_then_a_count():
+    diff = _file("src/a.ts", _hunk_at(1, ["+f(accessToken, refreshToken, apiKey, password, cookie);"]))
+    assert triage_diff(diff)[0]["reason"] == (
+        "References authentication or credentials: matched `accessToken` on line 1, "
+        "`refreshToken` on line 1, `apiKey` on line 1 and 2 more."
+    )
+
+
+def test_boundary_and_content_reasons_name_the_match_and_its_line():
+    diff = _file("app/server.py", _hunk_at(20, [" ", "+    if len(body) > max_body_size:", "+        raise TooLarge()"]))
+    (item,) = triage_diff(diff)
+    assert (item["pile"], item["rule"]) == ("stop", "request_limits")
+    assert item["reason"] == "Request limits: matched `max_body_size` on line 21."
+    diff = _file("app/cleanup.py", _hunk_at(7, ['+    db.run("DELETE  FROM sessions")']))
+    (item,) = triage_diff(diff)
+    assert (item["pile"], item["rule"]) == ("stop", "delete_data")
+    assert item["reason"] == "Data deletion statement: matched `DELETE FROM` on line 7."
+    diff = _file("app/a.py", _hunk_at(3, ["+try:", "+    run()", "+except:", "+    pass"]))
+    reasons = {s["rule"]: s["reason"] for s in triage_diff(diff)[0]["signals"]}
+    assert reasons["broad_except"] == "A broad exception handler was added: matched `except:` on line 5."
 
 
 # --- other people's codebases (0.9.0) --------------------------------------------------

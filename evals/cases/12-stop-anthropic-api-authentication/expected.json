@@ -1,0 +1,5 @@
+{
+  "expected_overall_pile": "stop",
+  "expected_rule": "auth_definition",
+  "notes": "Trimmed from KidA78/wildthymehudsonvalley PR #47. anthropic-client.ts defines how the client authenticates to the Anthropic API (resolveAnthropicAuth) and anthropic-session.ts is a session module: both are authentication Stops. No user signs in here: the code authenticates to an external API, so the reasons name the matched identifiers rather than calling it sign-in. const identityToken = vercelIdentityForRequest() and the doc comment naming it are pass-throughs, not credentials. The test file's sk-ant-x, sk-ant-api03-test and sk-ant-oat01-minted-${n} are test values: Look, not Stop."
+}

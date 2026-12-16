@@ -52,6 +52,12 @@ class Signal:
     rule: str
     # Every name the reason is about, uncapped (the reason text may say "and N more").
     names: list = field(default_factory=list)
+    # What a matching rule found, so the reason can say what was matched rather
+    # than what the code is for: {"name", "line", "where"}, where is "added" or
+    # "removed" (a changed line; line counts on that side of the diff),
+    # "enclosing" (the definition the change sits in), "definition" (a
+    # definition the hunk adds) or "file" (the file's name; line is None).
+    matched: list = field(default_factory=list)
 
 
 @dataclass
@@ -85,6 +91,33 @@ class Hunk:
                 [(i, t) for i, (k, t) in enumerate(self.body) if k in (" ", side) and i not in self.prose], self.python
             )
         return self._views[side]
+
+    def line_number(self, index):
+        """The line number of body[index]: in the new file for an added or
+        unchanged line, in the old file for a removed one.
+
+        Example: in "@@ -10,3 +12,3 @@", body [" a", "-b", "+c"] -> 12, 11, 13.
+        """
+        m = HUNK_HEADER_RE.match(self.header)
+        old, new = (int(m.group(1)), int(m.group(3))) if m else (self.start_line, self.start_line)
+        for kind, _ in self.body[:index]:
+            if kind in (" ", "-"):
+                old += 1
+            if kind in (" ", "+"):
+                new += 1
+        return old if self.body[index][0] == "-" else new
+
+    def changed_code(self):
+        """(index into body, code) for every changed code line: the added lines,
+        then the removed ones (see code_view)."""
+        added = [(i, code) for i, code in self.code_view("+") if self.body[i][0] == "+"]
+        removed = [(i, code) for i, code in self.code_view("-") if self.body[i][0] == "-"]
+        return added + removed
+
+    def match_at(self, name, index):
+        """A Signal.matched entry for a name found on body[index]."""
+        where = "removed" if self.body[index][0] == "-" else "added"
+        return {"name": name, "line": self.line_number(index), "where": where}
 
     def side_code(self, side):
         """The code lines of one side, unchanged lines included (see code_view)."""
@@ -371,10 +404,57 @@ def rule(rules, name):
     return rules["by_name"][name]
 
 
-def outcome(rules, rule_name, result, names=None):
-    """A Signal for one of a rule's outcomes in rules.json, with its pile and reason."""
+def outcome(rules, rule_name, result, names=None, matched=None):
+    """A Signal for one of a rule's outcomes in rules.json, with its pile and
+    reason. With matched, the reason says what was matched (see matched_reason)."""
     pile, reason = rule(rules, rule_name)["outcomes"][result]
-    return Signal(pile, reason, result, list(names or []))
+    return Signal(pile, matched_reason(reason, matched), result, list(names or []), list(matched or []))
+
+
+# How many matches a reason lists before it says "and N more".
+MATCHES_PER_REASON = 3
+
+
+def _describe_match(m):
+    """One match in the code as words: "`accessToken` on line 42"."""
+    if m["where"] == "removed":
+        return f"`{m['name']}` on removed line {m['line']}"
+    if m["where"] == "enclosing":
+        return f"`{m['name']}`, the definition the change is in"
+    return f"`{m['name']}` on line {m['line']}"
+
+
+# Matches found in the code itself; the others are names of a new definition or of the file.
+CODE_MATCHES = ("added", "removed", "enclosing")
+
+
+def matched_reason(label, matched):
+    """A rule's label followed by what it matched, or the label alone when
+    there is no match to name. Says where the text was found, never what the
+    code does with it. Matches in the code come first, then the names of new
+    definitions and of the file that also matched. A name that is both (a new
+    definition whose own name is the match) is said once, as a definition.
+
+    Example: ("References authentication or credentials.", [accessToken on line 42])
+    -> "References authentication or credentials: matched `accessToken` on line 42."
+    """
+    matched = matched or []
+    definitions = [m for m in matched if m["where"] == "definition"]
+    files = [m for m in matched if m["where"] == "file"]
+    named = {(m["name"], m["line"]) for m in definitions}
+    in_code = [m for m in matched if m["where"] in CODE_MATCHES and (m["name"], m["line"]) not in named]
+    parts = []
+    if in_code:
+        parts.append(_join_names([_describe_match(m) for m in in_code], limit=MATCHES_PER_REASON))
+    if definitions:
+        noun = "new definition" if len(definitions) == 1 else "new definitions"
+        listed = _join_names([f"`{m['name']}` on line {m['line']}" for m in definitions], limit=MATCHES_PER_REASON)
+        parts.append(f"{noun} {listed}")
+    if files:
+        parts.append(f"file name `{files[0]['name']}`")
+    if not parts:
+        return label
+    return f"{label.rstrip('.')}: matched {'; '.join(parts)}."
 
 
 # ============================================================================
@@ -599,19 +679,6 @@ def _line_names(line):
     return names
 
 
-def _changed_code_identifiers(hunk):
-    """The names (see _line_names) on changed code lines; comments, docstrings
-    and imports left out."""
-    idents = []
-    for line in hunk.added_code + hunk.removed_code:
-        if _is_import_line(line):
-            continue
-        for ident in _line_names(line):
-            if ident not in idents:
-                idents.append(ident)
-    return idents
-
-
 # A line that starts a named definition. Used to say which function or class
 # a hunk changes. Top-level const/let/var only (no indent), so a local
 # variable inside a function is not mistaken for the thing being changed.
@@ -679,17 +746,25 @@ def classify_file_path(path, rules):
 def classify_hunk_content(hunk, rules, path=""):
     """A Signal for every content rule in rules.json whose pattern matches the
     hunk's changed code (target: added, removed or both; see Hunk.code_view),
-    so a pattern in a comment or docstring does not count.
+    so a pattern in a comment or docstring does not count. The reason names
+    the text the pattern matched and its line.
 
-    Example: an added "except:" line matches broad_except (Look).
+    Example: an added "except:" on line 9 matches broad_except (Look):
+    "A broad exception handler was added: matched `except:` on line 9."
     """
     signals = []
-    added_text = "\n".join(hunk.added_code)
-    removed_text = "\n".join(hunk.removed_code)
-    texts = {"added": added_text, "removed": removed_text, "both": added_text + "\n" + removed_text}
+    changed = hunk.changed_code()
+    sides = {"added": "+", "removed": "-"}
     for r in rules["content_rules"]:
-        if re.search(r["content"], texts[r.get("target", "added")], re.MULTILINE):
-            signals.append(Signal(r["pile"], r["reason"], r["name"]))
+        target = r.get("target", "added")
+        lines = [(i, code) for i, code in changed if target == "both" or hunk.body[i][0] == sides[target]]
+        text = "\n".join(code for _, code in lines)
+        m = re.search(r["content"], text, re.MULTILINE)
+        if m:
+            # The line the match starts on: count the joined lines before it.
+            index = lines[text.count("\n", 0, m.start())][0]
+            matched = [hunk.match_at(" ".join(m.group(0).split()), index)]
+            signals.append(Signal(r["pile"], matched_reason(r["reason"], matched), r["name"], [], matched))
     return signals
 
 
@@ -784,12 +859,15 @@ def detect_secret(hunk, path, rules):
 
 
 # ============================================================================
-# SIGN-IN -> Stop or Look
+# AUTHENTICATION AND CREDENTIALS -> Stop or Look
 #
-# Sign-in code decides who gets in; a mistake locks people out or lets the
-# wrong people in. Decided by what the changed code handles (passwords,
-# sign-in tokens, cookies, auth headers). A sign-in name on the file or on a
-# new definition only raises that from Look to Stop; a name alone is nothing.
+# Code that authenticates decides who or what gets in; a mistake locks people
+# out or lets the wrong caller in. Matched on what the changed code names
+# (passwords, tokens, cookies, auth headers, API keys), which cannot tell
+# signing a user in from calling an API with a key, so the reasons say what
+# was matched and nothing more. An authentication word in the name of the
+# file or of a new definition only raises a match from Look to Stop; a name
+# alone is nothing.
 # ============================================================================
 
 
@@ -806,66 +884,95 @@ AUTH_DEFINITION_RES = [
 ]
 
 
-def has_credential_content(hunk, rules):
-    """True when changed code handles credentials: passwords, sign-in tokens,
-    cookies, auth headers, API keys.
+def credential_matches(hunk, rules):
+    """Where changed code names a credential: passwords, tokens, cookies,
+    auth headers, API keys. A list of Signal.matched entries, one per name,
+    first occurrence first; empty when there is none.
 
     Reads names (identifiers, and one-word strings such as a header name) on
     changed code lines, and the name of an existing function the change sits
     in: a change inside is_authorized() changes who is authorized. (A function
     the hunk adds is a name, not content.) Ignores comments, docstrings, imports and prose in
-    strings, so log("login failed") is not credential content. A bare "token"
+    strings, so log("login failed") is not a match. A bare "token"
     is not enough (a cancellation token, a count of model tokens); it needs a
     qualifier such as access, refresh, id or session.
 
-    Example: headers["Authorization"] = f"Bearer {accessToken}" -> True.
+    Example: line 42, headers["Authorization"] = f"Bearer {accessToken}"
+    -> Authorization and accessToken, both on line 42.
     """
     cfg = rule(rules, "sign_in")
     words, pairs = set(cfg["content_words"]), cfg["content_pairs"]
     added_definitions = {_definition_name(t) for i, (k, t) in enumerate(hunk.body) if k == "+" and i not in hunk.prose}
-    names = [n for n in _changed_code_identifiers(hunk) if n not in added_definitions]
+    found, seen = [], set()
+    for i, line in hunk.changed_code():
+        if _is_import_line(line):
+            continue
+        for name in _line_names(line):
+            if name in seen:
+                continue
+            seen.add(name)
+            if name not in added_definitions and _words_match(_name_words(name), words, pairs, adjacent=True):
+                found.append(hunk.match_at(name, i))
     enclosing = enclosing_definition(hunk)
-    if enclosing and enclosing not in added_definitions:
-        names.append(enclosing)
-    return any(_words_match(_name_words(i), words, pairs, adjacent=True) for i in names)
+    if enclosing and enclosing not in added_definitions and enclosing not in seen:
+        if _words_match(_name_words(enclosing), words, pairs, adjacent=True):
+            found.append({"name": enclosing, "line": None, "where": "enclosing"})
+    return found
+
+
+def has_credential_content(hunk, rules):
+    """True when changed code names a credential (see credential_matches)."""
+    return bool(credential_matches(hunk, rules))
 
 
 def _sign_in_definitions(hunk, cfg):
-    """Names of definitions the hunk adds whose names have a sign-in word."""
-    names = []
+    """Definitions the hunk adds whose names have an authentication word, as
+    (name, index into body) pairs."""
+    found = []
     for i, (kind, line) in enumerate(hunk.body):
         if kind != "+" or i in hunk.prose:
             continue
         m = next((pat.match(line) for pat in AUTH_DEFINITION_RES if pat.match(line)), None)
-        if m and m.group(1) not in names and _words_match(_name_words(m.group(1)), cfg["name_words"], cfg["name_pairs"], adjacent=True):
-            names.append(m.group(1))
-    return names
+        if m and m.group(1) not in [n for n, _ in found] and _words_match(_name_words(m.group(1)), cfg["name_words"], cfg["name_pairs"], adjacent=True):
+            found.append((m.group(1), i))
+    return found
 
 
 def detect_sign_in(hunk, path, rules):
-    """Sign-in by what the code does; names are only a hint.
+    """Authentication by what the changed code names; names of files and
+    definitions are only a hint.
 
-    Matches changed code that handles credentials (see has_credential_content).
-    In product code that also names sign-in, it is a Stop: a new definition
-    named with a sign-in word (auth_definition, names kept in the signal), or a
-    file named with one (auth_module). Otherwise it is a Look (auth_content).
-    Ignores docs and examples (tests get at most a Look), and a sign-in name with no credential
-    content: a chat session or an agent session is not sign-in.
+    Matches changed code that names a credential (see credential_matches).
+    In product code that also has an authentication word in a name, it is a
+    Stop: a new definition named with one (auth_definition, "Authentication
+    logic", names kept in the signal), or a file named with one (auth_module,
+    "Authentication module"). Otherwise it is a Look (auth_content,
+    "References authentication or credentials"). Every reason names what it
+    matched and where. Ignores docs and examples (tests get at most a Look),
+    and an authentication word in a name with nothing matched in the code: a
+    chat session or an agent session is not a match.
 
-    Example: in src/auth/session.ts, "+  res.setHeader('Set-Cookie', token)"
-    -> Stop, auth_module. The same line in src/util/http.ts -> Look.
+    Example: line 12 of src/auth/session.ts, "+  res.setHeader('Set-Cookie', token)"
+    -> Stop, "Authentication module: matched `Cookie` on line 12; file name
+    `session.ts`." The same line in src/util/http.ts -> Look, "References
+    authentication or credentials: matched `Cookie` on line 12."
     """
-    if not _is_code_not_example(path) or not has_credential_content(hunk, rules):
+    if not _is_code_not_example(path):
+        return None
+    matched = credential_matches(hunk, rules)
+    if not matched:
         return None
     cfg = rule(rules, "sign_in")
     if _is_product_code(path):
-        names = _sign_in_definitions(hunk, cfg)
-        if names:
-            return outcome(rules, "sign_in", "auth_definition", names)
-        stem = Path(path).name.split(".")[0]
-        if _words_match(_name_words(stem), cfg["name_words"], cfg["name_pairs"], adjacent=True):
-            return outcome(rules, "sign_in", "auth_module")
-    return outcome(rules, "sign_in", "auth_content")
+        definitions = _sign_in_definitions(hunk, cfg)
+        if definitions:
+            names = [n for n, _ in definitions]
+            entries = [{"name": n, "line": hunk.line_number(i), "where": "definition"} for n, i in definitions]
+            return outcome(rules, "sign_in", "auth_definition", names, matched + entries)
+        file_name = Path(path).name
+        if _words_match(_name_words(file_name.split(".")[0]), cfg["name_words"], cfg["name_pairs"], adjacent=True):
+            return outcome(rules, "sign_in", "auth_module", matched=matched + [{"name": file_name, "line": None, "where": "file"}])
+    return outcome(rules, "sign_in", "auth_content", matched=matched)
 
 
 # ============================================================================
@@ -934,20 +1041,22 @@ def detect_boundary(hunk, path, rules):
     passing a setting along, or a field's type, is not a Stop. Ignores
     comments, docstrings, imports, strings that are not keys
     (log("socket")), and tests, docs and examples. The names that matched
-    are kept in the signal.
+    are kept in the signal, and the reason says which and on what line: a
+    vocabulary match, not a reading of what the code enforces.
 
-    Example: "+    if len(body) > max_body_size:" -> Stop, request_limits.
+    Example: line 12, "+    if len(body) > max_body_size:"
+    -> Stop, "Request limits: matched `max_body_size` on line 12."
     """
     if not _is_product_code(path):
         return None
     section = rules["sections"]["limits_and_protections"]
     needs = {"decision": re.compile(section["decision_pattern"]), "call": re.compile(section["call_pattern"])}
-    lines = [l for l in hunk.added_code + hunk.removed_code if not _is_import_line(l)]
+    lines = [(i, l) for i, l in hunk.changed_code() if not _is_import_line(l)]
     for rule_name in BOUNDARY_RULES:
         r = rule(rules, rule_name)
         unless = set(r.get("unless_words", []))
-        names = []
-        for line in lines:
+        names, matched = [], []
+        for i, line in lines:
             if not needs[r["needs"]].search(STRING_RE.sub('""', line)):
                 continue
             for ident in _line_names(line):
@@ -956,8 +1065,9 @@ def detect_boundary(hunk, path, rules):
                     continue
                 if _words_match(words, r["words"], r["pairs"]):
                     names.append(ident)
+                    matched.append(hunk.match_at(ident, i))
         if names:
-            return Signal(r["pile"], r["reason"], r["name"], names)
+            return Signal(r["pile"], matched_reason(r["reason"], matched), r["name"], names, matched)
     return None
 
 
@@ -1712,6 +1822,33 @@ def _canonical_phrase(item, file_status):
     return reason[0].lower() + reason[1:]
 
 
+# A reason from matched_reason: the rule's label, then what it matched.
+MATCHED_REASON_RE = re.compile(r"^(.+?): matched ")
+
+
+def _matched_names(item):
+    """The names the item's rule matched in the code, from its signal."""
+    for sig in item.get("signals", []):
+        if sig["rule"] == item["rule"]:
+            matched = sig.get("matched", [])
+            # A new definition matched by its own name is not listed: the row does not list new definitions.
+            named = {(m["name"], m["line"]) for m in matched if m["where"] == "definition"}
+            return [m["name"] for m in matched if m["where"] in CODE_MATCHES and (m["name"], m["line"]) not in named]
+    return []
+
+
+def _matched_phrase(label, names):
+    """A row's phrase for a rule that matched names: its label, lowercased,
+    and the names merged across the file's hunks, without line numbers (the
+    row gives the lines).
+
+    Example: ("References authentication or credentials", ["accessToken"])
+    -> "references authentication or credentials, matched `accessToken`".
+    """
+    listed = _join_names([f"`{n}`" for n in names], limit=NAMES_PER_PHRASE)
+    return f"{label[0].lower()}{label[1:]}, matched {listed}"
+
+
 # "Changes NAME; ..." or "Changes NAME." from describe_identifiers / the default.
 CHANGES_NAME_RE = re.compile(r"^Changes (?!code\b)([\w$.]+)[;.]")
 
@@ -1753,6 +1890,8 @@ def _file_group_reason(file_items, file_status):
     is_test = _is_test_path(path)
 
     rule_phrases, specific, changed, new_tests = [], [], [], False
+    # Rules whose reasons name what they matched: one phrase per label, names merged.
+    matched_by_label = {}
     for it in sorted(primary_items, key=_item_start):
         rule = it["rule"]
         if rule == "new_test_function":
@@ -1767,10 +1906,18 @@ def _file_group_reason(file_items, file_status):
             m = CHANGES_NAME_RE.match(it["reason"])
             if m and m.group(1) not in changed:
                 changed.append(m.group(1))
+        elif rule not in RULE_TO_PHRASE and MATCHED_REASON_RE.match(it["reason"]):
+            label = MATCHED_REASON_RE.match(it["reason"]).group(1)
+            if label not in matched_by_label:
+                matched_by_label[label] = []
+                rule_phrases.append(("matched", label))
+            names = matched_by_label[label]
+            names.extend(n for n in _matched_names(it) if n not in names)
         else:
             phrase = _canonical_phrase(it, file_status)
             if phrase and phrase not in rule_phrases:
                 rule_phrases.append(phrase)
+    rule_phrases = [_matched_phrase(p[1], matched_by_label[p[1]]) if isinstance(p, tuple) else p for p in rule_phrases]
     if file_pile == "look":
         new_tests = new_tests or any(i["rule"] == "new_test_function" for i in look_items)
 
@@ -1779,7 +1926,7 @@ def _file_group_reason(file_items, file_status):
     specific = [ph for ph in specific if re.sub(r"'s$", "", ph.split(" ", 1)[0]) not in changed]
     phrases = list(rule_phrases) + specific
     new_names = [] if is_test else _new_function_names(file_items)
-    # "sign-in code" already covers the sign-in definitions; their names stay out of the reason.
+    # "authentication logic" already covers the definitions it matched; their names stay out of the reason.
     sign_in_names = {n for it in file_items for sig in it.get("signals", []) if sig["rule"] == "auth_definition" for n in sig.get("names", [])}
     defines_functions = bool(new_names)
     new_names = [n for n in new_names if n not in sign_in_names]

@@ -1,5 +1,5 @@
 {
-  "_comment": "focused-read's rules, in the same sections and order as focused_read.py. Every rule has a name and a one-line why. A rule that gives one result has a pile and a reason; one that gives several lists them under outcomes, each named as it appears in a report's rule field. A rule with path matches the file's path, and one with content matches the hunk's changed lines; the detector in that rule's section of focused_read.py reads the rest. Precedence orders only the path and content rules: when several path rules match one file the first wins, and content rules report in that order. Across everything that fires on a hunk, the highest pile wins; on a tie, the first in focused_read.py's classify_hunk order (detectors, then content rules, then tests, new functions, path rules). Words and pairs match the words of a name split on camelCase, snake_case and kebab-case, so accessToken is access + token.",
+  "_comment": "focused-read's rules, in the same sections and order as focused_read.py. Every rule has a name and a one-line why. A rule that gives one result has a pile and a reason; one that gives several lists them under outcomes, each named as it appears in a report's rule field. A rule with path matches the file's path, and one with content matches the hunk's changed lines; the detector in that rule's section of focused_read.py reads the rest. Precedence orders only the path and content rules: when several path rules match one file the first wins, and content rules report in that order. Across everything that fires on a hunk, the highest pile wins; on a tie, the first in focused_read.py's classify_hunk order (detectors, then content rules, then tests, new functions, path rules). Words and pairs match the words of a name split on camelCase, snake_case and kebab-case, so accessToken is access + token. A rule that matches names or text in changed code (the content rules, the authentication rule and the limits and protections rules) gives its reason as a label, then what it matched and on which line: the label names a category, and the match is the evidence.",
   "precedence": [
     "secrets_file",
     "deploy_config",
@@ -49,17 +49,17 @@
     ]
   },
   "sign_in": {
-    "about": "Sign-in code decides who gets in. A mistake there locks people out or lets the wrong people in.",
+    "about": "Code that authenticates decides who or what gets in. A mistake there locks people out or lets the wrong caller in. These rules match names in the code, which cannot tell signing a user in from calling an API with a key, so each reason says what it matched.",
     "rules": [
       {
         "name": "sign_in",
-        "why": "What the code handles decides sign-in, not what the file is called: a chat session is not a login session.",
+        "why": "What the changed code names decides a match, not what the file is called: a chat session is not a login session.",
         "outcomes": {
-          "auth_definition": ["stop", "Sign-in code."],
-          "auth_module": ["stop", "Sign-in module."],
-          "auth_content": ["look", "Touches sign-in."]
+          "auth_definition": ["stop", "Authentication logic."],
+          "auth_module": ["stop", "Authentication module."],
+          "auth_content": ["look", "References authentication or credentials."]
         },
-        "_comment": "Changed code that handles credentials (content_words and content_pairs, in names or in one-word strings such as a header name) is worth a Look in any code file outside docs and examples. It is a Stop when product code also names sign-in: a new definition or the file named with a name_words or ambiguous word (auth_definition, then auth_module). A name with no credential content is nothing. Pairs here need their words next to each other, in order.",
+        "_comment": "Changed code that names a credential (content_words and content_pairs, in names or in one-word strings such as a header name) is worth a Look in any code file outside docs and examples. It is a Stop when product code also has a name_words word in a name: a new definition or the file (auth_definition, then auth_module). A name with no credential match is nothing. Pairs here need their words next to each other, in order. Each reason is the outcome's label, then the names matched and their lines.",
         "name_words": [
           "auth", "authn", "authz", "oauth", "reauth", "login", "logout", "signin", "signout", "signon",
           "sso", "password", "passwd", "credential", "credentials", "authenticate", "authentication",
@@ -101,8 +101,8 @@
       {
         "name": "delete_data",
         "pile": "stop",
-        "reason": "Bulk data deletion.",
-        "why": "Bulk deletes remove data that may not come back.",
+        "reason": "Data deletion statement.",
+        "why": "Delete and truncate statements remove data that may not come back. The pattern does not read a WHERE clause, so it cannot tell a bulk delete from a single row.",
         "content": "(?i)(delete\\s+from|truncate\\s+table|\\.destroy_all\\(|\\.objects\\.all\\(\\)\\.delete\\()",
         "target": "added"
       },

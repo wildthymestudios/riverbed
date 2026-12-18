@@ -74,7 +74,7 @@ jobs:
             echo "$marker"
             echo "### focused-read"
             echo
-            echo "Sorted by rules only. For a full read, run \`/riverbed:focused-read\` with your agent."
+            echo "Sorted by rules only. For a full read, ask your agent to run the focused-read skill on this change (\`/riverbed:focused-read\` in Claude Code)."
             echo
             if [ "${{ steps.diff.outputs.ok }}" = "true" ]; then
               # --task= keeps a title that starts with "-" from reading as an option.

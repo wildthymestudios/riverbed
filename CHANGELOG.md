@@ -13,6 +13,9 @@ All notable changes to Riverbed are listed here. The format follows
   Install now starts with the plain clone-and-run route, then a new "Use
   it with your agent" section (one sentence to give any agent, and where
   Codex reads skill folders), then the Claude Code plugin.
+- The focused-read comment on pull requests no longer assumes Claude Code.
+  It now says to ask your agent to run the focused-read skill, and gives
+  `/riverbed:focused-read` as the Claude Code command.
 - focused-read: clearer labels for authentication matches. The rules
   match credential names in the code (`apiKey`, `accessToken`, cookies,
   auth headers), which cannot tell a user signing in from code calling an

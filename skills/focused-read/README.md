@@ -49,10 +49,15 @@ SKIM: 2 hunks
 
 Stops come from what the changed code does, not from file names alone:
 
-- sign-in code: changed code that handles passwords, sign-in tokens,
-  cookies or auth headers, in a file or a new function named for sign-in
-  (auth, login, session, account, ...). The name alone is not enough: a
-  chat session is not sign-in. The same code anywhere else is a Look.
+- authentication logic or an authentication module: changed code that
+  names passwords, access tokens, cookies, auth headers or API keys, in a
+  file or a new function whose name has an authentication word (auth,
+  login, session, account, ...). The name alone is not enough: a chat
+  session is not a match. The same code anywhere else is a Look,
+  "references authentication or credentials". These rules match names, so
+  they cannot tell a user signing in from code calling an API with a key;
+  each reason says what it matched and on which line, for example
+  "matched `accessToken` on line 42".
 - a committed credential, a dropped column or a migration, CI and
   deployment config.
 - a test that loses or changes an assertion, or a deleted test file.

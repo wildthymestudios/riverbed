@@ -7,6 +7,46 @@ All notable changes to Riverbed are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- focused-read: clearer labels for authentication matches. The rules
+  match credential names in the code (`apiKey`, `accessToken`, cookies,
+  auth headers), which cannot tell a user signing in from code calling an
+  API with a key, so the labels no longer say "sign-in". "Sign-in code" is
+  now "Authentication logic", "Sign-in module" is "Authentication module"
+  and "Touches sign-in" is "References authentication or credentials".
+  "Test credential values" is unchanged.
+- focused-read: reasons now name the matched identifier and its line, for
+  example "References authentication or credentials: matched `accessToken`
+  on line 42." This applies to the authentication rules (`auth_definition`,
+  `auth_module`, `auth_content`), the limits and protections rules
+  (`request_limits`, `access_rules`, `transport`) and the content rules
+  (`delete_data`, `broad_except`). `auth_definition` and `auth_module` also
+  name the new definition or the file name that matched. A row in READ IN
+  THIS ORDER lists up to three matched names, without line numbers.
+- focused-read: `delete_data` reads "Data deletion statement" instead of
+  "Bulk data deletion". Its pattern does not read a WHERE clause, so it
+  cannot tell a bulk delete from a single row.
+- No hunk changes pile. Every hunk in the tests and eval cases lands in the
+  same pile, with the same rule, as before.
+- Output you may see change:
+  - The `reason` of these rules' items, and the `reason` of their rows in
+    `read_order`, in JSON, text and HTML reports. Anything that matches on
+    the old wording ("Sign-in code.", "Touches sign-in.", "Request
+    limits.", ...) needs updating; the `rule` field is unchanged and is the
+    stable thing to match on.
+  - Each signal in the JSON `items` has a new `matched` key: a list of
+    `{"name", "line", "where"}`, where `where` is `added`, `removed`,
+    `enclosing`, `definition` or `file`. It is empty for rules that do not
+    match names or text.
+  - Eval cases `12-stop-anthropic-sign-in` and
+    `15-stop-vscode-session-files-not-sign-in` are renamed
+    `12-stop-anthropic-api-authentication` and
+    `15-stop-vscode-session-files-not-authentication`.
+  - rules.json keeps the `sign_in` section and rule name, so a custom
+    rules file passed with `--rules` still loads. Its own labels are used,
+    followed by what matched.
+
 ## [0.9.0] - 2026-12-14
 
 This release makes focused-read hold up on large codebases it hasn't seen. Trial runs on six merged

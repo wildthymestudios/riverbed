@@ -9,6 +9,10 @@ All notable changes to Riverbed are listed here. The format follows
 
 ### Changed
 
+- README: Riverbed is presented for anyone working with coding agents.
+  Install now starts with the plain clone-and-run route, then a new "Use
+  it with your agent" section (one sentence to give any agent, and where
+  Codex reads skill folders), then the Claude Code plugin.
 - focused-read: clearer labels for authentication matches. The rules
   match credential names in the code (`apiKey`, `accessToken`, cookies,
   auth headers), which cannot tell a user signing in from code calling an

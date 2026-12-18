@@ -9,6 +9,10 @@ All notable changes to Riverbed are listed here. The format follows
 
 ### Changed
 
+- focused-read: SKILL.md now tells the agent to stay in the repository
+  under review and call focused_read.py by its absolute path. It used to
+  offer running the script from the skill's own directory, where `git diff`
+  reads the wrong place.
 - focused-read: clearer labels for authentication matches. The rules
   match credential names in the code (`apiKey`, `accessToken`, cookies,
   auth headers), which cannot tell a user signing in from code calling an

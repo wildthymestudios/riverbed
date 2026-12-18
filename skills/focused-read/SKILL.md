@@ -18,12 +18,15 @@ matters.
    asked to review), and know the task you were given (the issue, the
    prompt, the ticket) in one line.
 2. Run it through focused_read.py, the script in this skill's own directory
-   (the same folder SKILL.md is in, wherever that was installed):
+   (the same folder SKILL.md is in, wherever that was installed). Stay in
+   the repository you are reviewing, so `git diff` reads its changes, and
+   call the script by its absolute path:
    ```
-   git diff | python3 focused_read.py --text --task "<the task you were given, one line>"
+   git diff | python3 /absolute/path/to/focused_read.py --text --task "<the task you were given, one line>"
    ```
-   run from that directory, or with the absolute path to that focused_read.py
-   if you're elsewhere. Use `--html out.html` if a shareable report is useful.
+   Don't change into the skill's directory to run it: `git diff` would
+   then read that directory instead of the change you were asked about.
+   Use `--html out.html` if a shareable report is useful.
    If you don't have a one-line task description, omit `--task` — the
    script will say so rather than guess one.
 3. Write a `What this change does:` block and place it directly under the

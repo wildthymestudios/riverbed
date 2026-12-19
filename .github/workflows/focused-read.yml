@@ -38,6 +38,8 @@ jobs:
   sort:
     runs-on: ubuntu-latest
     continue-on-error: true
+    # An advisory check should never hold up a pull request for long.
+    timeout-minutes: 5
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
@@ -79,9 +81,19 @@ jobs:
             if [ "${{ steps.diff.outputs.ok }}" = "true" ]; then
               # --task= keeps a title that starts with "-" from reading as an option.
               if python skills/focused-read/focused_read.py --text --task="$PR_TITLE" "$RUNNER_TEMP/pr.diff" > "$RUNNER_TEMP/sort.txt" 2> "$RUNNER_TEMP/sort.err"; then
+                # Keep up to 60,000 bytes, whole lines only. awk counts bytes under LC_ALL=C.
+                size=$(wc -c < "$RUNNER_TEMP/sort.txt" | tr -d ' ')
                 echo '```'
-                head -c 60000 "$RUNNER_TEMP/sort.txt"
+                if [ "$size" -le 60000 ]; then
+                  LC_ALL=C awk '{print}' "$RUNNER_TEMP/sort.txt"
+                else
+                  LC_ALL=C awk -v cap=60000 '{n += length($0) + 1; if (n > cap) exit; print}' "$RUNNER_TEMP/sort.txt"
+                fi
                 echo '```'
+                if [ "$size" -gt 60000 ]; then
+                  echo
+                  echo "The sort was cut at 60,000 bytes. Run focused-read on this change to see all of it."
+                fi
               else
                 echo "focused-read failed on this diff, so there is no sort. The error:"
                 echo
@@ -111,7 +123,11 @@ jobs:
           fi
           id=$(head -n 1 "$RUNNER_TEMP/ids.txt")
           if [ -n "$id" ]; then
-            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null
+            if ! gh api -X PATCH "repos/$REPO/issues/comments/$id" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null; then
+              echo "::warning title=focused-read::Couldn't update the pull request comment. The sort is in the job summary."
+            fi
           else
-            gh api -X POST "repos/$REPO/issues/$PR/comments" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null
+            if ! gh api -X POST "repos/$REPO/issues/$PR/comments" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null; then
+              echo "::warning title=focused-read::Couldn't post the pull request comment. The sort is in the job summary."
+            fi
           fi

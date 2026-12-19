@@ -58,6 +58,10 @@ All notable changes to Riverbed are listed here. The format follows
 - focused-read: SKILL.md says to run focused_read.py by its absolute path
   from the repository under review. Running it from the skill's folder
   made `git diff` read the wrong directory.
+- focused-read: a large replaced hunk no longer takes minutes. A
+  2,500-line hunk went from 98 s to 0.1 s.
+- The pull request check stops after five minutes, says when it cuts
+  the sort at 60,000 bytes, and warns when its comment fails to post.
 
 ## [0.9.0] - 2026-12-14
 

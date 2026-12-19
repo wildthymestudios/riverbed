@@ -642,13 +642,27 @@ JSX_ATTR_RE = re.compile(r"(?<=\s)[\w$-]+=(?=[{\"'])")
 
 
 def _identifiers(lines):
-    seen = []
+    seen = {}  # a dict keeps first-seen order and checks membership in constant time
     for line in lines:
         # Strings and JSX attribute names (enabled={...}, id="...") are not names the code uses.
         for ident in IDENT_RE.findall(JSX_ATTR_RE.sub("", STRING_RE.sub('""', line))):
-            if ident not in KEYWORDS and ident not in seen:
-                seen.append(ident)
-    return seen
+            if ident not in KEYWORDS:
+                seen[ident] = None
+    return list(seen)
+
+
+def _identifier_changes(removed, added):
+    """The names the new code starts using and stops using, each side scanned once.
+
+    Example: removed ["x(a, b)"], added ["x(a, c)"] -> (["c"], ["b"]).
+    """
+    added_names = _identifiers(added)
+    removed_names = _identifiers(removed)
+    added_set = set(added_names)
+    removed_set = set(removed_names)
+    starts = [i for i in added_names if i not in removed_set]
+    stops = [i for i in removed_names if i not in added_set]
+    return starts, stops
 
 
 # A string literal's text that is one word or key, no spaces: "Authorization", "set-cookie".
@@ -1349,8 +1363,7 @@ def describe_return_changed(name, removed, added):
     if not all(re.match(r"^return\b", l) for l in removed + added):
         return None
     reason = f"{_subject(name)}'s return value changes"
-    starts = [i for i in _identifiers(added) if i not in _identifiers(removed)]
-    stops = [i for i in _identifiers(removed) if i not in _identifiers(added)]
+    starts, stops = _identifier_changes(removed, added)
     if starts:
         reason += f"; now uses {_join_names(starts)}"
     if stops:
@@ -1380,8 +1393,7 @@ def describe_identifiers(name, removed, added):
 
     Example: "-  x(a);" "+  x(a, extra);" in alpha -> "Changes alpha; starts using extra."
     """
-    starts = [i for i in _identifiers(added) if i not in _identifiers(removed)]
-    stops = [i for i in _identifiers(removed) if i not in _identifiers(added)]
+    starts, stops = _identifier_changes(removed, added)
     if not starts and not stops:
         return None
     where = f"Changes {name}" if name else "Changes code"

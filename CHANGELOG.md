@@ -55,6 +55,16 @@ All notable changes to Riverbed are listed here. The format follows
 
 ### Fixed
 
+- focused-read: swapping two lines is no longer Skim as "formatting only".
+- focused-read: `spec-parser.ts` and `test-mode.ts` are product code, not
+  tests.
+- focused-read: `broad_except` matches `except Exception as e:`,
+  `except BaseException:`, Java `catch (Exception e)` and JavaScript or
+  TypeScript `catch (e)`.
+- focused-read: `delete_data` and `drop_column` skip prose in strings and
+  docs files. SQL that starts a string or sits in a `.sql` file still Stops.
+- focused-read: a new file in tests reads "new tests", "new assertions" or
+  "new file in tests", by what it holds.
 - focused-read: SKILL.md says to run focused_read.py by its absolute path
   from the repository under review. Running it from the skill's folder
   made `git diff` read the wrong directory.

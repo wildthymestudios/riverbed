@@ -103,7 +103,13 @@
         "pile": "stop",
         "reason": "Data deletion statement.",
         "why": "Delete and truncate statements remove data that may not come back. The pattern does not read a WHERE clause, so it cannot tell a bulk delete from a single row.",
-        "content": "(?i)(delete\\s+from|truncate\\s+table|\\.destroy_all\\(|\\.objects\\.all\\(\\)\\.delete\\()",
+        "content": "\\.destroy_all\\(|\\.objects\\.all\\(\\)\\.delete\\(",
+        "outside_strings": true,
+        "statement": "delete\\s+from|truncate\\s+table",
+        "path_content": [
+          {"path": "(?i)\\.sql$", "content": "(?i)(delete\\s+from|truncate\\s+table)"}
+        ],
+        "skip_docs": true,
         "target": "added"
       },
       {
@@ -181,14 +187,16 @@
         "pile": "skim",
         "reason": "Test file.",
         "why": "A test that asserts less or is deleted can pass while the code is wrong; a new one shows what the change claims; other test edits follow the code.",
-        "path": "(^|/)(tests?|__tests__|specs?|testing)/|(^|/|[._-])(?i:tests?|specs?)[._-][^/]*$|[a-z0-9](Tests?|Spec)[._-][^/]*$",
+        "path": "(^|/)(tests?|__tests__|specs?|testing)/|(^|/|[._-])(?i:tests?|specs?)[._][^/]*$|[a-z0-9](Tests?|Spec)[._-][^/]*$",
         "outcomes": {
           "removed_assertion": ["stop", "An assertion was removed or changed."],
           "removed_test_function": ["stop", "A test function was deleted."],
           "deleted_test_file": ["stop", "Test file deleted."],
-          "new_test_function": ["look", "New test functions added."]
+          "new_test_function": ["look", "New test functions added."],
+          "new_assertion": ["look", "New assertions added."],
+          "new_test_file": ["look", "New file in tests."]
         },
-        "function_pattern": "^\\s*(def test_\\w+|(async\\s+)?fn test_\\w+|#\\[([\\w:]+::)?test\\]|it\\(|test\\(|describe\\(|func Test\\w+|@Test\\b)",
+        "function_pattern": "^\\s*(def test_\\w+|(async\\s+)?fn test_\\w+|#\\[([\\w:]+::)?test(\\([^)]*\\))?\\]|it\\(|test\\(|describe\\(|func Test\\w+|@Test\\b)",
         "assert_pattern": "^\\s*assert\\b|assert\\s*\\(|assert\\.\\w|self\\.assert\\w+\\(|expect\\s*\\(|\\.toBe\\b|\\.toEqual\\b|\\.toThrow\\b|\\.toHaveLength\\b|\\.toHaveBeen\\w*|\\.not\\.|\\.toMatch\\b|\\.toContain\\b|\\.resolves\\b|\\.rejects\\b"
       }
     ]
@@ -220,7 +228,10 @@
         "pile": "look",
         "reason": "A broad exception handler was added.",
         "why": "A catch-all handler can swallow errors it was never meant to.",
-        "content": "(except\\s*(Exception)?\\s*:|catch\\s*\\(\\s*(Exception|Error|\\w*Throwable)\\s*\\)|catch\\s*\\{)",
+        "content": "\\bexcept\\s*(?:(?:Base)?Exception(?:\\s+as\\s+\\w+)?)?\\s*:|\\bcatch\\s*\\(\\s*(?:Exception|Error|\\w*Throwable)(?:\\s+[A-Za-z_$][\\w$]*)?\\s*\\)|\\bcatch\\s*\\{",
+        "path_content": [
+          {"path": "\\.(js|jsx|mjs|cjs|ts|tsx)$", "content": "\\bcatch\\s*\\(\\s*[A-Za-z_$][\\w$]*\\s*\\)"}
+        ],
         "target": "added"
       }
     ]

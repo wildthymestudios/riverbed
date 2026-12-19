@@ -18,6 +18,7 @@ if sys.version_info < (3, 8):
     sys.exit(1)
 
 import argparse
+import bisect
 import html
 import json
 import os
@@ -404,10 +405,22 @@ def rule(rules, name):
     return rules["by_name"][name]
 
 
+# Outcomes added after rules files were already in use. A file that lacks one
+# gets this; a file that sets it keeps its own.
+DEFAULT_OUTCOMES = {
+    "tests": {
+        "new_assertion": ("look", "New assertions added."),
+        "new_test_file": ("look", "New file in tests."),
+    },
+}
+
+
 def outcome(rules, rule_name, result, names=None, matched=None):
     """A Signal for one of a rule's outcomes in rules.json, with its pile and
     reason. With matched, the reason says what was matched (see matched_reason)."""
-    pile, reason = rule(rules, rule_name)["outcomes"][result]
+    outcomes = rule(rules, rule_name)["outcomes"]
+    # A rules file written before an outcome existed falls back to its default.
+    pile, reason = outcomes[result] if result in outcomes else DEFAULT_OUTCOMES[rule_name][result]
     return Signal(pile, matched_reason(reason, matched), result, list(names or []), list(matched or []))
 
 
@@ -542,6 +555,64 @@ def _strip_comments(line, python=False, in_block=False):
     return line, False
 
 
+def _string_spans(text):
+    """(start, end) of the inside of each string literal in code lines joined
+    with newlines: start is the index just after the opening quote (or triple
+    quote), end the index of the closing quote, or the end of the text when it
+    is not closed. A ' or " literal ends at the end of its line; a backtick or
+    triple-quoted literal runs on across lines.
+
+    Example: 'run("DELETE FROM t")' -> [(5, 18)].
+    """
+    spans = []
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if c in "\"'`":
+            quote = c * 3 if text.startswith(c * 3, i) else c
+            multiline = len(quote) == 3 or c == "`"
+            start = i + len(quote)
+            end = start
+            while end < len(text) and not text.startswith(quote, end) and (multiline or text[end] != "\n"):
+                end += 2 if text[end] == "\\" else 1
+            end = min(end, len(text))
+            spans.append((start, end))
+            i = end + (len(quote) if text.startswith(quote, end) else 0)
+        else:
+            i += 1
+    return spans
+
+
+def _blank_strings(text):
+    """The text with the inside of every string literal replaced by spaces,
+    so a pattern matched against it sees code only. Newlines and length are
+    unchanged, so offsets and line counts still line up with the text."""
+    out = list(text)
+    for start, end in _string_spans(text):
+        for i in range(start, end):
+            if out[i] != "\n":
+                out[i] = " "
+    return "".join(out)
+
+
+def _statement_starts(text):
+    """Where embedded SQL may begin in code lines joined with newlines: the
+    start of a line that is not inside a string literal, or just after the
+    opening quote of a literal. A quote or semicolon in the middle of prose,
+    or the next line of a multi-line literal, does not start a statement."""
+    spans = _string_spans(text)
+    # Spans come in order and do not overlap: the last one starting at or
+    # before i is the only one that can hold it.
+    span_starts = [start for start, _ in spans]
+
+    def inside(i):
+        k = bisect.bisect_right(span_starts, i) - 1
+        return k >= 0 and i < spans[k][1]
+
+    lines = [0] + [i + 1 for i, c in enumerate(text) if c == "\n" and not inside(i + 1)]
+    return sorted(set(lines + [start for start, _ in spans]))
+
+
 def _code_lines(numbered, python=False):
     """(index, line) pairs that are code, comments stripped (see _strip_comments).
     Blank lines and plain comment lines are left out; a comment a tool acts on
@@ -565,10 +636,12 @@ CODE_FILE_RE = re.compile(r"\.(py|js|jsx|mjs|cjs|ts|tsx|go|rb|java|kt|cs|php|rs|
 
 
 # A test file: in a tests/ (or test/, __tests__/, spec/) directory, or named
-# test_x, x_test, x.test, x.spec, xTest or xSpec in any language. Kept in step
-# with the tests rule's path in rules.json.
+# test_x, x_test, x.test, x.spec, xTest or xSpec in any language. A hyphen
+# after the name (x-test.js) counts only before it: spec-parser.ts and
+# test-mode.ts are product code. Kept in step with the tests rule's path in
+# rules.json.
 TEST_PATH_RE = re.compile(
-    r"(^|/)(tests?|__tests__|specs?|testing)/|(^|/|[._-])(?i:tests?|specs?)[._-][^/]*$|[a-z0-9](Tests?|Spec)[._-][^/]*$"
+    r"(^|/)(tests?|__tests__|specs?|testing)/|(^|/|[._-])(?i:tests?|specs?)[._][^/]*$|[a-z0-9](Tests?|Spec)[._-][^/]*$"
 )
 
 
@@ -582,6 +655,15 @@ EXAMPLE_PATH_RE = re.compile(r"(^|/)(docs?|docs_src|documentation|examples?|samp
 
 def _is_example_path(path):
     return bool(EXAMPLE_PATH_RE.search(path))
+
+
+def _is_docs_path(path, rules):
+    """A documentation file: one the docs rule's path matches (.md, .rst,
+    .txt). False when the rules have no docs rule. Example folders are not
+    docs here: a .sql file under examples/ is still SQL.
+    """
+    docs = rules["by_name"].get("docs")
+    return bool(docs and re.search(docs["path"], path))
 
 
 def _is_product_code(path):
@@ -743,29 +825,86 @@ def classify_file_path(path, rules):
     return None
 
 
+def _statements_at_starts(pattern, text):
+    """Matches of an SQL pattern in code lines joined with newlines that begin
+    a statement (see _statement_starts), whitespace before it allowed, so
+    "DELETE" and "FROM" may sit on separate lines of one literal. A keyword
+    in the middle of a sentence is not a match. Each match starts at the
+    keyword.
+
+    Example: 'run("DELETE FROM t")' matches; '"clean up; delete from a cart"' does not.
+    """
+    lead = re.compile(r"\s*(?P<stmt>" + pattern + ")", re.IGNORECASE)
+    keyword = re.compile(pattern, re.IGNORECASE)
+    found = []
+    for start in _statement_starts(text):
+        m = lead.match(text, start)
+        if m:
+            found.append(keyword.match(text, m.start("stmt")))
+    return found
+
+
 def classify_hunk_content(hunk, rules, path=""):
     """A Signal for every content rule in rules.json whose pattern matches the
     hunk's changed code (target: added, removed or both; see Hunk.code_view),
     so a pattern in a comment or docstring does not count. The reason names
     the text the pattern matched and its line.
 
+    A rule may add optional keys. "skip_docs": true skips the rule in
+    files the docs rule matches (.md, .rst, .txt). "outside_strings": true
+    matches "content" against the code with string literals blanked, so prose
+    in a string does not count. "statement" is an embedded SQL pattern that
+    must begin a line or a string literal (see _statements_at_starts). With
+    either key, an "added" rule reads the whole new side, unchanged lines
+    included, so a literal opened above the change is tracked, and reports
+    only a match that touches an added line. "path_content" is a list of
+    {"path", "content"} pairs: when the file's path matches, that pattern is
+    tried as well as the rule's own, and the earliest match is reported.
+    Rules without these keys behave as before.
+
     Example: an added "except:" on line 9 matches broad_except (Look):
     "A broad exception handler was added: matched `except:` on line 9."
     """
     signals = []
     changed = hunk.changed_code()
-    sides = {"added": "+", "removed": "-"}
+    kinds = {"added": "+", "removed": "-", "both": "+-"}
+    in_docs = _is_docs_path(path, rules)
     for r in rules["content_rules"]:
+        if r.get("skip_docs") and in_docs:
+            continue
         target = r.get("target", "added")
-        lines = [(i, code) for i, code in changed if target == "both" or hunk.body[i][0] == sides[target]]
+        if target == "added" and (r.get("statement") or r.get("outside_strings")):
+            # The whole new side, so a literal opened on an unchanged line is
+            # tracked; a match must still touch an added line.
+            lines = hunk.code_view("+")
+        else:
+            lines = [(i, code) for i, code in changed if hunk.body[i][0] in kinds[target]]
         text = "\n".join(code for _, code in lines)
-        m = re.search(r["content"], text, re.MULTILINE)
-        if m:
-            # The line the match starts on: count the joined lines before it.
-            index = lines[text.count("\n", 0, m.start())][0]
-            matched = [hunk.match_at(" ".join(m.group(0).split()), index)]
+        # "outside_strings": true reads the code with string literals blanked.
+        code_text = _blank_strings(text) if r.get("outside_strings") else text
+        patterns = [r["content"]] + [e["content"] for e in r.get("path_content", []) if re.search(e["path"], path)]
+        found = [m for pat in patterns for m in re.finditer(pat, code_text, re.MULTILINE)]
+        if r.get("statement"):
+            found += _statements_at_starts(r["statement"], text)
+        hits = [(m, _touched_lines(hunk, lines, text, m, kinds[target])) for m in found]
+        hits = [(m, touched) for m, touched in hits if touched]
+        if hits:
+            m, touched = min(hits, key=lambda h: h[0].start())
+            matched = [hunk.match_at(" ".join(text[m.start():m.end()].split()), touched[0])]
             signals.append(Signal(r["pile"], matched_reason(r["reason"], matched), r["name"], [], matched))
     return signals
+
+
+def _touched_lines(hunk, lines, text, m, kinds):
+    """Indexes into body of the lines a match in text covers whose kind
+    ("+", "-") is in kinds. text is the code of lines joined with newlines.
+
+    Example: a match across an unchanged "DELETE" and an added "FROM users"
+    -> the index of the added line.
+    """
+    first = text.count("\n", 0, m.start())
+    last = text.count("\n", 0, max(m.end() - 1, m.start()))
+    return [lines[k][0] for k in range(first, last + 1) if hunk.body[lines[k][0]][0] in kinds]
 
 
 # ============================================================================
@@ -984,9 +1123,26 @@ def detect_sign_in(hunk, path, rules):
 # ============================================================================
 
 
-# The statement itself, not just its keyword: DROP COLUMN followed by a name,
-# or a call to removeField, remove_column or removeColumn.
-DROP_COLUMN_TRIGGER_RE = re.compile(r"(?i)drop\s+column\s+[`\"\[]?\w|removefield\s*\(|remove_column[\s(]|removecolumn\s*\(")
+# The statement itself, not just its keyword. In code, the SQL must open the
+# line or a string literal (ALTER TABLE ... DROP COLUMN name, or DROP COLUMN
+# name), so prose that mentions dropping a column is not a match. Or a call to
+# removeField, remove_column or removeColumn. A table name may be quoted, with
+# the quotes escaped when the SQL sits in a string, or a placeholder such as
+# {table}, ${t} or %s. "kw" is where the keyword starts,
+# which is where the column name is read from.
+DROP_COLUMN_TRIGGER_RE = re.compile(
+    r"""(?i)\s*(?:alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(?:[^\s;"'`\[\\]*(?:\\?"[^"\n\\]+\\?"|\\?`[^`\n\\]+\\?`|\[[^\]\n]+\]))*[^\s;"'`\[\\]*\s+)?(?P<kw>drop\s+column)\s+[`"\[]?\w"""
+)
+
+
+# A call, wherever it sits.
+DROP_COLUMN_CALL_RE = re.compile(
+    r"(?i)(?P<kw2>removefield\s*\()|(?P<kw3>remove_column)[\s(]|(?P<kw4>removecolumn\s*\()"
+)
+
+
+# In a .sql file every line is SQL, so the keyword alone is enough, wherever it sits.
+DROP_COLUMN_SQL_FILE_RE = re.compile(r"""(?i)(?P<kw>drop\s+column)\s+[`"\[]?\w""")
 
 
 DROP_COLUMN_NAME_RES = [
@@ -997,21 +1153,41 @@ DROP_COLUMN_NAME_RES = [
 ]
 
 
-def detect_drop_column(hunk):
+def detect_drop_column(hunk, path, rules):
     """Stop when added code drops a database column: SQL DROP COLUMN, Django
-    RemoveField, Rails remove_column, Knex/TypeORM removeColumn. Names the
-    column when it can. Reads Hunk.code_view, so a comment or docstring that
-    mentions dropping a column is not a Stop; SQL in a string literal is code.
+    RemoveField, Rails remove_column, Knex/TypeORM removeColumn. Reads
+    Hunk.code_view, so a comment or docstring that mentions dropping a column
+    is not a Stop; SQL in a string literal is code, but only when the literal
+    (or the line) begins with the statement, so a sentence that says "drop
+    column" is not. Documentation files (the docs rule's path) are skipped; in
+    a .sql file the keyword alone counts. Names the column from the same
+    statement or call that qualified, never from other text in the hunk.
 
     Example: run("ALTER TABLE orders DROP COLUMN legacy_sku") -> "Drops column legacy_sku."
     """
-    added_text = "\n".join(hunk.added_code)
-    if not DROP_COLUMN_TRIGGER_RE.search(added_text):
+    if _is_docs_path(path, rules):
         return None
-    for pat in DROP_COLUMN_NAME_RES:
-        m = pat.search(added_text)
+    # The whole new side, so a literal opened on an unchanged line is
+    # tracked; a statement or call must touch an added line.
+    lines = hunk.code_view("+")
+    added_text = "\n".join(code for _, code in lines)
+    found = []
+    for st in _statement_starts(added_text):
+        m = DROP_COLUMN_TRIGGER_RE.match(added_text, st)
         if m:
-            return Signal("stop", f"Drops column {m.group(1)}.", "drop_column")
+            found.append((m, "kw"))
+    # A call counts only in code: one quoted in a string is an example.
+    found += [(m, m.lastgroup) for m in DROP_COLUMN_CALL_RE.finditer(_blank_strings(added_text))]
+    if path.lower().endswith(".sql"):
+        found += [(m, "kw") for m in DROP_COLUMN_SQL_FILE_RE.finditer(added_text)]
+    hits = [m.start(g) for m, g in found if _touched_lines(hunk, lines, added_text, m, "+")]
+    if not hits:
+        return None
+    start = min(hits)
+    for pat in DROP_COLUMN_NAME_RES:
+        n = pat.match(added_text, start)
+        if n:
+            return Signal("stop", f"Drops column {n.group(1)}.", "drop_column")
     return Signal("stop", "Drops a column.", "drop_column")
 
 
@@ -1173,6 +1349,46 @@ def detect_new_test_function(hunk, rules, path=""):
     if any(re.search(pattern, l) for l in hunk.added_code):
         return outcome(rules, "tests", "new_test_function")
     return None
+
+
+def _rust_test_attributes(hunk, path, pattern):
+    """Added Rust test attributes (#[test], #[tokio::test]). The code view
+    leaves them out, as # starts a comment in other languages, so they are read
+    from the raw lines, skipping docstrings and /* ... */ blocks. Other
+    languages: none.
+
+    Example: "+#[tokio::test]" in a .rs file -> that line.
+    """
+    if not path.endswith(".rs"):
+        return []
+    found = []
+    in_block = False
+    for i, (kind, text) in enumerate(hunk.body):
+        if kind == "-" or i in hunk.prose:
+            continue
+        if kind == "+" and not in_block and text.lstrip().startswith("#[") and re.search(pattern, text):
+            found.append(text)
+        in_block = _strip_comments(text, False, in_block)[1]
+    return found
+
+
+def detect_new_test_file(hunk, rules, path=""):
+    """Look at a hunk of a newly added file among the tests, labelled by what
+    the added code holds: new_test_function when an added line matches the
+    tests rule's function pattern (or is a Rust test attribute), else new_assertion when it holds an
+    assertion statement, else new_test_file (a fixture, a helper, test data). Ignores docstrings,
+    and comments for the assertion check.
+
+    Example: a new tests/fixtures/user.json -> "New file in tests."; a new
+    file whose only change is "assert add(1, 2) == 3" -> "New assertions added."
+    """
+    r = rule(rules, "tests")
+    pattern = r["function_pattern"]
+    if any(re.search(pattern, l) for l in hunk.added_code) or _rust_test_attributes(hunk, path, pattern):
+        return outcome(rules, "tests", "new_test_function")
+    if _assertion_statements(hunk.added_code, r["assert_pattern"]):
+        return outcome(rules, "tests", "new_assertion")
+    return outcome(rules, "tests", "new_test_file")
 
 
 def detect_deleted_test_file(file_diff, hunk, rules):
@@ -1472,16 +1688,19 @@ def detect_comment_only(hunk):
 
 
 def detect_formatting_only(hunk):
-    """Skim when the changed lines are the same once whitespace is stripped.
-    Reads raw lines: a comment change is not a formatting change.
+    """Skim when the hunk's old side and new side are the same once whitespace
+    is stripped from each line, in the same order, unchanged lines included.
+    Order counts: git shows a swap of two lines as "-a / b / +a", which is not
+    formatting. Needs both added and removed lines. Reads raw lines: a
+    comment change is not a formatting change.
 
     Example: a block re-indented from 2 spaces to 4.
     """
     if not hunk.added or not hunk.removed:
         return None
-    added_stripped = sorted(l.strip() for l in hunk.added)
-    removed_stripped = sorted(l.strip() for l in hunk.removed)
-    if added_stripped == removed_stripped:
+    old = [t.strip() for k, t in hunk.body if k in (" ", "-")]
+    new = [t.strip() for k, t in hunk.body if k in (" ", "+")]
+    if old == new:
         return Signal("skim", "Formatting only; lines are identical once whitespace is stripped.", "formatting_only")
     return None
 
@@ -1535,7 +1754,7 @@ def classify_hunk(file_diff, hunk, rules):
     """
     signals = []
     path = file_diff.path
-    drop = detect_drop_column(hunk)
+    drop = detect_drop_column(hunk, path, rules)
     if drop:
         signals.append(drop)
     # Before the content rules, so a test-value Look outranks a content-word Look.
@@ -1551,8 +1770,7 @@ def classify_hunk(file_diff, hunk, rules):
     if deleted_test:
         signals.append(deleted_test)
     elif file_diff.status == "added" and _is_test_path(path):
-        # A new file among the tests is new tests, whatever framework it uses.
-        signals.append(outcome(rules, "tests", "new_test_function"))
+        signals.append(detect_new_test_file(hunk, rules, path))
     else:
         for detector in (detect_removed_assertion, detect_removed_test_function, detect_new_test_function):
             s = detector(hunk, rules, path)
@@ -1791,6 +2009,8 @@ LOWERCASE_OPENINGS = ("The code ", "Changes ")
 RULE_TO_PHRASE = {
     "removed_assertion": "assertions removed or changed",
     "new_test_function": "new tests",
+    "new_assertion": "new assertions",
+    "new_test_file": "new file in tests",
     "dependency_manifest": "new dependency",
     "broad_except": "broad exception handler added",
 }

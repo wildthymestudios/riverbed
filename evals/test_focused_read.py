@@ -1764,3 +1764,241 @@ def test_no_unlabelled_token_shaped_strings_in_repo():
                 unlabelled.append(f"{name}:{line}")
     assert not found, "token-shaped strings that are not known fakes: " + ", ".join(found)
     assert not unlabelled, "known fake tokens without the fake label: " + ", ".join(unlabelled)
+
+
+# --- wrong piles and labels ------------------------------------------------------------
+
+
+def _rules_with_tests_outcomes_removed(*keys):
+    rules = focused_read.load_rules(RULES_PATH)
+    tests = dict(focused_read.rule(rules, "tests"))
+    tests["outcomes"] = {k: v for k, v in tests["outcomes"].items() if k not in keys}
+    rules["by_name"] = dict(rules["by_name"], tests=tests)
+    return rules
+
+
+def _rules_names(diff_text):
+    return [rule for _, rule in _signals(diff_text)]
+
+
+def test_swapped_lines_are_not_formatting_only():
+    # Git shows a swap of two lines as: removed a, unchanged b, added a.
+    swap = _one_hunk("src/views.py", ["-    check_permissions(req)", "     do_work(req)", "+    check_permissions(req)"])
+    assert "formatting_only" not in _rules_names(swap)
+    assert triage_diff(swap)[0]["pile"] != "skim"
+
+    swap_reindented = _one_hunk(
+        "src/views.py", ["-    check_permissions(req)", "     do_work(req)", "+        check_permissions(req)"]
+    )
+    assert "formatting_only" not in _rules_names(swap_reindented)
+    assert triage_diff(swap_reindented)[0]["pile"] != "skim"
+
+    reindent = _one_hunk("src/views.py", ["-  a()", "-  b()", "+    a()", "+    b()"])
+    assert "formatting_only" in _rules_names(reindent)
+    assert triage_diff(reindent)[0]["pile"] == "skim"
+
+
+def test_hyphenated_names_are_not_tests():
+    rules = focused_read.load_rules(RULES_PATH)
+    for path in ("src/spec-parser.ts", "src/test-mode.ts", "src/parser.ts"):
+        assert not focused_read._is_test_path(path), path
+        diff = _one_hunk(path, ["+  if (len > maxBodySize) throw new Error();"])
+        assert ("stop", "request_limits") in _signals(diff), path
+    for path in ("tests/test_x.py", "src/x.test.ts", "spec/x_spec.rb", "pkg/a_test.go", "src/x-test.js", "src/tests.rs"):
+        assert focused_read._is_test_path(path), path
+    assert focused_read.TEST_PATH_RE.pattern == focused_read.rule(rules, "tests")["path"]
+
+
+@pytest.mark.parametrize(
+    "path,line,broad",
+    [
+        ("src/a.py", "except Exception as e:", True),
+        ("src/a.py", "except BaseException:", True),
+        ("src/a.py", "except:", True),
+        ("src/a.py", "except Exception:", True),
+        ("src/a.py", "except ValueError as e:", False),
+        ("src/A.java", "} catch (Exception e) {", True),
+        ("src/A.java", "} catch (Exception) {", True),
+        ("src/A.java", "} catch (Throwable t) {", True),
+        ("src/A.java", "} catch (IOException e) {", False),
+        ("src/A.java", "} catch (e) {", False),
+        ("src/a.js", "} catch (e) {", True),
+        ("src/a.ts", "} catch (err) {", True),
+        ("src/a.js", "} catch (Err) {", True),
+        ("src/a.tsx", "} catch {", True),
+        ("src/A.cs", "} catch (IOException) {", False),
+        ("src/A.cs", "} catch (ex) {", False),
+        ("src/A.cs", "} catch (Exception ex) {", True),
+    ],
+)
+def test_broad_except_forms(path, line, broad):
+    diff = _one_hunk(path, [f"+{line}", "+    handle()"])
+    assert ("look" in [p for p, r in _signals(diff) if r == "broad_except"]) == broad
+
+
+def test_broad_except_reports_matched_text_and_line():
+    diff = _one_hunk("src/a.py", [" x = 1", "+try_it()", "+except Exception as e:", "+    pass"])
+    item = triage_diff(diff)[0]
+    sig = next(s for s in item["signals"] if s["rule"] == "broad_except")
+    assert sig["matched"] == [{"name": "except Exception as e:", "line": 12, "where": "added"}]
+
+
+def test_deletion_words_in_prose_are_not_stops():
+    def fired(path, line):
+        rules = _rules_names(_one_hunk(path, [f"+{line}"]))
+        return {r for r in rules if r in ("delete_data", "drop_column")}
+
+    assert not fired("src/a.py", 'msg = "please delete from your cart"')
+    assert not fired("docs/upgrade.md", "You can delete from the list any time.")
+    assert not fired("docs/upgrade.md", "Run ALTER TABLE users DROP COLUMN email to clean up.")
+    assert not fired("docs/upgrade.md", 'db.run("DELETE FROM users")')
+
+    assert "delete_data" in fired("src/a.py", 'db.run("DELETE  FROM sessions")')
+    assert "delete_data" in fired("src/a.py", "db.execute('DELETE FROM users')")
+    assert "delete_data" in fired("src/a.py", 'q = f"DELETE FROM {table}"')
+    assert "delete_data" in fired("src/a.js", "db.run(`TRUNCATE TABLE sessions`)")
+    assert "delete_data" in fired("db/cleanup.sql", "DELETE FROM users;")
+    assert "delete_data" in fired("db/cleanup.sql", "WITH old AS (SELECT id FROM u) DELETE FROM users;")
+    assert "delete_data" in fired("docs/examples/cleanup.sql", "WITH old AS (SELECT id FROM u) DELETE FROM users;")
+    assert "delete_data" in fired("src/a.py", "Session.objects.all().delete()")
+    assert "delete_data" in fired("src/a.rb", "User.destroy_all()")
+
+    assert "drop_column" in fired("db/drop.sql", "ALTER TABLE orders DROP COLUMN legacy_sku;")
+    assert "drop_column" in fired("docs/examples/drop.sql", "ALTER TABLE orders DROP COLUMN legacy_sku;")
+    assert "drop_column" in fired("db/m.rb", "remove_column :orders, :legacy_sku")
+    assert "drop_column" in fired("db/m.py", "migrations.RemoveField(model_name='order', name='legacy_sku')")
+
+    def reason(path, body):
+        item = triage_diff(_one_hunk(path, body))[0]
+        return next(s["reason"] for s in item["signals"] if s["rule"] == "drop_column")
+
+    assert reason("src/m.py", ["+run('ALTER TABLE orders DROP COLUMN legacy_sku')"]) == "Drops column legacy_sku."
+    mixed = ['+note = "you may drop column email later"', "+run('ALTER TABLE orders DROP COLUMN legacy_sku')"]
+    assert reason("src/m.py", mixed) == "Drops column legacy_sku."
+    prose_then_call = ['+x = "say drop column email"', "+op.remove_column :orders, :legacy_sku"]
+    assert reason("src/m.rb", prose_then_call) == "Drops column legacy_sku."
+
+    # The deletion reason keeps its matched text and line.
+    item = triage_diff(_one_hunk("src/a.py", [" x = 1", '+db.run("DELETE  FROM sessions")']))[0]
+    sig = next(s for s in item["signals"] if s["rule"] == "delete_data")
+    assert sig["matched"] == [{"name": "DELETE FROM", "line": 11, "where": "added"}]
+
+
+def test_new_file_in_tests_is_labelled_by_content():
+    def new_file(path, added):
+        return (
+            f"diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..1111111\n"
+            f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(added)} @@\n" + "".join(f"+{l}\n" for l in added)
+        )
+
+    fixture = new_file("tests/fixtures/user.json", ['{"name": "Ada"}'])
+    item = triage_diff(fixture)[0]
+    assert (item["pile"], item["rule"]) == ("look", "new_test_file")
+    assert "new file in tests" in focused_read.render_text(triage_diff(fixture), "add fixture")
+
+    asserts = new_file("tests/test_math.py", ["assert add(1, 2) == 3"])
+    item = triage_diff(asserts)[0]
+    assert (item["pile"], item["rule"]) == ("look", "new_assertion")
+    assert "function" not in item["reason"]
+    assert "new assertions" in focused_read.render_text(triage_diff(asserts), "add check")
+
+    func = new_file("tests/test_math.py", ["def test_add():", "    assert add(1, 2) == 3"])
+    assert triage_diff(func)[0]["rule"] == "new_test_function"
+
+    # A rules file written before the two outcomes existed still labels by content.
+    old_rules = _rules_with_tests_outcomes_removed("new_assertion", "new_test_file")
+    assert focused_read.triage(fixture, old_rules)[0]["rule"] == "new_test_file"
+    assert focused_read.triage(asserts, old_rules)[0]["rule"] == "new_assertion"
+    assert focused_read.triage(func, old_rules)[0]["rule"] == "new_test_function"
+
+    # A custom outcome wins over the default.
+    custom = _rules_with_tests_outcomes_removed("new_test_file")
+    custom["by_name"]["tests"]["outcomes"]["new_test_file"] = ["skim", "Fixture added."]
+    item = focused_read.triage(fixture, custom)[0]
+    assert (item["pile"], item["reason"]) == ("skim", "Fixture added.")
+
+
+def test_embedded_sql_must_start_the_string_literal():
+    def fired(path, line):
+        rules = _rules_names(_one_hunk(path, [f"+{line}"]))
+        return {r for r in rules if r in ("delete_data", "drop_column")}
+
+    # A semicolon or quote in the middle of prose does not start a statement.
+    assert not fired("src/a.py", 'msg = "To clean up; delete from your cart"')
+    assert not fired("src/a.py", "msg = 'He said \"stop\" and delete from the cart'")
+    assert not fired("src/a.py", 'note = "later; drop column email"')
+    assert "delete_data" in fired("src/a.py", 'db.run("DELETE FROM carts")')
+
+    # Prose that mentions a deletion call is not a deletion call.
+    assert not fired("src/a.rb", 'msg = "call .destroy_all() to clean up"')
+    assert not fired("src/a.py", "msg = 'Session.objects.all().delete() is slow'")
+    assert "delete_data" in fired("src/a.rb", 'puts "done"; User.destroy_all()')
+
+    # The column named is the one in the real statement, not the one in the note.
+    body = ['+note = "later; drop column email"', "+run('ALTER TABLE orders DROP COLUMN legacy_sku')"]
+    item = triage_diff(_one_hunk("src/m.py", body))[0]
+    assert next(s["reason"] for s in item["signals"] if s["rule"] == "drop_column") == "Drops column legacy_sku."
+
+    # SQL files still match anywhere on a line.
+    assert "delete_data" in fired("db/c.sql", "UPDATE t SET a = 1; DELETE FROM users;")
+    assert "drop_column" in fired("db/c.sql", "BEGIN; ALTER TABLE orders DROP COLUMN legacy_sku;")
+
+
+def test_new_test_function_ignores_block_comments_and_keeps_rust_attributes():
+    def new_file(path, added):
+        return (
+            f"diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..1111111\n"
+            f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(added)} @@\n" + "".join(f"+{l}\n" for l in added)
+        )
+
+    helper = new_file("tests/helpers.ts", ["/*", "test('old', () => {});", "*/", "export const x = 1;"])
+    assert triage_diff(helper)[0]["rule"] == "new_test_file"
+    one_line = new_file("tests/helpers.ts", ["/* test('old', () => {}); */", "export const x = 1;"])
+    assert triage_diff(one_line)[0]["rule"] == "new_test_file"
+    real = new_file("tests/helpers.ts", ["/* note */", "test('new', () => {});"])
+    assert triage_diff(real)[0]["rule"] == "new_test_function"
+
+    rust = new_file("crates/x/tests/plain.rs", ["#[tokio::test]", "async fn runs() {}"])
+    assert triage_diff(rust)[0]["rule"] == "new_test_function"
+    rust_commented = new_file("crates/x/tests/plain.rs", ["/*", "#[test]", "*/", "fn helper() {}"])
+    assert triage_diff(rust_commented)[0]["rule"] == "new_test_file"
+
+
+def test_sql_literal_boundaries_span_lines():
+    def signals(path, added):
+        items = triage_diff(_one_hunk(path, [f"+{l}" for l in added]))
+        return {s["rule"]: s["reason"] for i in items for s in i["signals"] if s["rule"] in ("delete_data", "drop_column")}
+
+    # One statement may span lines of a multi-line literal.
+    split = signals("src/a.js", ["db.query(`", "  DELETE", "  FROM users", "`)"])
+    assert split.get("delete_data") == "Data deletion statement: matched `DELETE FROM` on line 11."
+
+    # The second line of a prose literal does not start a statement.
+    assert not signals("src/a.js", ["const msg = `Thanks for shopping.", "delete from your cart any time`;"])
+
+    # ALTER TABLE must be followed by a table name and the DROP COLUMN itself.
+    assert not signals("src/m.py", ['msg = "ALTER TABLE examples are fictional; DROP COLUMN email is a command name"'])
+
+    # A call quoted in a string is an example; the column comes from the real statement.
+    body = ['note = ".remove_column(:orders, :email)"', "run('ALTER TABLE orders DROP COLUMN legacy_sku')"]
+    assert signals("src/m.rb", body).get("drop_column") == "Drops column legacy_sku."
+    assert signals("src/m.py", ["run('ALTER TABLE IF EXISTS public.orders DROP COLUMN sku')"]).get("drop_column") == "Drops column sku."
+
+    # Unchanged lines set the literal boundaries; the match must touch an added line.
+    def side(path, body):
+        items = triage_diff(_one_hunk(path, body))
+        return {s["rule"]: s["reason"] for i in items for s in i["signals"] if s["rule"] in ("delete_data", "drop_column")}
+
+    assert not side("src/a.js", [" const msg = `Thanks for shopping.", "+delete from your cart any time", " `;"])
+    added_keyword = side("src/a.js", [" db.query(`", "+  DELETE", "   FROM users", " `)"])
+    assert added_keyword.get("delete_data") == "Data deletion statement: matched `DELETE FROM` on line 11."
+    assert not side("src/a.js", [' db.run("DELETE FROM users")', "+x = 1"])
+    assert not side("src/a.py", [" run('ALTER TABLE t DROP COLUMN a')", "+x = 1"])
+
+    # A quoted table name may hold spaces.
+    quoted = side("src/a.js", ["+db.query('ALTER TABLE \"order history\" DROP COLUMN sku')"])
+    assert quoted.get("drop_column") == "Drops column sku."
+    escaped = side("src/a.js", ['+db.query("ALTER TABLE \\"order history\\" DROP COLUMN sku")'])
+    assert escaped.get("drop_column") == "Drops column sku."
+    for line in ['+run(f"ALTER TABLE {table} DROP COLUMN sku")', '+cur.execute("ALTER TABLE %s DROP COLUMN sku" % t)']:
+        assert side("src/a.py", [line]).get("drop_column") == "Drops column sku."

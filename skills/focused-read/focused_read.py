@@ -6,9 +6,10 @@ Usage:
     python3 focused_read.py path/to.diff --text --task "Migrate reminders to notify"
     python3 focused_read.py path/to.diff --html out.html
 
-Make the patch with those git diff flags. A patch made without them, a
-combined merge diff, or input with no diff in it fails with a message on
-stderr and exit status 1.
+Make the diff with the git diff flags shown above. If the script can't
+read its input, it says why on stderr and exits with status 1. That
+happens for empty input, a diff made without those flags, and a combined
+merge diff.
 
 Standard library only. See rules.json for the rules this script applies,
 and SKILL.md for how an agent is expected to use the output. Everything
@@ -43,18 +44,16 @@ from pathlib import Path
 PILE_ORDER = {"skim": 0, "look": 1, "stop": 2}
 
 
+# Terminal color codes. git adds them to a diff when color is on.
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
-# The flags that make Git write the patch format this script reads.
+# git diff flags that give the diff format this script reads.
 PATCH_FLAGS = "--no-color --src-prefix=a/ --dst-prefix=b/"
 
 
 class DiffError(Exception):
-    """Input that is a Git patch this script cannot read. The message is the full text to show the caller.
-
-    Example: DiffError("Combined merge diffs are not supported. ...")
-    """
+    """Raised when the diff can't be read. Its message is shown to the user as is."""
 
 
 HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -158,7 +157,9 @@ class FileDiff:
     hunks: list = field(default_factory=list)
     old_mode: str = None
     new_mode: str = None
+    # True when the section has a mode, rename, copy, new file, deleted file or binary line.
     has_metadata: bool = False
+    # True when the section has --- and +++ lines.
     has_text_header: bool = False
 
     @property
@@ -166,12 +167,15 @@ class FileDiff:
         return self.new_path or self.old_path
 
 
+# The escape letters git uses inside a quoted path, and the byte each one stands for.
 GIT_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
 
 
 def _unquote_git_path(text):
-    """Decode a path Git wrapped in double quotes (C-style escapes, octal bytes for
-    unusual characters). Any other text is returned unchanged.
+    """Turn a path that git put in quotes back into the real path.
+
+    git quotes a path that has unusual characters in it, and writes those
+    characters as backslash escapes. A path without quotes comes back as is.
 
     Example: '"caf\\303\\251.py"' -> 'café.py'.
     """
@@ -194,14 +198,19 @@ def _unquote_git_path(text):
 
 
 def _strip_prefix(path, prefix):
+    """Remove prefix from the start of path. Returns None if path doesn't start with it."""
     return path[len(prefix):] if path.startswith(prefix) else None
 
 
 def _parse_git_header(rest):
-    """The (old, new) paths in the text after "diff --git ", without the a/ and
-    b/ prefixes, or None when either side lacks its prefix. A path that holds
-    " b/" is told apart when both sides name the same file; a rename or the
-    ---/+++ lines correct a guess that is wrong.
+    """Get the old and new paths from a "diff --git" line.
+
+    Takes the text after "diff --git " and returns (old, new) without the a/
+    and b/ prefixes. Returns None if either path is missing its prefix.
+
+    A path with " b/" in it is split correctly when both paths are the same.
+    Otherwise the split is a guess, and the rename or ---/+++ lines that come
+    next set the right paths.
 
     Example: "a/a b/b c.py b/a b/b c.py" -> ("a b/b c.py", "a b/b c.py").
     """
@@ -228,16 +237,20 @@ def _parse_git_header(rest):
 
 
 def _unsupported_section(line):
+    """Build the error for a "diff --git" line this script can't read."""
     shown = line if len(line) <= 80 else line[:77] + "..."
     return DiffError(
-        f'Unsupported diff section: "{shown}". Generate the patch with: git diff {PATCH_FLAGS}'
+        f'Can\'t read this diff line: "{shown}". Make the diff again with: git diff {PATCH_FLAGS}'
     )
 
 
 def _check_sections(lines):
-    """Raise DiffError for input that holds a section this script cannot read: a
-    combined merge diff, or a "diff --git" line without a/ and b/ paths (a
-    patch made with diff.noprefix, diff.mnemonicPrefix or color).
+    """Check the whole input first, and raise DiffError if any file in it can't be read.
+
+    That is the case for a combined merge diff ("diff --cc" or "diff --combined"),
+    and for a "diff --git" line with color codes or without the a/ and b/
+    prefixes. git writes those lines when diff.noprefix, diff.mnemonicPrefix
+    or color is set.
 
     Example: ["diff --git app.py app.py"] raises DiffError.
     """
@@ -245,15 +258,18 @@ def _check_sections(lines):
         line = ANSI_RE.sub("", raw)
         if line.startswith("diff --cc ") or line.startswith("diff --combined "):
             raise DiffError(
-                "Combined merge diffs (diff --cc, diff --combined) are not supported. "
-                f"Resolve the merge or diff against one parent, for example: git diff {PATCH_FLAGS} HEAD"
+                "Can't read a combined merge diff (diff --cc or diff --combined). "
+                f"Diff against one parent instead, for example: git diff {PATCH_FLAGS} HEAD"
             )
         if line.startswith("diff --git ") and (raw != line or _parse_git_header(raw[len("diff --git "):]) is None):
             raise _unsupported_section(raw)
 
 
 def _path_from_line(rest, prefix, line):
-    """The path on a ---/+++ line without its prefix, or None for /dev/null.
+    """Get the path from a --- or +++ line, without its a/ or b/ prefix.
+
+    Returns None for /dev/null, which git writes for the missing side of a new
+    or deleted file. Raises DiffError if the prefix is missing.
 
     Example: ("a/a b/b c.py\t", "a/", ...) -> "a b/b c.py".
     """
@@ -268,10 +284,11 @@ def _path_from_line(rest, prefix, line):
 
 
 def _split_patch_lines(text):
-    """The lines of a patch, split on Git's LF record separators only, so a
-    changed line that holds U+2028, U+0085 or a form feed stays whole. A patch
-    saved with CRLF endings (its first "diff --git" line ends in CR) loses
-    that CR from every line.
+    """Split the diff into lines at newline characters only.
+
+    str.splitlines() would also split at characters such as U+2028 and form
+    feed, which can appear inside a changed line. If the diff has Windows line
+    endings (CRLF), the CR is removed from the end of every line.
 
     Example: "+a\u2028b\n" -> ["+a\u2028b"].
     """
@@ -285,23 +302,29 @@ def _split_patch_lines(text):
 
 
 def _finish_file(f):
-    """Raise DiffError for a section that says nothing: no hunk, no binary
-    marker and no recognized metadata (mode, rename, copy, new or deleted file),
-    or a text section whose ---/+++ lines have no hunk after them."""
+    """Check one file's part of the diff once it is read, and return the file.
+
+    Raises DiffError if that part shows no change: no hunk, not binary, and no
+    mode, rename, copy, new file or deleted file line. Also raises it if there
+    are --- and +++ lines but no hunk after them, which means the diff was cut
+    short.
+    """
     if f.hunks or f.is_binary:
         return f
     if f.has_text_header or not f.has_metadata:
         raise DiffError(
-            f"Incomplete diff section for {f.path}: it has no hunk and no recognized change. "
-            f"Generate the patch with: git diff {PATCH_FLAGS}"
+            f"The diff for {f.path} shows no change. It may be cut short. "
+            f"Make the diff again with: git diff {PATCH_FLAGS}"
         )
     return f
 
 
 def parse_diff(text):
-    """Read a Git patch (made with PATCH_FLAGS) into files and hunks. Text before
-    the first "diff --git" line is ignored. Raises DiffError for a section it
-    cannot read, so nothing is dropped without a message.
+    """Read a git diff into a list of files, each with its hunks.
+
+    Make the diff with PATCH_FLAGS. Text before the first "diff --git" line is
+    skipped. Raises DiffError for anything it can't read, so no file is
+    dropped without a message.
 
     Example: "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n" -> one file, one hunk.
     """
@@ -406,8 +429,8 @@ def parse_diff(text):
                 i += 1
             if not added and not removed:
                 raise DiffError(
-                    f'Hunk "{line[:80]}" in {current.path} has no added or removed lines. '
-                    f"The patch may be cut short. Generate it again with: git diff {PATCH_FLAGS}"
+                    f'The hunk "{line[:80]}" in {current.path} has no added or removed lines. '
+                    f"The diff may be cut short. Make it again with: git diff {PATCH_FLAGS}"
                 )
             end_line = new_start + max(new_count - 1, 0)
             python = bool(PYTHON_FILE_RE.search(current.path))
@@ -420,8 +443,8 @@ def parse_diff(text):
             continue
         if line.startswith("@@"):
             raise DiffError(
-                f'Unsupported hunk header "{line[:80]}" in {current.path}. '
-                f"Generate the patch with: git diff {PATCH_FLAGS}"
+                f'Can\'t read the hunk header "{line[:80]}" in {current.path}. '
+                f"Make the diff again with: git diff {PATCH_FLAGS}"
             )
         i += 1
     if current:
@@ -1701,7 +1724,9 @@ def detect_pure_rename(file_diff):
 
 
 def detect_no_hunks(file_diff):
-    """Look at a file whose section holds no text hunks, and say what changed.
+    """Make a Look row for a file that changed but has no hunks, saying what changed.
+
+    Returns None if the file has hunks.
 
     Example: "old mode 100644" and "new mode 100755" with no hunks -> mode_change.
     """
@@ -1713,7 +1738,7 @@ def detect_no_hunks(file_diff):
         return Signal("look", "New empty file.", "empty_file")
     if file_diff.status == "deleted":
         return Signal("look", "Empty file deleted.", "empty_file")
-    return Signal("look", "File changed with no text hunks.", "no_hunks")
+    return Signal("look", "File changed, but the diff shows no changed lines.", "no_hunks")
 
 
 # A file a tool wrote is Skim whatever its lines say. Only a committed credential outranks that.
@@ -2426,8 +2451,10 @@ def _task_line(task):
 
 
 def _hunk_count(items):
-    """The number of text hunks. A row for a file with none (a rename, a mode
-    change, a binary file) is not one.
+    """Count the rows that are hunks.
+
+    A row for a file with no hunks (a rename, a mode change, a binary file)
+    doesn't count.
 
     Example: one text hunk and one binary row -> 1.
     """
@@ -2562,7 +2589,9 @@ NO_DIFF_MESSAGE = "No diff found in the input."
 
 
 def decode_input(data):
-    """Decode input bytes as UTF-8; bytes that are not valid are replaced.
+    """Turn the input bytes into text, and say whether any bytes were bad.
+
+    Bytes that aren't valid UTF-8 become U+FFFD. Returns (text, replaced).
 
     Example: b"caf\\xe9" -> ("caf\\ufffd", True).
     """
@@ -2573,6 +2602,7 @@ def decode_input(data):
 
 
 def _write_stdout(text):
+    """Print text as UTF-8, whatever encoding the terminal uses."""
     out = getattr(sys.stdout, "buffer", None)
     if out is None:
         print(text)
@@ -2597,7 +2627,7 @@ def main(argv=None):
         return 1
     diff_text, replaced = decode_input(data if isinstance(data, bytes) else data.encode("utf-8"))
     if replaced:
-        print("Warning: the input is not valid UTF-8; invalid bytes were replaced and the review continues.", file=sys.stderr)
+        print("Warning: some bytes in the input aren't valid UTF-8. They were replaced, and the review goes on.", file=sys.stderr)
 
     rules = load_rules(args.rules)
     try:

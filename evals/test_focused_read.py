@@ -1785,7 +1785,7 @@ needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not i
 
 
 def _git_env(tmp_path):
-    """A process environment with no Git configuration but the fixture's own."""
+    """Build the environment for running git in a test, with no git config but the test's own."""
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -1794,7 +1794,7 @@ def _git_env(tmp_path):
 
 
 def _git(repo, *args, config=()):
-    """Run git in a fixture repository, with an isolated home and a fixture-only identity.
+    """Run git in a test repository, with its own home folder and a test-only user name.
 
     Example: _git(repo, "commit", "-m", "base") -> the command's stdout as text.
     """
@@ -1815,7 +1815,7 @@ def _write(repo, name, text):
 
 
 def _new_repo(tmp_path, files):
-    """A repository with one commit holding files ({name: text}), tagged base."""
+    """Make a repository with one commit holding files ({name: text}), and tag it base."""
     repo = tmp_path / "project"
     repo.mkdir()
     _git(repo, "init", "-q")
@@ -1832,7 +1832,8 @@ def _staged_patch(repo, *extra, config=()):
 
 
 def _metadata_repo(tmp_path):
-    """A staged change: edits to two awkward paths, a rename, a mode change and an empty new file."""
+    """Make a repository with these changes staged: edits to two paths with spaces or accents,
+    a rename, a mode change and an empty new file."""
     repo = _new_repo(tmp_path, {
         "caf\u00e9.py": "x = 1\n",
         "a b/b c.py": "y = 1\n",
@@ -1856,7 +1857,7 @@ def _run_script(args, data=b"", cwd=None):
 
 
 def _shell(command, repo, tmp_path, config_text=None):
-    """Run a documented command through the shell with ~/riverbed pointing at this checkout."""
+    """Run a command from the docs in a shell, with ~/riverbed pointing at this checkout."""
     env = _git_env(tmp_path)
     home = Path(env["HOME"])
     if not (home / "riverbed").exists():
@@ -1871,7 +1872,7 @@ def _shell(command, repo, tmp_path, config_text=None):
 
 
 def _plain(text):
-    """Markdown with line breaks and quote markers folded into single spaces."""
+    """Join Markdown into one line: each line break, and any > quote marker after it, becomes one space."""
     return re.sub(r"\s*\n\s*(?:>\s*)?", " ", text)
 
 
@@ -1894,7 +1895,7 @@ def test_quoted_and_spaced_paths_keep_their_hunks(tmp_path):
     }
     assert [h.added for h in files["caf\u00e9.py"].hunks] == [["cafe_line = 2"]]
     assert [h.added for h in files["a b/b c.py"].hunks] == [["spaced_line = 2"]]
-    # Sections without ---/+++ lines keep their own paths.
+    # Files with no --- and +++ lines still get their own paths.
     renamed = files["new caf\u00e9.py"]
     assert (renamed.status, renamed.old_path, renamed.hunks) == ("renamed", "old caf\u00e9.py", [])
     assert files["a b/run it.sh"].hunks == [] and files["a b/empty file.py"].status == "added"
@@ -1963,7 +1964,7 @@ def test_unsupported_prefixes_and_color_are_rejected(tmp_path, config):
     with pytest.raises(focused_read.DiffError) as err:
         focused_read.parse_diff(real)
     assert "--src-prefix=a/" in str(err.value)
-    # A valid section next to an unsupported one is not a partial sort.
+    # One file that can't be read fails the whole input, even next to a good one.
     with pytest.raises(focused_read.DiffError):
         focused_read.parse_diff(_simple_patch("other.py") + real)
 
@@ -2016,7 +2017,7 @@ def test_reports_count_files_and_actual_hunks(tmp_path):
     repo = _metadata_repo(tmp_path)
     patch = _staged_patch(repo) + "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\nindex e69de29..0000000\n"
     items = triage_diff(patch)
-    # 6 files (one an empty deletion); the two text edits are the only hunks.
+    # 6 files, one of them an empty deleted file. Only the two text edits are hunks.
     assert len(items) == 6 and sum(1 for i in items if i["_hunk"] is not None) == 2
     header = "6 files, 2 hunks."
     assert header in focused_read.render_text(items)
@@ -2025,7 +2026,7 @@ def test_reports_count_files_and_actual_hunks(tmp_path):
     assert len({i["file"] for i in obj["items"]}) == 6 and sum(1 for i in obj["items"] if i["lines"]) == 2
     rows = {r["location"]: r for r in obj["read_order"]}
     assert "100755" in rows["a b/run it.sh"]["reason"] and "empty file" in rows["a b/empty file.py"]["reason"].lower()
-    # A file with no hunks adds a file, not a hunk.
+    # A file with no hunks counts as a file but not as a hunk.
     assert "1 file, 0 hunks." in focused_read.render_text(triage_diff(_mode_patch()))
 
 

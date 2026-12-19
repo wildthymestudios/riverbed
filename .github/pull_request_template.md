@@ -2,7 +2,7 @@
 
 
 
-Linked issue: <!-- e.g. #12. Required for anything beyond a rule fix or a test case. -->
+Linked issue: <!-- e.g. See #12. Required for anything beyond a rule fix or a test case. -->
 
 ## Checklist
 

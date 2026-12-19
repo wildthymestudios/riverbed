@@ -122,6 +122,37 @@ class Hunk:
                 new += 1
         return old if self.body[index][0] == "-" else new
 
+    def changed_lines(self):
+        """Return the first and last line this hunk changes, leaving out git's context lines.
+
+        If the hunk adds lines, returns ("new", first, last), counted in the new file.
+        If it only removes lines, returns ("old", first, last), counted in the old file.
+        If it changes no lines, returns None.
+
+        Example: "@@ -10,5 +10,5 @@" with edits on lines 13 and 17 -> ("new", 13, 17).
+        """
+        m = HUNK_HEADER_RE.match(self.header)
+        old, new = (int(m.group(1)), int(m.group(3))) if m else (self.start_line, self.start_line)
+        first_added = last_added = first_removed = last_removed = None
+        for kind, _ in self.body:
+            if kind == "+":
+                if first_added is None:
+                    first_added = new
+                last_added = new
+            elif kind == "-":
+                if first_removed is None:
+                    first_removed = old
+                last_removed = old
+            if kind in (" ", "-"):
+                old += 1
+            if kind in (" ", "+"):
+                new += 1
+        if first_added is not None:
+            return ("new", first_added, last_added)
+        if first_removed is not None:
+            return ("old", first_removed, last_removed)
+        return None
+
     def changed_code(self):
         """(index into body, code) for every changed code line: the added lines,
         then the removed ones (see code_view)."""
@@ -604,8 +635,8 @@ def _prose_lines(body):
 def load_rules(path=None):
     """Read rules.json. Its sections each hold a list of named rules.
 
-    Returns {"by_name": every rule by name, "path_rules": the rules that match
-    a file path, "content_rules": the rules that match changed lines}. Both
+    Returns {"by_name": every rule by name, "test_path_re": the tests.path
+    pattern, compiled, "path_rules": the rules that match a file path, "content_rules": the rules that match changed lines}. Both
     lists follow the file's precedence list.
     """
     if path is None:
@@ -621,6 +652,8 @@ def load_rules(path=None):
     ordered = [by_name[name] for name in raw["precedence"]]
     return {
         "by_name": by_name,
+        # Compiled once here. Every check for a test file uses this pattern.
+        "test_path_re": re.compile(by_name["tests"]["path"]),
         "sections": sections,
         "path_rules": [r for r in ordered if "path" in r],
         "content_rules": [r for r in ordered if "content" in r],
@@ -865,18 +898,15 @@ def _code_lines(numbered, python=False):
 CODE_FILE_RE = re.compile(r"\.(py|js|jsx|mjs|cjs|ts|tsx|go|rb|java|kt|cs|php|rs|swift)$")
 
 
-# A test file: in a tests/ (or test/, __tests__/, spec/) directory, or named
-# test_x, x_test, x-test, x.test, x.spec, xTest or xSpec in any language.
-# A name that starts with test- or spec-, such as spec-parser.ts or
-# test-mode.ts, is product code. Keep this the same as the tests rule's path
-# in rules.json.
-TEST_PATH_RE = re.compile(
-    r"(^|/)(tests?|__tests__|specs?|testing)/|(^|/|[._-])(?i:tests?|specs?)[._][^/]*$|[a-z0-9](Tests?|Spec)[._-][^/]*$"
-)
+def _is_test_path(path, rules):
+    """True when path is a test file, by the tests.path pattern in rules.
 
-
-def _is_test_path(path):
-    return bool(TEST_PATH_RE.search(path))
+    With the default rules, a test file is in a tests/, test/, __tests__/ or
+    spec/ folder, or is named like test_x, x_test, x-test, x.test, x.spec, xTest
+    or xSpec. A name that starts with test- or spec-, such as spec-parser.ts or
+    test-mode.ts, is product code.
+    """
+    return bool(rules["test_path_re"].search(path))
 
 
 # Documentation and example code: docs/, docs_src/, examples/, samples/.
@@ -889,7 +919,8 @@ def _is_example_path(path):
 
 def _is_docs_path(path, rules):
     """Return True for a documentation file: one the docs rule's path
-    matches (.md, .rst, .txt). Return False if there is no docs rule. A file
+    matches (.md, .rst, and .txt under docs/ or named like README or
+    CHANGELOG). Return False if there is no docs rule. A file
     is not docs just because it sits in an examples/ folder, so a .sql file
     there still counts as SQL.
     """
@@ -897,9 +928,9 @@ def _is_docs_path(path, rules):
     return bool(docs and re.search(docs["path"], path))
 
 
-def _is_product_code(path):
+def _is_product_code(path, rules):
     """Code that ships: a code file that is not a test, a doc or an example."""
-    return bool(CODE_FILE_RE.search(path)) and not _is_test_path(path) and not _is_example_path(path)
+    return bool(CODE_FILE_RE.search(path)) and not _is_test_path(path, rules) and not _is_example_path(path)
 
 
 def _is_code_not_example(path):
@@ -931,7 +962,6 @@ def _words_match(words, cfg_words, cfg_pairs, adjacent=False):
 IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
 
 
-ANY_IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
 
 
 TOKEN_RE = re.compile(r"[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|\S")
@@ -1001,8 +1031,8 @@ def _line_names(line):
         text = m.group(0)[1:-1].strip()
         keyed = KEY_BEFORE_RE.search(line[: m.start()]) or KEY_AFTER_RE.match(line[m.end():])
         if keyed and ONE_WORD_STRING_RE.match(text):
-            names.extend(ANY_IDENT_RE.findall(text))
-    names.extend(ANY_IDENT_RE.findall(STRING_RE.sub('""', line)))
+            names.extend(IDENT_RE.findall(text))
+    names.extend(IDENT_RE.findall(STRING_RE.sub('""', line)))
     return names
 
 
@@ -1195,6 +1225,11 @@ def _is_fake_value(value, cfg):
     return False
 
 
+# The pile and reason for a test credential when the rules file has no
+# test_secret_value outcome. Rules files made before that outcome existed don't have one.
+DEFAULT_TEST_SECRET = ("look", "Test credential values.")
+
+
 def detect_secret(hunk, path, rules):
     """Stop on a credential value that was added; Look when the value looks like a test value.
 
@@ -1211,8 +1246,6 @@ def detect_secret(hunk, path, rules):
     password = settings.DB_PASSWORD is nothing; "sk-ant-x" is a test value.
     """
     cfg = rule(rules, "secret_value")
-    if not cfg:
-        return None
     is_config = bool(re.search(cfg["config_file_pattern"], path))
     named = [re.compile(cfg["name_pattern"] + SECRET_QUOTED_VALUE)]
     if is_config:
@@ -1235,12 +1268,14 @@ def detect_secret(hunk, path, rules):
                 else:
                     real.append(prefix["label"])
     if real:
+        reason = cfg["reason"]
         labels = [l for l in real if l]
         if labels:
-            return Signal("stop", f"A credential-looking value was added ({labels[0]} key).", "secret_value")
-        return Signal("stop", "A credential-looking value was added.", "secret_value")
+            reason = f"{reason.rstrip('.')} ({labels[0]} key)."
+        return Signal(cfg["pile"], reason, "secret_value")
     if fake:
-        return Signal("look", "Test credential values.", "test_secret_value")
+        pile, reason = cfg.get("outcomes", {}).get("test_secret_value", DEFAULT_TEST_SECRET)
+        return Signal(pile, reason, "test_secret_value")
     return None
 
 
@@ -1306,11 +1341,6 @@ def credential_matches(hunk, rules):
     return found
 
 
-def has_credential_content(hunk, rules):
-    """True when changed code names a credential (see credential_matches)."""
-    return bool(credential_matches(hunk, rules))
-
-
 def _sign_in_definitions(hunk, cfg):
     """Definitions the hunk adds whose names have an authentication word, as
     (name, index into body) pairs."""
@@ -1349,7 +1379,7 @@ def detect_sign_in(hunk, path, rules):
     if not matched:
         return None
     cfg = rule(rules, "sign_in")
-    if _is_product_code(path):
+    if _is_product_code(path, rules):
         definitions = _sign_in_definitions(hunk, cfg)
         if definitions:
             names = [n for n, _ in definitions]
@@ -1469,7 +1499,7 @@ def detect_boundary(hunk, path, rules):
     Example: line 12, "+    if len(body) > max_body_size:"
     -> Stop, "Request limits: matched `max_body_size` on line 12."
     """
-    if not _is_product_code(path):
+    if not _is_product_code(path, rules):
         return None
     section = rules["sections"]["limits_and_protections"]
     needs = {"decision": re.compile(section["decision_pattern"]), "call": re.compile(section["call_pattern"])}
@@ -1559,7 +1589,7 @@ def detect_removed_assertion(hunk, rules, path=""):
 
     Example: in tests/test_cart.py, "-    assert total == 80" "+    assert total" -> Stop.
     """
-    if not _is_test_path(path):
+    if not _is_test_path(path, rules):
         return None
     pattern = rule(rules, "tests")["assert_pattern"]
     new = Counter(_assertion_statements(hunk.side_code("+"), pattern))
@@ -1576,7 +1606,7 @@ def detect_removed_test_function(hunk, rules, path=""):
 
     Example: a removed "def test_refund():" with no new test in its place.
     """
-    if not _is_test_path(path):
+    if not _is_test_path(path, rules):
         return None
     pattern = rule(rules, "tests")["function_pattern"]
     removed_defs = [l for l in hunk.removed_code if re.search(pattern, l)]
@@ -1646,7 +1676,7 @@ def detect_deleted_test_file(file_diff, hunk, rules):
 
     Example: deleting test/e2e/connect/index.test.ts, which held it(...) blocks.
     """
-    if file_diff.status != "deleted" or not _is_test_path(file_diff.path):
+    if file_diff.status != "deleted" or not _is_test_path(file_diff.path, rules):
         return None
     r = rule(rules, "tests")
     if any(re.search(r["function_pattern"], l) or re.search(r["assert_pattern"], l) for l in hunk.removed_code):
@@ -1767,7 +1797,7 @@ def describe_wrapped_in_condition(name, removed, added):
     """Every removed line comes back unchanged, but inside a new condition.
 
     Example: "-  send(msg);" "+  if (enabled) {" "+  send(msg);" "+  }" ->
-    "The code puts existing code behind enabled."
+    "Puts existing code behind `enabled`."
     """
     if not removed:
         return None
@@ -1798,7 +1828,9 @@ def describe_wrapped_in_condition(name, removed, added):
     for c in conditions:
         if c not in unique:
             unique.append(c)
-    return f"{_subject(name)} puts existing code behind {_join_names(unique)}."
+    if not name:
+        return f"Puts existing code behind {_join_names([f'`{c}`' for c in unique])}."
+    return f"{name} puts existing code behind {_join_names(unique)}."
 
 
 def describe_return_changed(name, removed, added):
@@ -1832,6 +1864,9 @@ def describe_added_locals(name, removed, added):
         m = LOCAL_DECL_RE.match(line.rstrip(";"))
         if not m:
             return None
+        if name in IDENT_RE.findall(m.group(1)):
+            # The added name is also the enclosing name, which would read "x adds x". Skip it.
+            return None
         call = CALL_RE.match(m.group(2))
         parts.append(f"{m.group(1)}, from {call.group(1)}()" if call else m.group(1))
     return f"{_subject(name)} adds {'; '.join(parts)}."
@@ -1841,8 +1876,11 @@ def describe_identifiers(name, removed, added):
     """Fallback: which names the changed code starts and stops using.
 
     Example: "-  x(a);" "+  x(a, extra);" in alpha -> "Changes alpha; starts using extra."
+    The enclosing name is left out of both lists.
     """
     starts, stops = _identifier_changes(removed, added)
+    starts = [i for i in starts if i != name]
+    stops = [i for i in stops if i != name]
     if not starts and not stops:
         return None
     where = f"Changes {name}" if name else "Changes code"
@@ -2032,7 +2070,7 @@ def classify_hunk(file_diff, hunk, rules):
     deleted_test = detect_deleted_test_file(file_diff, hunk, rules)
     if deleted_test:
         signals.append(deleted_test)
-    elif file_diff.status == "added" and _is_test_path(path):
+    elif file_diff.status == "added" and _is_test_path(path, rules):
         signals.append(detect_new_test_file(hunk, rules, path))
     else:
         for detector in (detect_removed_assertion, detect_removed_test_function, detect_new_test_function):
@@ -2069,17 +2107,20 @@ def triage(diff_text, rules):
     """
     results = []
     for f in parse_diff(diff_text):
+        is_test = _is_test_path(f.path, rules)
         rename_signal = detect_pure_rename(f)
         if rename_signal:
             results.append(
                 {
                     "file": f.path,
                     "lines": None,
+                    "lines_side": None,
                     "pile": rename_signal.pile,
                     "reason": rename_signal.reason,
                     "rule": rename_signal.rule,
                     "signals": [vars(rename_signal)],
                     "status": f.status,
+                    "_is_test": is_test,
                     "_hunk": None,
                 }
             )
@@ -2093,11 +2134,13 @@ def triage(diff_text, rules):
                 {
                     "file": f.path,
                     "lines": None,
+                    "lines_side": None,
                     "pile": binary_signal.pile,
                     "reason": binary_signal.reason,
                     "rule": binary_signal.rule,
                     "signals": [vars(binary_signal)],
                     "status": f.status,
+                    "_is_test": is_test,
                     "_hunk": None,
                 }
             )
@@ -2119,16 +2162,19 @@ def triage(diff_text, rules):
             continue
         for h in f.hunks:
             best, signals = classify_hunk(f, h, rules)
+            # A deleted file has no lines left to point at.
+            changed = None if f.status == "deleted" else h.changed_lines()
             results.append(
                 {
                     "file": f.path,
-                    # A deleted file, or a hunk that leaves no lines (+0,0), has no lines left to point at.
-                    "lines": None if f.status == "deleted" or h.start_line == 0 else f"{h.start_line}-{h.end_line}",
+                    "lines": f"{changed[1]}-{changed[2]}" if changed else None,
+                    "lines_side": changed[0] if changed else None,
                     "pile": best.pile,
                     "reason": best.reason,
                     "rule": best.rule,
                     "signals": [vars(s) for s in signals],
                     "status": f.status,
+                    "_is_test": is_test,
                     "_hunk": h,
                 }
             )
@@ -2210,7 +2256,7 @@ def _coarsen_groups(file_paths):
 
 def _split_groups(items):
     """Coherent, multi-file areas (never the repo root) plus the leftover
-    files that only ever coarsen down to the root -- those aren't a real
+    files that only ever coarsen down to the root. Those aren't a real
     area, so they're reported separately rather than as a "(root)" group.
     """
     files = {i["file"] for i in items}
@@ -2227,7 +2273,7 @@ def _file_groups(items):
 
 def _files_in_read_order(items):
     """Every file that has at least one Stop or Look hunk ends up shown
-    somewhere in READ IN THIS ORDER -- either its own row, or folded into a
+    somewhere in READ IN THIS ORDER, either as its own row or folded into a
     cross-file identical-change row. Only Skim-only files are absent.
     """
     return {i["file"] for i in items if i["pile"] in ("stop", "look")}
@@ -2281,7 +2327,7 @@ NEW_FUNCTION_REASON_RE = re.compile(r"^New (functions?) (.+\)(?: and \d+ more)?)
 
 # Describer reasons start with the name of the code they describe, which keeps
 # its case. Only these English openings are lowercased mid-sentence.
-LOWERCASE_OPENINGS = ("The code ", "Changes ")
+LOWERCASE_OPENINGS = ("The code ", "Changes ", "Puts ")
 
 
 RULE_TO_PHRASE = {
@@ -2378,14 +2424,15 @@ def _file_group_reason(file_items, file_status):
     condition, ...), new functions, the functions or constants changed, new
     tests. Names are merged across hunks and capped. A test file's helper
     functions are not listed; "new tests" covers them. A file with nothing to
-    say falls back to a hunk count, or to nothing for a single hunk.
+    say falls back to "changes code; no rule describes the change" (or "data
+    changed" for a data file).
     """
     stop_items = [i for i in file_items if i["pile"] == "stop"]
     look_items = [i for i in file_items if i["pile"] == "look"]
     file_pile = "stop" if stop_items else "look"
     primary_items = stop_items if file_pile == "stop" else look_items
     path = file_items[0]["file"]
-    is_test = _is_test_path(path)
+    is_test = file_items[0].get("_is_test", False)
 
     rule_phrases, specific, changed, new_tests = [], [], [], False
     # Rules whose reasons name what they matched: one phrase per label, names merged.
@@ -2398,6 +2445,8 @@ def _file_group_reason(file_items, file_status):
             continue
         elif rule in SPECIFIC_DESCRIBER_RULES:
             phrase = it["reason"].rstrip(".")
+            if phrase.startswith(LOWERCASE_OPENINGS):
+                phrase = phrase[0].lower() + phrase[1:]
             if phrase not in specific:
                 specific.append(phrase)
         elif rule in DESCRIBER_RULES or rule == "default":
@@ -2451,21 +2500,33 @@ def _file_group_reason(file_items, file_status):
 
     if phrases:
         reason_text = "; ".join(phrases)
-    elif file_pile == "look" and len(file_items) > 1:
-        reason_text = f"{len(file_items)} hunks"
+    elif file_pile == "look":
+        # Nothing more specific to say, so give the general reason the file is in Look.
+        reason_text = "data changed" if DATA_FILE_RE.search(path) else "changes code; no rule describes the change"
     else:
         reason_text = None
     return file_pile, reason_text
 
 
 def _lines_clause(file_items):
+    """Say where a file's changes are, for its row in the report.
+
+    One hunk gives its range: "lines 10-14", or "removed lines 11-12" when the
+    hunk only removes lines. Several hunks give the line each one starts on:
+    new-file lines first, then removed lines. Example: "lines 8, 30; removed lines 41".
+    """
     lined = [i for i in file_items if i["lines"]]
     if not lined:
         return ""
     if len(lined) == 1:
-        return f"lines {lined[0]['lines']}"
-    starts = sorted(_item_start(i) for i in lined)
-    return "lines " + ", ".join(str(s) for s in starts)
+        label = "removed lines" if lined[0].get("lines_side") == "old" else "lines"
+        return f"{label} {lined[0]['lines']}"
+    parts = []
+    for side, label in (("new", "lines"), ("old", "removed lines")):
+        starts = sorted(_item_start(i) for i in lined if (i.get("lines_side") or "new") == side)
+        if starts:
+            parts.append(label + " " + ", ".join(str(s) for s in starts))
+    return "; ".join(parts)
 
 
 # Where a file sits in the reading order, within its pile: the code that
@@ -2473,8 +2534,12 @@ def _lines_clause(file_items):
 ROLE_ORDER = ("code", "config", "docs", "tests")
 
 
-def file_role(path):
-    if _is_test_path(path):
+def file_role(path, is_test=False):
+    """Return where a file goes in the reading order: code, config, docs or tests.
+
+    is_test comes from triage, which checks the path against the rules in use.
+    """
+    if is_test:
         return "tests"
     if _is_example_path(path) or re.search(r"\.(md|rst|txt)$", path):
         return "docs"
@@ -2535,7 +2600,7 @@ def _row_from_file(file_path, file_items):
         "location": file_path,
         "reason_lines": [composed] if composed else [],
         "sort_key": (file_path, 0),
-        "role": file_role(file_path),
+        "role": file_role(file_path, file_items[0].get("_is_test", False)),
         "size": _changed_line_count(file_items),
         "_items": file_items,
     }
@@ -2575,7 +2640,7 @@ def _row_from_group(chosen_items):
         "location": location,
         "reason_lines": [line1, line2],
         "sort_key": (label, 0),
-        "role": file_role(files[0]),
+        "role": file_role(files[0], chosen_items[0].get("_is_test", False)),
         "size": _changed_line_count(chosen_items),
         "_items": chosen_items,
     }
@@ -2792,7 +2857,7 @@ def render_html(items, task=None):
 
 
 def _json_items(items):
-    return [{k: v for k, v in i.items() if k != "_hunk"} for i in items]
+    return [{k: v for k, v in i.items() if not k.startswith("_")} for i in items]
 
 
 def to_json_obj(items, task=None):

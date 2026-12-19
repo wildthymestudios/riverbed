@@ -68,6 +68,22 @@ All notable changes to Riverbed are listed here. The format follows
   committed changes are included.
 - README: clone to `~/riverbed`, run the script with `python3`, and run
   the manual Claude Code setup from your project.
+- focused-read: a changed-line range covers the changed lines, not the
+  surrounding context. A hunk that only removes lines reports
+  `removed lines 11-12`, and JSON items gain a `lines_side` key.
+- focused-read: a Look row with no specific reason reads "changes code; no
+  rule describes the change" or "data changed".
+- focused-read: no more reasons like "x adds x".
+- focused-read: the credential rule takes its pile and reason from
+  rules.json.
+- focused-read: the test-file pattern comes from `tests.path` in the rules in
+  use, including a file passed with `--rules`.
+- focused-read: `docs` no longer matches every `.txt` file.
+- The size check accepts a close, fix, resolve, ref or see keyword followed
+  by an issue number, or a github.com issue URL. A bare `#12` no longer
+  counts.
+- Documentation: the guide lists the path rules that Stop on their own, and
+  the about page describes Skim as low risk by these rules.
 - focused-read: swapping two lines is no longer Skim as "formatting only".
 - focused-read: `spec-parser.ts` and `test-mode.ts` are product code, not
   tests.
@@ -88,11 +104,13 @@ All notable changes to Riverbed are listed here. The format follows
 
 ## [0.9.0] - 2026-12-14
 
-This release makes focused-read hold up on large codebases it hasn't seen. Trial runs on six merged
-pull requests from microsoft/vscode, fastapi/fastapi and vercel/next.js
-turned up false Stops, missed Stops and an unhelpful reading order. All six
-are now eval cases. The fixes follow a few rules of thumb rather than one
-rule per finding: what the code does decides, a name is only a hint;
+This release makes focused-read hold up on large codebases it hasn't seen.
+Trial runs on six merged pull requests from microsoft/vscode,
+fastapi/fastapi and vercel/next.js turned up false Stops, missed Stops and
+an unhelpful reading order. All six are now eval cases. The fixes follow a
+few rules of thumb rather than one rule per finding: what the code does
+decides, except for four kinds of path that Stop on their own (see the
+focused-read guide), and a name alone is only a hint for authentication;
 comments, docstrings and prose in strings are never code; a file a tool
 wrote is Skim. rules.json has 16 rules, down from 18, each with a one-line
 `why`, in the same sections as focused_read.py.
@@ -201,7 +219,7 @@ wrote is Skim. rules.json has 16 rules, down from 18, each with a one-line
   such as "sign-in module" and "touches sign-in", and a new Stop file says
   "new file" without listing its functions.
 
-## [0.7.1] - 2026-12-13
+## 0.7.1 - 2026-12-13
 
 ### Changed
 
@@ -214,7 +232,7 @@ wrote is Skim. rules.json has 16 rules, down from 18, each with a one-line
 
 - focused-read: "and N more" undercounted new functions.
 
-## [0.7.0] - 2026-12-12
+## 0.7.0 - 2026-12-12
 
 ### Added
 
@@ -230,28 +248,28 @@ wrote is Skim. rules.json has 16 rules, down from 18, each with a one-line
 - focused-read: SKIM prints one line per category.
 - README: new banner and tagline, and essay links under References.
 
-## [0.6.0] - 2026-12-07
+## 0.6.0 - 2026-12-07
 
 ### Changed
 
 - focused-read: the READ list is grouped by file, repeats collapse, and
   line numbers stay.
 
-## [0.5.0] - 2026-12-02
+## 0.5.0 - 2026-12-02
 
 ### Changed
 
 - focused-read: files that fit no group become a "plus N other files"
   footnote.
 
-## [0.4.0] - 2026-12-02
+## 0.4.0 - 2026-12-02
 
 ### Changed
 
 - focused-read: coarser grouping when a change should be split.
 - A guard for Python 3.8 and a `requirements-dev.txt` for the tests.
 
-## [0.3.0] - 2026-12-02
+## 0.3.0 - 2026-12-02
 
 ### Changed
 
@@ -262,14 +280,14 @@ wrote is Skim. rules.json has 16 rules, down from 18, each with a one-line
 
 - An eval stub that was not wired up.
 
-## [0.2.0] - 2026-11-30
+## 0.2.0 - 2026-11-30
 
 ### Changed
 
 - diff-triage gives a read-in-order report plus a short summary of the
   change from the agent, in place of a checklist.
 
-## [0.1.0] - 2026-11-29
+## 0.1.0 - 2026-11-29
 
 ### Added
 

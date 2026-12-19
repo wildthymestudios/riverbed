@@ -82,8 +82,8 @@ matters.
      and refactor mechanics stay out unless they are the change itself.
    - State only what you can see in the diff. Don't speculate about intent
      or quality, and don't say anything is safe, correct, or good.
-4. Show the human reviewer the rest of the script's output — everything
-   from the `N files, M hunks.` line down — exactly as it printed, inside a
+4. Show the human reviewer the rest of the script's output, everything
+   from the `N files, M hunks.` line down, exactly as it printed, inside a
    fenced code block. Do not rephrase it, reformat it, summarize it, or add
    anything to it (no checklist, no disclaimer, no "safe to merge"). The
    script owns that part of the report; your only contribution is the

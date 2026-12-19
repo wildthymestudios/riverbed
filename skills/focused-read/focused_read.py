@@ -2,9 +2,14 @@
 """Sort the hunks of a unified diff into Skim, Look, and Stop piles.
 
 Usage:
-    git diff | python focused_read.py
-    python focused_read.py path/to.diff --text --task "Migrate reminders to notify"
-    python focused_read.py path/to.diff --html out.html
+    git add -N . && git diff --no-color --src-prefix=a/ --dst-prefix=b/ HEAD | python3 focused_read.py --text
+    python3 focused_read.py path/to.diff --text --task "Migrate reminders to notify"
+    python3 focused_read.py path/to.diff --html out.html
+
+Make the diff with the git diff flags shown above. If the script can't
+read its input, it says why on stderr and exits with status 1. That
+happens for empty input, a diff made without those flags, and a combined
+merge diff.
 
 Standard library only. See rules.json for the rules this script applies,
 and SKILL.md for how an agent is expected to use the output. Everything
@@ -39,7 +44,16 @@ from pathlib import Path
 PILE_ORDER = {"skim": 0, "look": 1, "stop": 2}
 
 
-DIFF_HEADER_RE = re.compile(r"^diff --git a/(.*) b/(.*)$")
+# Terminal color codes. git adds them to a diff when color is on.
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+# git diff flags that give the diff format this script reads.
+PATCH_FLAGS = "--no-color --src-prefix=a/ --dst-prefix=b/"
+
+
+class DiffError(Exception):
+    """Raised when the diff can't be read. Its message is shown to the user as is."""
 
 
 HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -171,25 +185,192 @@ class FileDiff:
     status: str = "modified"
     is_binary: bool = False
     hunks: list = field(default_factory=list)
+    old_mode: str = None
+    new_mode: str = None
+    # True when the section has a mode, rename, copy, new file, deleted file or binary line.
+    has_metadata: bool = False
+    # True when the section has --- and +++ lines.
+    has_text_header: bool = False
 
     @property
     def path(self):
         return self.new_path or self.old_path
 
 
+# The escape letters git uses inside a quoted path, and the byte each one stands for.
+GIT_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _unquote_git_path(text):
+    """Turn a path that git put in quotes back into the real path.
+
+    git quotes a path that has unusual characters in it, and writes those
+    characters as backslash escapes. A path without quotes comes back as is.
+
+    Example: '"caf\\303\\251.py"' -> 'café.py'.
+    """
+    if len(text) < 2 or not (text.startswith('"') and text.endswith('"')):
+        return text
+    inner, out, i = text[1:-1], bytearray(), 0
+    while i < len(inner):
+        ch = inner[i]
+        octal = re.match(r"[0-7]{1,3}", inner[i + 1:]) if ch == "\\" else None
+        if octal:
+            out.append(int(octal.group(0), 8) & 0xFF)
+            i += 1 + len(octal.group(0))
+        elif ch == "\\" and i + 1 < len(inner) and inner[i + 1] in GIT_ESCAPES:
+            out.append(GIT_ESCAPES[inner[i + 1]])
+            i += 2
+        else:
+            out.extend(ch.encode("utf-8"))
+            i += 1
+    return out.decode("utf-8", errors="replace")
+
+
+def _strip_prefix(path, prefix):
+    """Remove prefix from the start of path. Returns None if path doesn't start with it."""
+    return path[len(prefix):] if path.startswith(prefix) else None
+
+
+def _parse_git_header(rest):
+    """Get the old and new paths from a "diff --git" line.
+
+    Takes the text after "diff --git " and returns (old, new) without the a/
+    and b/ prefixes. Returns None if either path is missing its prefix.
+
+    A path with " b/" in it is split correctly when both paths are the same.
+    Otherwise the split is a guess, and the rename or ---/+++ lines that come
+    next set the right paths.
+
+    Example: "a/a b/b c.py b/a b/b c.py" -> ("a b/b c.py", "a b/b c.py").
+    """
+    if rest.startswith('"'):
+        i = 1
+        while i < len(rest) and rest[i] != '"':
+            i += 2 if rest[i] == "\\" else 1
+        if i >= len(rest) or rest[i + 1:i + 2] != " ":
+            return None
+        left, right = rest[:i + 1], rest[i + 2:]
+    elif ' "' in rest:
+        left, right = rest.split(' "', 1)
+        right = '"' + right
+    else:
+        n = (len(rest) - 5) // 2
+        if n > 0 and rest[:2] == "a/" and rest[2 + n:5 + n] == " b/" and rest[2:2 + n] == rest[5 + n:]:
+            return rest[2:2 + n], rest[5 + n:]
+        at = rest.find(" b/")
+        if at < 0:
+            return None
+        left, right = rest[:at], rest[at + 1:]
+    old, new = _strip_prefix(_unquote_git_path(left), "a/"), _strip_prefix(_unquote_git_path(right), "b/")
+    return None if old is None or new is None else (old, new)
+
+
+def _unsupported_section(line):
+    """Build the error for a "diff --git" line this script can't read."""
+    shown = line if len(line) <= 80 else line[:77] + "..."
+    return DiffError(
+        f'Can\'t read this diff line: "{shown}". Make the diff again with: git diff {PATCH_FLAGS}'
+    )
+
+
+def _check_sections(lines):
+    """Check the whole input first, and raise DiffError if any file in it can't be read.
+
+    That is the case for a combined merge diff ("diff --cc" or "diff --combined"),
+    and for a "diff --git" line with color codes or without the a/ and b/
+    prefixes. git writes those lines when diff.noprefix, diff.mnemonicPrefix
+    or color is set.
+
+    Example: ["diff --git app.py app.py"] raises DiffError.
+    """
+    for raw in lines:
+        line = ANSI_RE.sub("", raw)
+        if line.startswith("diff --cc ") or line.startswith("diff --combined "):
+            raise DiffError(
+                "Can't read a combined merge diff (diff --cc or diff --combined). "
+                f"Diff against one parent instead, for example: git diff {PATCH_FLAGS} HEAD"
+            )
+        if line.startswith("diff --git ") and (raw != line or _parse_git_header(raw[len("diff --git "):]) is None):
+            raise _unsupported_section(raw)
+
+
+def _path_from_line(rest, prefix, line):
+    """Get the path from a --- or +++ line, without its a/ or b/ prefix.
+
+    Returns None for /dev/null, which git writes for the missing side of a new
+    or deleted file. Raises DiffError if the prefix is missing.
+
+    Example: ("a/a b/b c.py\t", "a/", ...) -> "a b/b c.py".
+    """
+    if rest.endswith("\t"):
+        rest = rest[:-1]
+    if rest == "/dev/null":
+        return None
+    path = _strip_prefix(_unquote_git_path(rest), prefix)
+    if path is None:
+        raise _unsupported_section(line)
+    return path
+
+
+def _split_patch_lines(text):
+    """Split the diff into lines at newline characters only.
+
+    str.splitlines() would also split at characters such as U+2028 and form
+    feed, which can appear inside a changed line. If the diff has Windows line
+    endings (CRLF), the CR is removed from the end of every line.
+
+    Example: "+a\u2028b\n" -> ["+a\u2028b"].
+    """
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    first = next((l for l in lines if l.startswith("diff --git ")), "")
+    if first.endswith("\r"):
+        lines = [l[:-1] if l.endswith("\r") else l for l in lines]
+    return lines
+
+
+def _finish_file(f):
+    """Check one file's part of the diff once it is read, and return the file.
+
+    Raises DiffError if that part shows no change: no hunk, not binary, and no
+    mode, rename, copy, new file or deleted file line. Also raises it if there
+    are --- and +++ lines but no hunk after them, which means the diff was cut
+    short.
+    """
+    if f.hunks or f.is_binary:
+        return f
+    if f.has_text_header or not f.has_metadata:
+        raise DiffError(
+            f"The diff for {f.path} shows no change. It may be cut short. "
+            f"Make the diff again with: git diff {PATCH_FLAGS}"
+        )
+    return f
+
+
 def parse_diff(text):
-    lines = text.splitlines()
+    """Read a git diff into a list of files, each with its hunks.
+
+    Make the diff with PATCH_FLAGS. Text before the first "diff --git" line is
+    skipped. Raises DiffError for anything it can't read, so no file is
+    dropped without a message.
+
+    Example: "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n" -> one file, one hunk.
+    """
+    lines = _split_patch_lines(text)
+    _check_sections(lines)
     files = []
     current = None
     i = 0
     n = len(lines)
     while i < n:
         line = lines[i]
-        m = DIFF_HEADER_RE.match(line)
-        if m:
+        if line.startswith("diff --git "):
             if current:
-                files.append(current)
-            current = FileDiff(old_path=m.group(1), new_path=m.group(2))
+                files.append(_finish_file(current))
+            old, new = _parse_git_header(line[len("diff --git "):])
+            current = FileDiff(old_path=old, new_path=new)
             i += 1
             continue
         if current is None:
@@ -197,30 +378,66 @@ def parse_diff(text):
             continue
         if line.startswith("new file mode"):
             current.status = "added"
+            current.has_metadata = True
             i += 1
             continue
         if line.startswith("deleted file mode"):
             current.status = "deleted"
+            current.has_metadata = True
+            i += 1
+            continue
+        if line.startswith("old mode "):
+            current.old_mode = line[len("old mode "):].strip()
+            current.has_metadata = True
+            i += 1
+            continue
+        if line.startswith("new mode "):
+            current.new_mode = line[len("new mode "):].strip()
+            current.has_metadata = True
             i += 1
             continue
         if line.startswith("rename from "):
-            current.old_path = line[len("rename from "):]
+            current.old_path = _unquote_git_path(line[len("rename from "):])
             current.status = "renamed"
+            current.has_metadata = True
+            i += 1
+            continue
+        if line.startswith("copy from "):
+            current.old_path = _unquote_git_path(line[len("copy from "):])
+            current.status = "copied"
+            current.has_metadata = True
+            i += 1
+            continue
+        if line.startswith("copy to "):
+            current.new_path = _unquote_git_path(line[len("copy to "):])
+            current.status = "copied"
+            current.has_metadata = True
             i += 1
             continue
         if line.startswith("rename to "):
-            current.new_path = line[len("rename to "):]
+            current.new_path = _unquote_git_path(line[len("rename to "):])
             current.status = "renamed"
+            current.has_metadata = True
             i += 1
             continue
         if line.startswith("similarity index") or line.startswith("index "):
             i += 1
             continue
-        if line.startswith("Binary files"):
+        if line.startswith("Binary files") or line.startswith("GIT binary patch"):
             current.is_binary = True
+            current.has_metadata = True
             i += 1
             continue
-        if line.startswith("--- ") or line.startswith("+++ "):
+        if line.startswith("--- "):
+            old = _path_from_line(line[4:], "a/", line)
+            current.old_path = old if old is not None else current.old_path
+            current.has_text_header = True
+            i += 1
+            continue
+        if line.startswith("+++ "):
+            new = _path_from_line(line[4:], "b/", line)
+            current.new_path = new if new is not None else current.new_path
+            current.has_text_header = True
             i += 1
             continue
         hm = HUNK_HEADER_RE.match(line)
@@ -229,17 +446,22 @@ def parse_diff(text):
             new_count = int(hm.group(4)) if hm.group(4) is not None else 1
             i += 1
             added, removed, body = [], [], []
-            while i < n and not lines[i].startswith("@@") and not lines[i].startswith("diff --git"):
+            while i < n and not lines[i].startswith("@@") and not lines[i].startswith("diff "):
                 bline = lines[i]
-                if bline.startswith("+") and not bline.startswith("+++"):
+                if bline.startswith("+"):
                     added.append(bline[1:])
                     body.append(("+", bline[1:]))
-                elif bline.startswith("-") and not bline.startswith("---"):
+                elif bline.startswith("-"):
                     removed.append(bline[1:])
                     body.append(("-", bline[1:]))
                 elif bline.startswith(" "):
                     body.append((" ", bline[1:]))
                 i += 1
+            if not added and not removed:
+                raise DiffError(
+                    f'The hunk "{line[:80]}" in {current.path} has no added or removed lines. '
+                    f"The diff may be cut short. Make it again with: git diff {PATCH_FLAGS}"
+                )
             end_line = new_start + max(new_count - 1, 0)
             python = bool(PYTHON_FILE_RE.search(current.path))
             current.hunks.append(
@@ -249,9 +471,14 @@ def parse_diff(text):
                 )
             )
             continue
+        if line.startswith("@@"):
+            raise DiffError(
+                f'Can\'t read the hunk header "{line[:80]}" in {current.path}. '
+                f"Make the diff again with: git diff {PATCH_FLAGS}"
+            )
         i += 1
     if current:
-        files.append(current)
+        files.append(_finish_file(current))
     return files
 
 
@@ -670,13 +897,27 @@ JSX_ATTR_RE = re.compile(r"(?<=\s)[\w$-]+=(?=[{\"'])")
 
 
 def _identifiers(lines):
-    seen = []
+    seen = {}  # a dict keeps first-seen order and checks membership in constant time
     for line in lines:
         # Strings and JSX attribute names (enabled={...}, id="...") are not names the code uses.
         for ident in IDENT_RE.findall(JSX_ATTR_RE.sub("", STRING_RE.sub('""', line))):
-            if ident not in KEYWORDS and ident not in seen:
-                seen.append(ident)
-    return seen
+            if ident not in KEYWORDS:
+                seen[ident] = None
+    return list(seen)
+
+
+def _identifier_changes(removed, added):
+    """The names the new code starts using and stops using, each side scanned once.
+
+    Example: removed ["x(a, b)"], added ["x(a, c)"] -> (["c"], ["b"]).
+    """
+    added_names = _identifiers(added)
+    removed_names = _identifiers(removed)
+    added_set = set(added_names)
+    removed_set = set(removed_names)
+    starts = [i for i in added_names if i not in removed_set]
+    stops = [i for i in removed_names if i not in added_set]
+    return starts, stops
 
 
 # A string literal's text that is one word or key, no spaces: "Authorization", "set-cookie".
@@ -1378,8 +1619,7 @@ def describe_return_changed(name, removed, added):
     if not all(re.match(r"^return\b", l) for l in removed + added):
         return None
     reason = f"{_subject(name)}'s return value changes"
-    starts = [i for i in _identifiers(added) if i not in _identifiers(removed)]
-    stops = [i for i in _identifiers(removed) if i not in _identifiers(added)]
+    starts, stops = _identifier_changes(removed, added)
     if starts:
         reason += f"; now uses {_join_names(starts)}"
     if stops:
@@ -1413,8 +1653,9 @@ def describe_identifiers(name, removed, added):
     Example: "-  x(a);" "+  x(a, extra);" in alpha -> "Changes alpha; starts using extra."
     The enclosing name itself is never listed as one it starts or stops using.
     """
-    starts = [i for i in _identifiers(added) if i not in _identifiers(removed) and i != name]
-    stops = [i for i in _identifiers(removed) if i not in _identifiers(added) and i != name]
+    starts, stops = _identifier_changes(removed, added)
+    starts = [i for i in starts if i != name]
+    stops = [i for i in stops if i != name]
     if not starts and not stops:
         return None
     where = f"Changes {name}" if name else "Changes code"
@@ -1527,6 +1768,24 @@ def detect_pure_rename(file_diff):
     if file_diff.status == "renamed" and not file_diff.hunks:
         return Signal("skim", "File renamed, no content change.", "pure_rename")
     return None
+
+
+def detect_no_hunks(file_diff):
+    """Make a Look row for a file that changed but has no hunks, saying what changed.
+
+    Returns None if the file has hunks.
+
+    Example: "old mode 100644" and "new mode 100755" with no hunks -> mode_change.
+    """
+    if file_diff.hunks:
+        return None
+    if file_diff.old_mode and file_diff.new_mode and file_diff.old_mode != file_diff.new_mode:
+        return Signal("look", f"File mode changed from {file_diff.old_mode} to {file_diff.new_mode}.", "mode_change")
+    if file_diff.status == "added":
+        return Signal("look", "New empty file.", "empty_file")
+    if file_diff.status == "deleted":
+        return Signal("look", "Empty file deleted.", "empty_file")
+    return Signal("look", "File changed, but the diff shows no changed lines.", "no_hunks")
 
 
 # A file a tool wrote is Skim whatever its lines say. Only a committed credential outranks that.
@@ -1655,6 +1914,21 @@ def triage(diff_text, rules):
                     "signals": [vars(binary_signal)],
                     "status": f.status,
                     "_is_test": is_test,
+                    "_hunk": None,
+                }
+            )
+            continue
+        no_hunks_signal = detect_no_hunks(f)
+        if no_hunks_signal:
+            results.append(
+                {
+                    "file": f.path,
+                    "lines": None,
+                    "pile": no_hunks_signal.pile,
+                    "reason": no_hunks_signal.reason,
+                    "rule": no_hunks_signal.rule,
+                    "signals": [vars(no_hunks_signal)],
+                    "status": f.status,
                     "_hunk": None,
                 }
             )
@@ -2225,7 +2499,7 @@ def render_rows(rows):
 
 
 def _skim_header(skims):
-    n = len(skims)
+    n = _hunk_count(skims)
     return f"SKIM: {n} {'hunk' if n == 1 else 'hunks'}"
 
 
@@ -2246,6 +2520,17 @@ def _task_line(task):
     return f"Task: {task}" if task else "Task: (not provided -- pass --task to include it)"
 
 
+def _hunk_count(items):
+    """Count the rows that are hunks.
+
+    A row for a file with no hunks (a rename, a mode change, a binary file)
+    doesn't count.
+
+    Example: one text hunk and one binary row -> 1.
+    """
+    return sum(1 for i in items if i.get("_hunk") is not None)
+
+
 def _files_hunks_header(n_files, n_hunks, show_groups):
     file_word = "file" if n_files == 1 else "files"
     hunk_word = "hunk" if n_hunks == 1 else "hunks"
@@ -2261,7 +2546,7 @@ def _should_show_groups(n_files, n_hunks, groups_counts):
 
 def render_text(items, task=None):
     n_files = len({i["file"] for i in items})
-    n_hunks = len(items)
+    n_hunks = _hunk_count(items)
     groups_counts, stray_files = _split_groups(items)
     show_groups = _should_show_groups(n_files, n_hunks, groups_counts)
 
@@ -2292,7 +2577,7 @@ def render_text(items, task=None):
 
 def render_html(items, task=None):
     n_files = len({i["file"] for i in items})
-    n_hunks = len(items)
+    n_hunks = _hunk_count(items)
     groups_counts = _file_groups(items)
     show_groups = _should_show_groups(n_files, n_hunks, groups_counts)
     header = _files_hunks_header(n_files, n_hunks, show_groups)
@@ -2344,7 +2629,7 @@ def _json_items(items):
 
 def to_json_obj(items, task=None):
     n_files = len({i["file"] for i in items})
-    n_hunks = len(items)
+    n_hunks = _hunk_count(items)
     groups_counts = _file_groups(items)
     show_groups = _should_show_groups(n_files, n_hunks, groups_counts)
     groups = [{"label": label, "files": count} for label, count in sorted(groups_counts.items())] if show_groups else []
@@ -2370,6 +2655,32 @@ def to_json_obj(items, task=None):
     }
 
 
+NO_DIFF_MESSAGE = "No diff found in the input."
+
+
+def decode_input(data):
+    """Turn the input bytes into text, and say whether any bytes were bad.
+
+    Bytes that aren't valid UTF-8 become U+FFFD. Returns (text, replaced).
+
+    Example: b"caf\\xe9" -> ("caf\\ufffd", True).
+    """
+    try:
+        return data.decode("utf-8"), False
+    except UnicodeDecodeError:
+        return data.decode("utf-8", errors="replace"), True
+
+
+def _write_stdout(text):
+    """Print text as UTF-8, whatever encoding the terminal uses."""
+    out = getattr(sys.stdout, "buffer", None)
+    if out is None:
+        print(text)
+        return
+    out.write((text + "\n").encode("utf-8"))
+    out.flush()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("diff_path", nargs="?", default=None, help="path to a diff file; omit to read from stdin")
@@ -2379,17 +2690,32 @@ def main(argv=None):
     parser.add_argument("--task", default=None, help="one-line description of the task this diff is for")
     args = parser.parse_args(argv)
 
-    diff_text = Path(args.diff_path).read_text() if args.diff_path else sys.stdin.read()
+    try:
+        data = Path(args.diff_path).read_bytes() if args.diff_path else getattr(sys.stdin, "buffer", sys.stdin).read()
+    except OSError as e:
+        print(f"Cannot read {args.diff_path}: {e.strerror or e}", file=sys.stderr)
+        return 1
+    diff_text, replaced = decode_input(data if isinstance(data, bytes) else data.encode("utf-8"))
+    if replaced:
+        print("Warning: some bytes in the input aren't valid UTF-8. They were replaced, and the review goes on.", file=sys.stderr)
+
     rules = load_rules(args.rules)
-    items = triage(diff_text, rules)
+    try:
+        items = triage(diff_text, rules)
+    except DiffError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    if not items:
+        print(NO_DIFF_MESSAGE, file=sys.stderr)
+        return 1
 
     if args.html:
-        Path(args.html).write_text(render_html(items, args.task))
+        Path(args.html).write_text(render_html(items, args.task), encoding="utf-8")
 
     if args.text:
-        print(render_text(items, args.task))
+        _write_stdout(render_text(items, args.task))
     else:
-        print(json.dumps(to_json_obj(items, args.task), indent=2))
+        _write_stdout(json.dumps(to_json_obj(items, args.task), indent=2))
     return 0
 
 

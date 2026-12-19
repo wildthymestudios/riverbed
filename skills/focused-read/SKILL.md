@@ -14,20 +14,38 @@ matters.
 
 ## Steps
 
-1. Get the diff (`git diff`, `git diff --staged`, or whatever diff you were
-   asked to review), and know the task you were given (the issue, the
-   prompt, the ticket) in one line.
-2. Run the diff through focused_read.py, the script in the same folder as
-   this SKILL.md. Run it from the repository you are reviewing, and call
-   the script by its absolute path:
+1. Pick the scope and know the task you were given (the issue, the
+   prompt, the ticket) in one line. Run these from the root of the
+   repository you are reviewing. Use one of these two commands, unless you
+   were given another diff to review, and keep the flags:
+   - Working tree against `HEAD`, including staged changes and new files
+     that are not ignored. `git add -N .` records intent-to-add index
+     entries for the new files so the diff shows them:
+     ```
+     git add -N . && git diff --no-color --src-prefix=a/ --dst-prefix=b/ HEAD
+     ```
+   - Commits on a branch, against the base ref you were given (for
+     example `origin/main`). Use the same base ref in step 2:
+     ```
+     git diff --no-color --src-prefix=a/ --dst-prefix=b/ <base>...HEAD
+     ```
+2. Pipe the command you chose in step 1 into focused_read.py, the script
+   in the same folder as this SKILL.md. Call the script by its absolute
+   path. For the working tree:
    ```
-   git diff | python3 /absolute/path/to/focused_read.py --text --task "<the task you were given, one line>"
+   git add -N . && git diff --no-color --src-prefix=a/ --dst-prefix=b/ HEAD | python3 /absolute/path/to/focused_read.py --text --task "<the task you were given, one line>"
    ```
+   For a branch, pipe `git diff --no-color --src-prefix=a/ --dst-prefix=b/ <base>...HEAD`
+   into the same script command instead.
    Do not change into the skill's folder first. `git diff` would then read
    that folder instead of the change you were asked to review.
    Add `--html out.html` if a shareable report is useful.
    If you don't have a one-line task description, omit `--task`. The
    script then says so instead of guessing one.
+   If the script exits with a nonzero status, show its stderr to the
+   user, then check the repository, the diff command and the review
+   scope. Do not report that there is nothing to review after a failed
+   run, and do not write the report.
 3. Write a `What this change does:` block and place it directly under the
    `Task:` line the script printed, above the `N files, M hunks.` line.
    This is the only part of the report you produce; everything else is the

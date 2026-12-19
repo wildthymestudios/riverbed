@@ -2,25 +2,15 @@
 
 # About riverbed
 
-## Why this exists
+## What riverbed is
 
-Agents write a lot of code now. Someone still has to own it: read it,
-understand it, and decide what's safe to ship. That job doesn't get easier
-just because the code got faster to produce. riverbed is a growing set of
-agent skills built to make that job possible without burning out the human
-doing it.
+riverbed is a set of agent skills for reviewing code that an agent wrote or
+that you didn't write. Each skill does one mechanical step, such as sorting
+a change into what to read and what to skim. The human makes every decision.
+The tools never approve anything.
 
-Shape the riverbed once, and the water finds its way without you steering
-every drop. Each skill sorts, points, or sets something up once, so effort
-moves out of the reviewer's head and into the setup. That's subtraction:
-less for the human to carry, not less for the human to decide. The tools
-never make the call. You still own it.
-
-Some of that setup is a rule you write once and the machine enforces
-forever, like a lint check or a guardrail. That's one mode, not the whole
-idea. Most of what riverbed does is closer to pointing: showing you where
-to look, in what order, so your own judgment goes where it's needed instead
-of everywhere at once.
+Most skills point at where to look and in what order. Others set up a rule
+that you write once and a machine enforces, like a lint check.
 
 ## The three areas
 
@@ -37,7 +27,8 @@ There are two layers.
 The script (`focused_read.py`) does everything it can state as fact from
 the diff alone: counting files and hunks, grouping them into a split
 suggestion when a diff spans several coherent areas, sorting every hunk
-into Stop (read this), Look (probably read this), or Skim (safe to skip)
+into Stop (read this), Look (probably read this), or Skim (low risk by
+these rules)
 and printing that as a read-in-order list, collapsing the same change
 repeated across many files into a single row instead of listing it N
 times, and summarizing what got skimmed and why. Nothing here guesses at
@@ -50,12 +41,12 @@ refers to, and flagging anything that looks outside the stated task. See
 `skills/focused-read/SKILL.md` for the exact steps.
 
 The script never approves anything and never judges code quality. Neither
-does the agent. Both only point at where to look -- the human still
-decides.
+does the agent. Both only point at where to look. The human decides.
 
 ## Status and what's next
 
 Early. One skill so far, with more to come as the articles come out.
-Scoring the agent's half of the report -- did the summary actually catch
-what was outside the task, is it grounded in the real diff -- with
-something like a Braintrust eval is future work; it isn't wired up yet.
+Scoring the agent's half of the report is future work, and it isn't wired
+up yet. That means checking whether the summary caught what was outside the
+task and whether it is grounded in the real diff, with something like a
+Braintrust eval.

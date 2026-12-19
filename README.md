@@ -26,9 +26,9 @@ agents. They cover three areas:
 - **Verification:** is it right, and is it ready?
 - **Orchestration:** am I on top of it all?
 
-Riverbed grows alongside
+Riverbed goes with
 [The Wild Thyme Dispatch](https://wildthymes.substack.com/?utm_source=github&utm_medium=readme&utm_campaign=riverbed)
-series on owning agent output: each essay covers a skill, and Riverbed adds
+series on owning agent output. Each essay covers a skill, and Riverbed adds
 a tool for practising it.
 
 | Area | Tool | Status |

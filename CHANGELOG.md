@@ -9,10 +9,6 @@ All notable changes to Riverbed are listed here. The format follows
 
 ### Changed
 
-- focused-read: SKILL.md now tells the agent to stay in the repository
-  under review and call focused_read.py by its absolute path. It used to
-  offer running the script from the skill's own directory, where `git diff`
-  reads the wrong place.
 - focused-read: clearer labels for authentication matches. The rules
   match credential names in the code (`apiKey`, `accessToken`, cookies,
   auth headers), which cannot tell a user signing in from code calling an
@@ -50,6 +46,12 @@ All notable changes to Riverbed are listed here. The format follows
   - rules.json keeps the `sign_in` section and rule name, so a custom
     rules file passed with `--rules` still loads. Its own labels are used,
     followed by what matched.
+
+### Fixed
+
+- focused-read: SKILL.md says to run focused_read.py by its absolute path
+  from the repository under review. Running it from the skill's folder
+  made `git diff` read the wrong directory.
 
 ## [0.9.0] - 2026-12-14
 

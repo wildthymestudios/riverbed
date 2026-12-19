@@ -920,6 +920,48 @@ def test_fallback_lists_names_started_and_stopped():
     assert item["reason"] == "Changes total; starts using s, i and price; stops using sum."
 
 
+def _hunk_sides(body):
+    hunk = focused_read.parse_diff(_one_hunk("src/price.py", body))[0].hunks[0]
+    return hunk.removed_code, hunk.added_code
+
+
+def test_large_replacement_hunk_scans_each_side_once(monkeypatch):
+    real = focused_read._identifiers
+    calls = []
+
+    def spy(lines):
+        calls.append(list(lines))
+        if len(calls) > 2:
+            raise AssertionError("rescanned")
+        return real(lines)
+
+    monkeypatch.setattr(focused_read, "_identifiers", spy)
+
+    def check(describer, name, removed, added, expected):
+        calls.clear()
+        assert describer(name, removed, added) == expected
+        assert calls == [added, removed]
+
+    # The audit's replacement hunk: 2,500 lines, each with its own name.
+    removed, added = _hunk_sides([f"-v_{k} = 1" for k in range(2500)] + [f"+v_{k} = 2" for k in range(2500)])
+    check(focused_read.describe_identifiers, "price", removed, added, None)
+
+    removed, added = _hunk_sides(
+        [" def price(items):"] + [f"-    return old_{k}" for k in range(2500)] + [f"+    return new_{k} + 1" for k in range(2500)]
+    )
+    check(
+        focused_read.describe_return_changed,
+        "price",
+        removed,
+        added,
+        "price's return value changes; now uses new_0, new_1, new_2, new_3 and 2496 more;"
+        " no longer uses old_0, old_1, old_2, old_3 and 2496 more.",
+    )
+
+    removed, added = _hunk_sides(["-    log(a, b)", "-    log(a, b)", "+    log(a, c, d)", "+    log(a, c, d)"])
+    check(focused_read.describe_identifiers, "price", removed, added, "Changes price; starts using c and d; stops using b.")
+
+
 def test_every_new_function_in_a_hunk_is_named():
     diff = _one_hunk("src/a.ts", [" ", "+function a() {}", "+export function b() {}", "+export const c = () => 1;"])
     assert triage_diff(diff)[0]["reason"] == "New functions a(), b() and c() added."

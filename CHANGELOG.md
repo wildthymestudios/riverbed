@@ -9,6 +9,12 @@ All notable changes to Riverbed are listed here. The format follows
 
 ### Changed
 
+- README: install steps for any agent come first, then how to use it
+  with your agent (Codex included); the Claude Code plugin moved to its
+  own section. The intro no longer names Claude Code.
+- The focused-read comment on pull requests says to have your agent run
+  the focused-read skill, with `/riverbed:focused-read` as the Claude Code
+  command.
 - focused-read: clearer labels for authentication matches. The rules
   match credential names in the code (`apiKey`, `accessToken`, cookies,
   auth headers), which cannot tell a user signing in from code calling an

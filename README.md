@@ -16,11 +16,11 @@
 
 Agent skills for owning the work your agents do.
 
-Agents now produce more than one person can comfortably take in: pull
-requests, plans, findings, and several workstreams running at once.
-Someone still has to understand it, check it, and stay on top of it,
-without burning out. Riverbed is a growing set of skills for Claude Code
-that help with that job, across three areas:
+Coding agents produce more pull requests, plans and findings than one
+person can easily review, often across several workstreams at once.
+Someone still has to understand that work, check it and keep track of it.
+Riverbed is a set of skills for that job, for anyone working with coding
+agents. They cover three areas:
 
 - **Comprehension:** what does it actually do?
 - **Verification:** is it right, and is it ready?
@@ -39,65 +39,62 @@ a tool for practising it.
 
 ## Works with
 
-focused-read's script runs on any diff, written by any agent or by a person.
-It needs only python3. The Claude Code plugin is the easiest install, and it
-adds the agent's part: a short summary of what the change does and anything
-outside the task.
+focused-read's script runs on any diff, whether an agent or a person wrote
+it. It needs only python3. When an agent runs it, the agent also writes a
+short summary of what the change does and lists anything outside the task.
 
 ## Install
 
-### Claude Code plugin
+1. Clone Riverbed:
+   ```
+   git clone https://github.com/wildthymestudios/riverbed
+   ```
+2. In the repository you want to review, pipe the diff into the script.
+   The path assumes Riverbed was cloned inside that repository; change it
+   if you cloned it somewhere else:
+   ```
+   git diff | python3 riverbed/skills/focused-read/focused_read.py --text
+   ```
+3. Optional: add `--task "what the change was for"` to print the task at
+   the top.
 
-Install riverbed as a Claude Code plugin from its own marketplace:
+focused_read.py uses only the standard library, so there is nothing else
+to install.
 
-```
-claude plugin marketplace add wildthymestudios/riverbed
-claude plugin install riverbed@wildthymestudios
-```
+## Use it with your agent
 
-The skill is then available as `/riverbed:focused-read`. Claude will also
-reach for it on its own when you ask it to triage a diff, because the
-skill's description tells it to. It runs focused_read.py on your `git diff`
-and reports what to skim, what to look at, and what to stop on. It never
-approves anything. The call stays yours.
+Give your agent this sentence:
 
-The plugin installs at user level, so it works across all your projects
-with no per-project copying. The only requirement is `python3` on your
-PATH. focused_read.py uses the standard library only, so there's nothing
-else to install.
+> Before you summarise this change, run
+> `riverbed/skills/focused-read/focused_read.py --text` on the diff and
+> follow its reading order.
 
-### Any agent, or none
+Change the path if Riverbed is somewhere else.
 
-```
-git clone https://github.com/wildthymestudios/riverbed
-git diff | python3 riverbed/skills/focused-read/focused_read.py --text
-```
+To install it as a skill for an agent that reads skill folders, such as
+Codex:
 
-Pass `--task "what the change was for"` to print the task at the top.
+1. Copy the whole `skills/focused-read` folder, so focused_read.py stays
+   next to SKILL.md. Codex reads skills from `.agents/skills/` in your
+   repo, or from `~/.agents/skills/` for every project:
+   ```
+   mkdir -p ~/.agents/skills
+   cp -r riverbed/skills/focused-read ~/.agents/skills/
+   ```
+2. Ask the agent to review a change. Codex picks up the skill on its own.
 
-### Other ways to install
+## Claude Code plugin
 
-Inside a Claude Code session:
+1. Add the marketplace and install the plugin. It is then available in
+   every project:
+   ```
+   claude plugin marketplace add wildthymestudios/riverbed
+   claude plugin install riverbed@wildthymestudios
+   ```
+2. In a Claude Code session, run `/riverbed:focused-read`.
 
-```
-/plugin marketplace add wildthymestudios/riverbed
-/plugin install riverbed@wildthymestudios
-```
-
-On a recent Claude Code, one line does both:
-
-```
-claude plugin install riverbed --marketplace wildthymestudios/riverbed
-```
-
-Without the plugin, copy the skill folder into your Claude Code skills
-directory:
-
-```
-mkdir -p ~/.claude/skills
-cp -r skills/focused-read ~/.claude/skills/
-git diff | python3 ~/.claude/skills/focused-read/focused_read.py --text
-```
+To use it without the plugin, copy `skills/focused-read` into
+`~/.claude/skills/`.
 
 ## Skills
 

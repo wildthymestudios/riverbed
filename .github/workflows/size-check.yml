@@ -70,7 +70,7 @@ jobs:
       - name: Look for a linked issue in the body
         id: issue
         run: |
-          # Needs a keyword (close, fix, resolve, ref or see) before the issue number,
+          # A linked issue needs a keyword (close, fix, resolve, ref or see) before its number,
           # or a github.com issue URL. Template comments (which contain an example
           # like "See #12") don't count.
           if printf '%s' "$PR_BODY" | perl -0pe 's/<!--.*?-->//gs' | grep -Eiq '(^|[^[:alnum:]_])(close[sd]?|fix(e[sd])?|resolve[sd]?|refs?|see):?[[:space:]]+([[:alnum:]_.-]+/[[:alnum:]_.-]+)?#[0-9]+([^[:alnum:]_]|$)|https?://github\.com/[^/[:space:]]+/[^/[:space:]]+/issues/[0-9]+([?#][^[:space:]]*)?[.,;:!?)]*([[:space:]]|$)'; then

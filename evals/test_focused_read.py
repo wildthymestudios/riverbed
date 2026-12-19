@@ -1804,7 +1804,9 @@ def test_no_unlabelled_token_shaped_strings_in_repo():
             # In code, the label sits on the line or the line above. (An eval case's
             # change.diff keeps it in expected.json, so the detector reads a bare key.)
             staged = subprocess.run(["git", "show", f":{name}"], cwd=str(REPO_ROOT), stdout=subprocess.PIPE, check=True)
-            lines = staged.stdout.decode("utf-8", errors="replace").splitlines()
+            # Split on "\n" only, as git grep counts lines. splitlines() also splits on
+            # characters such as \x0c and \u0085, and the line numbers would drift.
+            lines = staged.stdout.decode("utf-8", errors="replace").split("\n")
             n = int(line) - 1
             if not any(FAKE_LABEL in l for l in lines[max(n - 1, 0):n + 1]):
                 unlabelled.append(f"{name}:{line}")
@@ -2409,7 +2411,7 @@ def test_a_local_added_inside_a_named_function_is_still_described():
 
 
 def _custom_rules(tmp_path, edit, name="rules.json"):
-    """A copy of the shipped rules, changed by edit(raw_dict), and its path."""
+    """Write a copy of the default rules, changed by edit(), and return the copy's path."""
     raw = json.loads(RULES_PATH.read_text())
     edit(raw)
     path = tmp_path / name

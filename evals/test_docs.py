@@ -76,7 +76,7 @@ def test_prose_has_no_em_or_en_dashes():
 
 
 def test_docs_state_what_the_tools_do_without_flourish():
-    """Flagged narrative lines are gone from the docs and manifests."""
+    """Narrative lines that were rewritten stay out of the docs and manifests."""
     flourish = [
         "finds its way without you steering",
         "That's subtraction",

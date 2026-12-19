@@ -122,12 +122,13 @@ class Hunk:
         return old if self.body[index][0] == "-" else new
 
     def changed_lines(self):
-        """The span of the lines this hunk really changes, not the context
-        around them: ("new", first, last) over the added lines, by new-file
-        number; when it only removes lines, ("old", first, last) over the
-        removed lines, by old-file number; None when it changes neither.
+        """Return the first and last line this hunk changes, leaving out git's context lines.
 
-        Example: in "@@ -10,5 +10,5 @@", edits to lines 13 and 17 -> ("new", 13, 17).
+        If the hunk adds lines, returns ("new", first, last), counted in the new file.
+        If it only removes lines, returns ("old", first, last), counted in the old file.
+        If it changes no lines, returns None.
+
+        Example: "@@ -10,5 +10,5 @@" with edits on lines 13 and 17 -> ("new", 13, 17).
         """
         m = HUNK_HEADER_RE.match(self.header)
         old, new = (int(m.group(1)), int(m.group(3))) if m else (self.start_line, self.start_line)
@@ -633,9 +634,8 @@ def _prose_lines(body):
 def load_rules(path=None):
     """Read rules.json. Its sections each hold a list of named rules.
 
-    Returns {"by_name": every rule by name, "test_path_re": the compiled
-    tests.path pattern, "path_rules": the rules that match
-    a file path, "content_rules": the rules that match changed lines}. Both
+    Returns {"by_name": every rule by name, "test_path_re": the tests.path
+    pattern, compiled, "path_rules": the rules that match a file path, "content_rules": the rules that match changed lines}. Both
     lists follow the file's precedence list.
     """
     if path is None:
@@ -651,7 +651,7 @@ def load_rules(path=None):
     ordered = [by_name[name] for name in raw["precedence"]]
     return {
         "by_name": by_name,
-        # The tests rule's path, compiled once: the test-file pattern of these rules.
+        # Compiled once here. Every check for a test file uses this pattern.
         "test_path_re": re.compile(by_name["tests"]["path"]),
         "sections": sections,
         "path_rules": [r for r in ordered if "path" in r],
@@ -825,9 +825,10 @@ CODE_FILE_RE = re.compile(r"\.(py|js|jsx|mjs|cjs|ts|tsx|go|rb|java|kt|cs|php|rs|
 
 
 def _is_test_path(path, rules):
-    """True when the path matches tests.path in these rules (by default: in a
-    tests/, test/, __tests__/ or spec/ directory, or named test_x, x_test,
-    x.test, x.spec, xTest or xSpec). The pattern is compiled once, in load_rules.
+    """True when path is a test file, by the tests.path pattern in rules.
+
+    With the default rules, a test file is in a tests/, test/, __tests__/ or
+    spec/ folder, or is named like test_x, x_test, x.test, x.spec, xTest or xSpec.
     """
     return bool(rules["test_path_re"].search(path))
 
@@ -1078,7 +1079,8 @@ def _is_fake_value(value, cfg):
     return False
 
 
-# The test-value outcome of an older rules file whose secret_value has no "outcomes".
+# The pile and reason for a test credential when the rules file has no
+# test_secret_value outcome. Rules files made before that outcome existed don't have one.
 DEFAULT_TEST_SECRET = ("look", "Test credential values.")
 
 
@@ -1640,7 +1642,7 @@ def describe_added_locals(name, removed, added):
         if not m:
             return None
         if name in IDENT_RE.findall(m.group(1)):
-            # The enclosing name is the added line itself ("x adds x"): say nothing.
+            # The added name is also the enclosing name, which would read "x adds x". Skip it.
             return None
         call = CALL_RE.match(m.group(2))
         parts.append(f"{m.group(1)}, from {call.group(1)}()" if call else m.group(1))
@@ -1651,7 +1653,7 @@ def describe_identifiers(name, removed, added):
     """Fallback: which names the changed code starts and stops using.
 
     Example: "-  x(a);" "+  x(a, extra);" in alpha -> "Changes alpha; starts using extra."
-    The enclosing name itself is never listed as one it starts or stops using.
+    The enclosing name is left out of both lists.
     """
     starts, stops = _identifier_changes(removed, added)
     starts = [i for i in starts if i != name]
@@ -2272,7 +2274,7 @@ def _file_group_reason(file_items, file_status):
     if phrases:
         reason_text = "; ".join(phrases)
     elif file_pile == "look":
-        # No rule or describer had anything more specific: say why it is in Look.
+        # Nothing more specific to say, so give the general reason the file is in Look.
         reason_text = "data changed" if DATA_FILE_RE.search(path) else "changes code; no rule describes the change"
     else:
         reason_text = None
@@ -2280,9 +2282,11 @@ def _file_group_reason(file_items, file_status):
 
 
 def _lines_clause(file_items):
-    """Where a file's changes are: "lines 10-14", "removed lines 11-12", or
-    for several hunks the new-file starts then the removed-line starts:
-    "lines 8, 30; removed lines 41".
+    """Say where a file's changes are, for its row in the report.
+
+    One hunk gives its range: "lines 10-14", or "removed lines 11-12" when the
+    hunk only removes lines. Several hunks give the line each one starts on:
+    new-file lines first, then removed lines. Example: "lines 8, 30; removed lines 41".
     """
     lined = [i for i in file_items if i["lines"]]
     if not lined:
@@ -2304,8 +2308,10 @@ ROLE_ORDER = ("code", "config", "docs", "tests")
 
 
 def file_role(path, is_test=False):
-    """Where a file sits in the reading order: tests (is_test, as triage
-    decided from the active rules), docs, code or config."""
+    """Return where a file goes in the reading order: code, config, docs or tests.
+
+    is_test comes from triage, which checks the path against the rules in use.
+    """
     if is_test:
         return "tests"
     if _is_example_path(path) or re.search(r"\.(md|rst|txt)$", path):

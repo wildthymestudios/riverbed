@@ -55,6 +55,19 @@ All notable changes to Riverbed are listed here. The format follows
 
 ### Fixed
 
+- focused-read: empty or unreadable input exits 1 with a message on
+  stderr instead of an empty report.
+- focused-read: unsupported diffs (no a/ b/ prefixes, color, combined
+  merge diffs, broken hunks) exit 1 instead of dropping files.
+- focused-read: quoted paths and paths with " b/" keep their own hunks.
+- focused-read: changed lines that start with `--` or `++` are kept.
+- focused-read: mode-only changes and empty files get a Look row.
+- focused-read: invalid UTF-8 is replaced with a warning, not a crash.
+- README and SKILL.md: diff with `git add -N .` and
+  `--no-color --src-prefix=a/ --dst-prefix=b/` so new, staged and
+  committed changes are included.
+- README: clone to `~/riverbed`, run the script with `python3`, and run
+  the manual Claude Code setup from your project.
 - focused-read: SKILL.md says to run focused_read.py by its absolute path
   from the repository under review. Running it from the skill's folder
   made `git diff` read the wrong directory.
@@ -178,11 +191,6 @@ wrote is Skim. rules.json has 16 rules, down from 18, each with a one-line
   such as "sign-in module" and "touches sign-in", and a new Stop file says
   "new file" without listing its functions.
 
-### Removed
-
-- The `.wts/` folder of pipeline review notes. It is now ignored, so those
-  notes stay local.
-
 ## [0.7.1] - 2026-12-13
 
 ### Changed
@@ -200,7 +208,6 @@ wrote is Skim. rules.json has 16 rules, down from 18, each with a one-line
 
 ### Added
 
-- The wildthymestudios marketplace also lists the wts plugin.
 - focused-read: hunks that no rule matched now say what changed, for
   example a swapped identifier, code wrapped in a condition, or a changed
   return value.

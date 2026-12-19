@@ -1,8 +1,11 @@
 """Tests for the deterministic focused-read script against evals/cases/."""
 import importlib.util
 import json
+import os
 import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -767,7 +770,7 @@ def test_skim_category_counts():
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "cleanup")
     assert out.endswith(
-        "SKIM: 4 hunks\n"
+        "SKIM: 3 hunks\n"
         "  imports   1\n"
         "  lockfile  1\n"
         "  docs      1\n"
@@ -1764,3 +1767,473 @@ def test_no_unlabelled_token_shaped_strings_in_repo():
                 unlabelled.append(f"{name}:{line}")
     assert not found, "token-shaped strings that are not known fakes: " + ", ".join(found)
     assert not unlabelled, "known fake tokens without the fake label: " + ", ".join(unlabelled)
+
+
+
+# --- silent failures ---------------------------------------------------------------------
+
+DOC_FLAGS = "--no-color --src-prefix=a/ --dst-prefix=b/"
+SCRIPT_HOME_PATH = "~/riverbed/skills/focused-read/focused_read.py"
+WORKTREE_ROUTE = f"git add -N . && git diff {DOC_FLAGS} HEAD | python3 {SCRIPT_HOME_PATH} --text"
+BRANCH_ROUTE = f"git diff {DOC_FLAGS} origin/main...HEAD | python3 {SCRIPT_HOME_PATH} --text"
+CLONE_COMMAND = "git clone https://github.com/wildthymestudios/riverbed ~/riverbed"
+README_TEXT = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+SKILL_TEXT = (REPO_ROOT / "skills" / "focused-read" / "SKILL.md").read_text(encoding="utf-8")
+CHANGELOG_TEXT = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+
+
+def _git_env(tmp_path):
+    """A process environment with no Git configuration but the fixture's own."""
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(HOME=str(home), XDG_CONFIG_HOME=str(home), GIT_CONFIG_NOSYSTEM="1")
+    return env
+
+
+def _git(repo, *args, config=()):
+    """Run git in a fixture repository, with an isolated home and a fixture-only identity.
+
+    Example: _git(repo, "commit", "-m", "base") -> the command's stdout as text.
+    """
+    cmd = ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false"]
+    for item in config:
+        cmd += ["-c", item]
+    result = subprocess.run(
+        cmd + list(args), cwd=str(repo), env=_git_env(repo.parent), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    return result.stdout.decode("utf-8")
+
+
+def _write(repo, name, text):
+    path = repo / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _new_repo(tmp_path, files):
+    """A repository with one commit holding files ({name: text}), tagged base."""
+    repo = tmp_path / "project"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    for name, text in files.items():
+        _write(repo, name, text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "tag", "base")
+    return repo
+
+
+def _staged_patch(repo, *extra, config=()):
+    return _git(repo, "diff", "--staged", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", *extra, config=config)
+
+
+def _metadata_repo(tmp_path):
+    """A staged change: edits to two awkward paths, a rename, a mode change and an empty new file."""
+    repo = _new_repo(tmp_path, {
+        "caf\u00e9.py": "x = 1\n",
+        "a b/b c.py": "y = 1\n",
+        "old caf\u00e9.py": "z = 1\nz2 = 2\n",
+        "a b/run it.sh": "echo hi\n",
+    })
+    _write(repo, "caf\u00e9.py", "x = 1\ncafe_line = 2\n")
+    _write(repo, "a b/b c.py", "y = 1\nspaced_line = 2\n")
+    _git(repo, "mv", "old caf\u00e9.py", "new caf\u00e9.py")
+    _write(repo, "a b/empty file.py", "")
+    _git(repo, "add", "-A")
+    _git(repo, "update-index", "--chmod=+x", "a b/run it.sh")
+    return repo
+
+
+def _run_script(args, data=b"", cwd=None):
+    return subprocess.run(
+        [sys.executable, str(FOCUSED_READ_PATH)] + list(args), input=data, cwd=str(cwd) if cwd else None,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+
+
+def _shell(command, repo, tmp_path, config_text=None):
+    """Run a documented command through the shell with ~/riverbed pointing at this checkout."""
+    env = _git_env(tmp_path)
+    home = Path(env["HOME"])
+    if not (home / "riverbed").exists():
+        (home / "riverbed").symlink_to(REPO_ROOT, target_is_directory=True)
+    if config_text is not None:
+        (home / ".gitconfig").write_text(config_text, encoding="utf-8")
+    result = subprocess.run(
+        command, shell=True, cwd=str(repo), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    return result.stdout.decode("utf-8")
+
+
+def _plain(text):
+    """Markdown with line breaks and quote markers folded into single spaces."""
+    return re.sub(r"\s*\n\s*(?:>\s*)?", " ", text)
+
+
+def _simple_patch(path="app.py"):
+    return make_file_diff(path, "a = 1", "a = 2")
+
+
+def test_unquote_git_path_decodes_octal_utf8():
+    assert focused_read._unquote_git_path('"a/caf\\303\\251.py"') == "a/caf\u00e9.py"
+    assert focused_read._unquote_git_path('"tab\\there \\"q\\" back\\\\slash"') == 'tab\there "q" back\\slash'
+    assert focused_read._unquote_git_path("plain name.py") == "plain name.py"
+
+
+@needs_git
+def test_quoted_and_spaced_paths_keep_their_hunks(tmp_path):
+    repo = _metadata_repo(tmp_path)
+    files = {f.path: f for f in focused_read.parse_diff(_staged_patch(repo))}
+    assert set(files) == {
+        "caf\u00e9.py", "a b/b c.py", "new caf\u00e9.py", "a b/run it.sh", "a b/empty file.py",
+    }
+    assert [h.added for h in files["caf\u00e9.py"].hunks] == [["cafe_line = 2"]]
+    assert [h.added for h in files["a b/b c.py"].hunks] == [["spaced_line = 2"]]
+    # Sections without ---/+++ lines keep their own paths.
+    renamed = files["new caf\u00e9.py"]
+    assert (renamed.status, renamed.old_path, renamed.hunks) == ("renamed", "old caf\u00e9.py", [])
+    assert files["a b/run it.sh"].hunks == [] and files["a b/empty file.py"].status == "added"
+    items = {i["file"]: i for i in triage_diff(_staged_patch(repo))}
+    assert items["caf\u00e9.py"]["lines"] == "1-2" and items["a b/b c.py"]["lines"] == "1-2"
+
+
+def test_pure_rename_of_a_quoted_path_is_unquoted():
+    patch = (
+        'diff --git "a/caf\\303\\251.py" "b/caf\\303\\2512.py"\n'
+        "similarity index 100%\n"
+        'rename from "caf\\303\\251.py"\n'
+        'rename to "caf\\303\\2512.py"\n'
+    )
+    (f,) = focused_read.parse_diff(patch)
+    assert (f.old_path, f.new_path, f.status) == ("caf\u00e9.py", "caf\u00e92.py", "renamed")
+
+
+def test_markers_inside_a_hunk_are_body_lines():
+    patch = (
+        "diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ b/q.sql\n@@ -1,4 +1,4 @@\n"
+        " keep\n--- keep: users must have email\n----\n+++j;\n"
+    )
+    (f,) = focused_read.parse_diff(patch)
+    (h,) = f.hunks
+    assert h.removed == ["-- keep: users must have email", "---"]
+    assert h.added == ["++j;"]
+    assert h.body[0] == (" ", "keep")
+
+
+def test_no_newline_marker_is_not_a_hunk_line_and_does_not_end_the_hunk():
+    patch = (
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n"
+        " one\n-two\n\\ No newline at end of file\n+three\n\\ No newline at end of file\n"
+    )
+    (f,) = focused_read.parse_diff(patch)
+    (h,) = f.hunks
+    assert h.body == [(" ", "one"), ("-", "two"), ("+", "three")]
+
+
+def test_text_before_the_first_section_is_ignored():
+    patch = (
+        "commit 1234567\nAuthor: A <a@example.invalid>\n\n    Fix a\n    --- a/not-a-file\n\n"
+        "---\n 1 file changed, 1 insertion(+)\n\n" + _simple_patch()
+    )
+    (f,) = focused_read.parse_diff(patch)
+    assert f.path == "app.py" and len(f.hunks) == 1
+
+
+@pytest.mark.parametrize("marker", ["diff --cc", "diff --combined"])
+def test_combined_diff_is_rejected_even_with_an_ordinary_section(marker):
+    combined = f"{marker} app.py\nindex 1,2..3\n--- a/app.py\n+++ b/app.py\n@@@ -1,2 -1,2 +1,3 @@@\n"
+    for patch in (combined, _simple_patch() + combined, combined + _simple_patch()):
+        with pytest.raises(focused_read.DiffError) as err:
+            focused_read.parse_diff(patch)
+        assert "combined" in str(err.value).lower() and "one parent" in str(err.value) and "HEAD" in str(err.value)
+
+
+@needs_git
+@pytest.mark.parametrize("config", [["diff.noprefix=true"], ["diff.mnemonicPrefix=true"], ["color.ui=always"]])
+def test_unsupported_prefixes_and_color_are_rejected(tmp_path, config):
+    repo = _new_repo(tmp_path, {"app.py": "a = 1\n", "other.py": "b = 1\n"})
+    _write(repo, "app.py", "a = 2\n")
+    _git(repo, "add", "-A")
+    real = _git(repo, "diff", "--staged", config=config)
+    with pytest.raises(focused_read.DiffError) as err:
+        focused_read.parse_diff(real)
+    assert "--src-prefix=a/" in str(err.value)
+    # A valid section next to an unsupported one is not a partial sort.
+    with pytest.raises(focused_read.DiffError):
+        focused_read.parse_diff(_simple_patch("other.py") + real)
+
+
+def test_a_path_line_without_the_expected_prefix_is_rejected():
+    patch = "diff --git a/app.py b/app.py\n--- app.py\n+++ app.py\n@@ -1 +1 @@\n-a\n+b\n"
+    with pytest.raises(focused_read.DiffError) as err:
+        focused_read.parse_diff(patch)
+    assert "--src-prefix=a/" in str(err.value)
+
+
+@pytest.mark.parametrize("header", ["@@ weird @@", "@@@ -1,2 -1,2 +1,3 @@@", "@@ -1 +1"])
+def test_unrecognized_hunk_header_is_rejected_not_reported_as_empty(header):
+    good = _simple_patch("good.py")
+    bad = f"diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n{header}\n-a\n+b\n"
+    for patch in (bad, good + bad):
+        with pytest.raises(focused_read.DiffError) as err:
+            focused_read.parse_diff(patch)
+        assert header in str(err.value)
+
+
+def _mode_patch():
+    return "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n"
+
+
+def test_mode_only_change_is_a_look_row():
+    (item,) = triage_diff(_mode_patch())
+    assert (item["pile"], item["rule"], item["lines"]) == ("look", "mode_change", None)
+    assert "100644" in item["reason"] and "100755" in item["reason"]
+    assert "run.sh" in focused_read.render_text([item])
+
+
+def test_empty_new_file_is_a_look_row():
+    (item,) = triage_diff("diff --git a/empty.txt b/empty.txt\nnew file mode 100644\nindex 0000000..e69de29\n")
+    assert (item["pile"], item["rule"], item["lines"], item["reason"]) == ("look", "empty_file", None, "New empty file.")
+
+
+def test_empty_deleted_file_is_a_look_row():
+    (item,) = triage_diff("diff --git a/empty.txt b/empty.txt\ndeleted file mode 100644\nindex e69de29..0000000\n")
+    assert (item["pile"], item["rule"], item["lines"], item["reason"]) == ("look", "empty_file", None, "Empty file deleted.")
+
+
+def test_unexplained_section_without_hunks_is_still_a_row():
+    (item,) = triage_diff("diff --git a/x.txt b/y.txt\nsimilarity index 100%\ncopy from x.txt\ncopy to y.txt\n")
+    assert (item["file"], item["pile"], item["rule"]) == ("y.txt", "look", "no_hunks")
+
+
+@needs_git
+def test_reports_count_files_and_actual_hunks(tmp_path):
+    repo = _metadata_repo(tmp_path)
+    patch = _staged_patch(repo) + "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\nindex e69de29..0000000\n"
+    items = triage_diff(patch)
+    # 6 files (one an empty deletion); the two text edits are the only hunks.
+    assert len(items) == 6 and sum(1 for i in items if i["_hunk"] is not None) == 2
+    header = "6 files, 2 hunks."
+    assert header in focused_read.render_text(items)
+    assert header in focused_read.render_html(items)
+    obj = focused_read.to_json_obj(items)
+    assert len({i["file"] for i in obj["items"]}) == 6 and sum(1 for i in obj["items"] if i["lines"]) == 2
+    rows = {r["location"]: r for r in obj["read_order"]}
+    assert "100755" in rows["a b/run it.sh"]["reason"] and "empty file" in rows["a b/empty file.py"]["reason"].lower()
+    # A file with no hunks adds a file, not a hunk.
+    assert "1 file, 0 hunks." in focused_read.render_text(triage_diff(_mode_patch()))
+
+
+@pytest.mark.parametrize("extra", [[], ["--text"], ["--text", "--html", "out.html"]])
+@pytest.mark.parametrize("name,data,expected", [
+    ("empty", b"", "No diff found in the input."),
+    ("not a diff", b"hello\n", "No diff found in the input."),
+    ("no git header", b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n", "No diff found in the input."),
+    ("noprefix", b"diff --git app.py app.py\n--- app.py\n+++ app.py\n@@ -1 +1 @@\n-a\n+b\n", "--src-prefix=a/"),
+    ("combined", b"diff --cc app.py\n@@@ -1 -1 +1 @@@\n", "one parent"),
+    ("bad hunk", b"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ nope @@\n-a\n+b\n", "@@ nope @@"),
+    ("truncated hunk", b"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-a\n+b\n"
+     b"diff --git a/c b/c\n--- a/c\n+++ b/c\n@@ -1 +1 @@\n", "no added or removed lines"),
+])
+def test_empty_unrecognized_and_rejected_input_fail_visibly(tmp_path, extra, name, data, expected):
+    diff_file = tmp_path / "in.diff"
+    diff_file.write_bytes(data)
+    for args, stdin in (([], data), ([str(diff_file)], b"")):
+        result = _run_script(args + extra, stdin, cwd=tmp_path)
+        assert result.returncode == 1, name
+        assert result.stdout == b"", name
+        assert expected in result.stderr.decode("utf-8"), name
+        assert not (tmp_path / "out.html").exists(), name
+        assert b"Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("extra", [[], ["--text", "--html", "out.html"]])
+def test_unreadable_input_file_fails_visibly(tmp_path, extra):
+    for target in (tmp_path / "missing.diff", tmp_path):
+        result = _run_script([str(target)] + extra, cwd=tmp_path)
+        assert result.returncode == 1 and result.stdout == b""
+        assert str(target) in result.stderr.decode("utf-8") and b"Traceback" not in result.stderr
+        assert not (tmp_path / "out.html").exists()
+
+
+def test_invalid_utf8_byte_keeps_the_review(tmp_path):
+    patch = (
+        b'diff --git a/c.py b/c.py\n--- a/c.py\n+++ b/c.py\n@@ -1 +1 @@\n-name = "x"\n+name = "caf\xe9"\n'
+        + _simple_patch().encode("utf-8")
+    )
+    diff_file = tmp_path / "in.diff"
+    diff_file.write_bytes(patch)
+    for args, stdin in (([], patch), ([str(diff_file)], b"")):
+        as_json = _run_script(args, stdin, cwd=tmp_path)
+        assert as_json.returncode == 0, as_json.stderr
+        assert "UTF-8" in as_json.stderr.decode("utf-8")
+        assert {i["file"] for i in json.loads(as_json.stdout.decode("utf-8"))["items"]} == {"c.py", "app.py"}
+        as_text = _run_script(args + ["--text", "--html", "out.html"], stdin, cwd=tmp_path)
+        assert as_text.returncode == 0
+        text = as_text.stdout.decode("utf-8")
+        report = (tmp_path / "out.html").read_bytes().decode("utf-8")
+        assert "c.py" in text and "app.py" in text and "c.py" in report and "app.py" in report
+        (tmp_path / "out.html").unlink()
+    clean = _run_script(["--text"], _simple_patch().encode("utf-8"))
+    assert clean.returncode == 0 and clean.stderr == b""
+
+
+def test_docs_say_to_surface_a_failed_run():
+    skill = _plain(SKILL_TEXT)
+    assert "stderr" in skill and "nothing to review" in skill and "review scope" in skill
+
+
+def test_usage_example_matches_the_documented_command():
+    doc = focused_read.__doc__
+    assert DOC_FLAGS in doc and "python3" in doc and "git add -N ." in doc
+
+
+@needs_git
+def test_documented_worktree_route_reviews_staged_and_new_files(tmp_path):
+    assert WORKTREE_ROUTE in README_TEXT
+    assert f"git add -N . && git diff {DOC_FLAGS} HEAD" in SKILL_TEXT
+    assert "intent-to-add" in _plain(README_TEXT)
+    repo = _new_repo(tmp_path, {"staged.py": "a = 1\n", "plain.py": "p = 1\n", ".gitignore": "skip.log\n"})
+    _write(repo, "staged.py", "a = 2\n")
+    _git(repo, "add", "staged.py")
+    _write(repo, "brand_new.py", "def made():\n    return 1\n")
+    _write(repo, "skip.log", "ignored\n")
+    out = _shell(WORKTREE_ROUTE, repo, tmp_path)
+    assert "staged.py" in out and "brand_new.py" in out and "skip.log" not in out and "plain.py" not in out
+    assert "2 files, 2 hunks." in out
+
+
+@needs_git
+def test_documented_branch_route_reviews_committed_changes(tmp_path):
+    assert BRANCH_ROUTE in README_TEXT and "origin/main" in README_TEXT
+    assert f"git diff {DOC_FLAGS} <base>...HEAD" in SKILL_TEXT
+    repo = _new_repo(tmp_path, {"a.py": "a = 1\n"})
+    _git(repo, "switch", "-q", "-c", "feature")
+    _write(repo, "a.py", "a = 2\n")
+    _write(repo, "b.py", "def made():\n    return 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "change")
+    out = _shell(BRANCH_ROUTE.replace("origin/main", "base"), repo, tmp_path)
+    assert "a.py" in out and "b.py" in out and "2 files, 2 hunks." in out
+
+
+@needs_git
+def test_documented_flags_survive_common_git_settings(tmp_path):
+    for text in (README_TEXT, SKILL_TEXT, focused_read.__doc__):
+        assert text.count(DOC_FLAGS) >= 1 and "git diff | " not in text and "git diff --staged |" not in text
+    repo = _new_repo(tmp_path, {"staged.py": "a = 1\n", "dir/other.py": "o = 1\n"})
+    _write(repo, "staged.py", "a = 2\n")
+    _git(repo, "add", "staged.py")
+    _write(repo, "dir/new file.py", "def made():\n    return 1\n")
+    route = WORKTREE_ROUTE.replace(" --text", "")
+
+    def reviewed(config_text):
+        obj = json.loads(_shell(route, repo, tmp_path, config_text))
+        return [(i["file"], i["lines"]) for i in obj["items"]]
+
+    plain = reviewed("")
+    assert sorted(f for f, _ in plain) == ["dir/new file.py", "staged.py"]
+    for config_text in ("[diff]\n\tnoprefix = true\n", "[diff]\n\tmnemonicPrefix = true\n", "[color]\n\tui = always\n"):
+        assert reviewed(config_text) == plain, config_text
+
+
+def _agent_sentence():
+    m = re.search(r"Give your agent this sentence:\n\n((?:>.*\n)+)", README_TEXT)
+    assert m, "the README has no agent sentence"
+    return _plain(m.group(1)).lstrip("> ").strip()
+
+
+def test_agent_sentence_runs_the_script_with_python3():
+    readme = _plain(README_TEXT)
+    for m in re.finditer(r"\S*focused-read/focused_read\.py", readme):
+        assert readme[:m.start()].endswith("python3 "), readme[max(m.start() - 40, 0):m.end()]
+    sentence = _agent_sentence()
+    commands = re.findall(r"`([^`]+)`", sentence)
+    assert WORKTREE_ROUTE in commands and "project root" in sentence
+
+
+@needs_git
+def test_agent_sentence_command_reports_the_project_under_review(tmp_path):
+    command = re.findall(r"`([^`]+)`", _agent_sentence())[0]
+    repo = _new_repo(tmp_path, {"app.py": "a = 1\n"})
+    _write(repo, "app.py", "a = 2\n")
+    assert "app.py" in _shell(command, repo, tmp_path)
+
+
+def test_readme_installs_outside_the_project():
+    readme = _plain(README_TEXT)
+    assert CLONE_COMMAND in readme
+    assert not re.search(r"(?<!~/)riverbed/skills", readme)
+    assert "cloned inside" not in readme
+
+
+@needs_git
+def test_manual_claude_code_route_runs_from_the_project(tmp_path):
+    steps = ["mkdir -p ~/.claude/skills", "cp -r ~/riverbed/skills/focused-read ~/.claude/skills/"]
+    route = WORKTREE_ROUTE.replace(SCRIPT_HOME_PATH, "~/.claude/skills/focused-read/focused_read.py")
+    codex = ["mkdir -p ~/.agents/skills", "cp -r ~/riverbed/skills/focused-read ~/.agents/skills/"]
+    for command in steps + codex + [route]:
+        assert command in README_TEXT, command
+    repo = _new_repo(tmp_path, {"app.py": "a = 1\n"})
+    _write(repo, "app.py", "a = 2\n")
+    _shell(" && ".join(steps), repo, tmp_path)
+    assert "app.py" in _shell(route, repo, tmp_path)
+    _shell(" && ".join(codex), repo, tmp_path)
+    assert (tmp_path / "home" / ".agents" / "skills" / "focused-read" / "SKILL.md").exists()
+    assert (tmp_path / "home" / ".claude" / "skills" / "focused-read" / "focused_read.py").exists()
+    assert not (repo / "riverbed").exists()
+
+
+def test_changelog_drops_the_two_obsolete_references():
+    assert not re.search(r"marketplace also lists", CHANGELOG_TEXT)
+    assert not re.search(r"pipeline review notes", CHANGELOG_TEXT)
+    assert not re.search(r"so those\s+notes stay local", CHANGELOG_TEXT)
+    removed_after_0_8_0 = CHANGELOG_TEXT.split("## [0.8.0]")[1].split("## [0.7.1]")[0]
+    assert "### Removed" not in removed_after_0_8_0
+
+
+def test_unicode_line_separators_stay_in_a_changed_line():
+    patch = "diff --git a/n.txt b/n.txt\n--- a/n.txt\n+++ b/n.txt\n@@ -1 +1 @@\n-old\n+alpha omega\x0cend\u0085x\n"
+    (f,) = focused_read.parse_diff(patch)
+    assert f.hunks[0].added == ["alpha omega\x0cend\u0085x"]
+
+
+def test_a_crlf_patch_file_is_read_line_by_line():
+    patch = "diff --git a/n.txt b/n.txt\r\n--- a/n.txt\r\n+++ b/n.txt\r\n@@ -1 +1 @@\r\n-old\r\n+new\r\n"
+    (f,) = focused_read.parse_diff(patch)
+    assert (f.path, f.hunks[0].removed, f.hunks[0].added) == ("n.txt", ["old"], ["new"])
+
+
+def test_a_copy_section_takes_its_paths_from_copy_from_and_to():
+    patch = (
+        "diff --git a/a b/x.py b/foo.py\nsimilarity index 100%\n"
+        "copy from a b/x.py\ncopy to foo.py\n"
+    )
+    (f,) = focused_read.parse_diff(patch)
+    assert (f.old_path, f.new_path, f.status) == ("a b/x.py", "foo.py", "copied")
+    (item,) = triage_diff(patch)
+    assert item["file"] == "foo.py"
+
+
+@pytest.mark.parametrize("tail", ["", "--- a/app.py\n+++ b/app.py\n"])
+def test_a_text_section_with_no_hunk_is_rejected(tail):
+    patch = "diff --git a/app.py b/app.py\nindex 1111111..2222222 100644\n" + tail
+    for text in (patch, _simple_patch("good.py") + patch):
+        with pytest.raises(focused_read.DiffError) as err:
+            focused_read.parse_diff(text)
+        assert "app.py" in str(err.value)
+
+
+def test_metadata_only_skim_is_not_counted_as_a_hunk():
+    patch = "diff --git a/old.py b/new.py\nsimilarity index 100%\nrename from old.py\nrename to new.py\n"
+    items = triage_diff(patch)
+    text = focused_read.render_text(items)
+    assert "1 file, 0 hunks." in text
+    assert text.splitlines()[-2:] == ["SKIM: 0 hunks", "  renames  1"]
+    page = focused_read.render_html(items)
+    assert "1 file, 0 hunks." in page and "SKIM: 0 hunks" in page and "renames 1" in page

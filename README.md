@@ -45,18 +45,32 @@ short summary of what the change does and lists anything outside the task.
 
 ## Install
 
-1. Clone Riverbed:
+1. Clone Riverbed into your home folder, outside the project you want to
+   review:
    ```
-   git clone https://github.com/wildthymestudios/riverbed
+   git clone https://github.com/wildthymestudios/riverbed ~/riverbed
    ```
-2. In the repository you want to review, pipe the diff into the script.
-   The path assumes Riverbed was cloned inside that repository; change it
-   if you cloned it somewhere else:
+2. In the root of the project you want to review, pipe the diff into the
+   script. To review everything you have changed since `HEAD`, including
+   staged changes and new files:
    ```
-   git diff | python3 riverbed/skills/focused-read/focused_read.py --text
+   git add -N . && git diff --no-color --src-prefix=a/ --dst-prefix=b/ HEAD | python3 ~/riverbed/skills/focused-read/focused_read.py --text
    ```
-3. Optional: add `--task "what the change was for"` to print the task at
+   `git add -N .` records an intent-to-add entry in the index for each new
+   file that is not ignored, so the diff can show it. It does not stage
+   the file's contents.
+3. To review the commits on a branch instead, diff against the base ref
+   the branch started from. Replace `origin/main` with your base ref:
+   ```
+   git diff --no-color --src-prefix=a/ --dst-prefix=b/ origin/main...HEAD | python3 ~/riverbed/skills/focused-read/focused_read.py --text
+   ```
+4. Optional: add `--task "what the change was for"` to print the task at
    the top.
+
+The flags give the script the patch format it reads, also when
+`diff.noprefix`, `diff.mnemonicPrefix` or `color.ui=always` is set. If
+it gets another format, or no diff at all, it prints the reason on
+stderr and exits with status 1.
 
 focused_read.py uses only the standard library, so there is nothing else
 to install.
@@ -65,9 +79,8 @@ to install.
 
 Give your agent this sentence:
 
-> Before you summarise this change, run
-> `riverbed/skills/focused-read/focused_read.py --text` on the diff and
-> follow its reading order.
+> Before you summarise this change, run `git add -N . && git diff --no-color --src-prefix=a/ --dst-prefix=b/ HEAD | python3 ~/riverbed/skills/focused-read/focused_read.py --text`
+> from the project root and follow its reading order.
 
 Change the path if Riverbed is somewhere else.
 
@@ -79,7 +92,7 @@ Codex:
    repo, or from `~/.agents/skills/` for every project:
    ```
    mkdir -p ~/.agents/skills
-   cp -r riverbed/skills/focused-read ~/.agents/skills/
+   cp -r ~/riverbed/skills/focused-read ~/.agents/skills/
    ```
 2. Ask the agent to review a change. Codex picks up the skill on its own.
 
@@ -93,8 +106,18 @@ Codex:
    ```
 2. In a Claude Code session, run `/riverbed:focused-read`.
 
-To use it without the plugin, copy `skills/focused-read` into
-`~/.claude/skills/`.
+To use it without the plugin:
+
+1. Clone Riverbed to `~/riverbed` as in Install, then copy the whole skill
+   folder:
+   ```
+   mkdir -p ~/.claude/skills
+   cp -r ~/riverbed/skills/focused-read ~/.claude/skills/
+   ```
+2. In the root of your project, run the installed script:
+   ```
+   git add -N . && git diff --no-color --src-prefix=a/ --dst-prefix=b/ HEAD | python3 ~/.claude/skills/focused-read/focused_read.py --text
+   ```
 
 ## Skills
 

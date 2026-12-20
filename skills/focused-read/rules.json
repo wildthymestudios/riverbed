@@ -49,7 +49,7 @@
         "outcomes": {
           "test_secret_value": ["look", "Test credential values."]
         },
-        "_comment": "A named value is a credential only when it is a quoted string literal, or unquoted in a config/data file. Known key prefixes count anywhere. Values with a fake marker, or far shorter than a real key of their prefix, go to Look. In a test file only a real key with a known prefix, or a long random-looking value, counts; words and fakes there are nothing."
+        "_comment": "A named value is a credential only when it is a quoted string literal, or unquoted in a config/data file. Known key prefixes count anywhere. Values with a fake marker, or far shorter than a real key of their prefix, go to Look. In a test file only a key with a known prefix that also looks random (no run of four of one character, no four counting up or down, not a short repeated pattern, no fake marker), or a long random-looking value, counts; words and fakes there are nothing. Test data is read the same way, for key shapes only."
       }
     ]
   },

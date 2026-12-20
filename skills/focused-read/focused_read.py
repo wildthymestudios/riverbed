@@ -1376,18 +1376,48 @@ def _is_fake_value(value, cfg):
 WORDY_VALUE_RE = re.compile(r"^[A-Za-z]+(?:[-_. :/]+(?:[A-Za-z]+|[A-Za-z]{0,2}\d+))*[-_.]?$")
 
 
+# Four of one character in a row: "xxxx", "0000".
+REPEATED_RUN_RE = re.compile(r"(.)\1{3}")
+
+
+def _has_sequence(value, length=4):
+    """True when value holds length letters or digits in a row that count
+    up or down by one: "0123", "abcd", "DCBA", "9876"."""
+    low = value.lower()
+    for i in range(len(low) - length + 1):
+        part = low[i:i + length]
+        if not (part.isdigit() or part.isalpha()):
+            continue
+        steps = {ord(b) - ord(a) for a, b in zip(part, part[1:])}
+        if steps in ({1}, {-1}):
+            return True
+    return False
+
+
 def _looks_random(value):
     """A value shaped like a real secret: at least 16 characters with no
     spaces, mixing letters with digits or symbols, with no run of a
-    character class that reads as a word list. Used in test files, where
-    most values are made up.
+    character class that reads as a word list, at least one distinct
+    character in three, no four of one character in a row and no four
+    counting up or down ("0123", "abcd"). Used in test files and test data,
+    where most values are made up, and made up to look made up.
 
-    Example: "9f8a7c6b5d4e3f2a1b0c" is random; "old-refresh" and "fake-token" are not.
+    Example: "9f8a7c6b5d4e3f2a1b0c" is random; "old-refresh", "fake-token",
+    and a GitHub token made of x's or of "Ab1" over and over are not.
     """
     if len(value) < 16 or " " in value or WORDY_VALUE_RE.match(value):
         return False
+    if REPEATED_RUN_RE.search(value) or _has_sequence(value):
+        return False
     classes = sum(bool(re.search(p, value)) for p in (r"[a-z]", r"[A-Z]", r"\d", r"[^A-Za-z\d]"))
     return classes >= 2 and len(set(value)) >= len(value) // 3
+
+
+def _key_body(key, prefix):
+    """The part of a key after its known prefix, which is all a real key
+    draws at random. Example: "AKIA" and 16 more characters -> those 16."""
+    m = re.match(r"[A-Za-z]+[_-](?:[A-Za-z]+[_-])?|AKIA", key)
+    return key[m.end():] if m and len(key) - m.end() >= 16 else key
 
 
 # The pile and reason for a test credential when the rules file has no
@@ -1404,9 +1434,13 @@ def detect_secret(hunk, path, rules):
     count anywhere, quoted or not. Judged by the value alone: a value holding
     a fake marker (test, example, ...) or far shorter than a real key of its
     prefix is a test value. In a test file most values are made up, so only
-    a real key with a known prefix, or a long random-looking value (see
-    _looks_random), counts; words and fakes ("old-access", "fake-token")
-    are nothing there. Unlike every other rule, this reads the raw added
+    a key with a known prefix that also looks random, or a long
+    random-looking named value (see _looks_random), counts; words, fakes
+    ("old-access", "fake-token") and low-entropy keys (a GitHub token of x's)
+    are nothing there. Test data (see _is_test_data_path) is read the same
+    way, but only for key shapes: a named value in a fixture is test input.
+    A private key header has no value to judge, so it counts everywhere.
+    Unlike every other rule, this reads the raw added
     lines, comments and docstrings included: a key in a comment is leaked all
     the same. In a docs file a test value is nothing, since docs quote
     made-up keys as examples; a real-looking key there still Stops.
@@ -1415,10 +1449,11 @@ def detect_secret(hunk, path, rules):
     password = settings.DB_PASSWORD is nothing; "sk-ant-x" is a test value.
     """
     cfg = rule(rules, "secret_value")
-    in_test = _is_test_path(path, rules)
+    test_data = _is_test_data_path(path, rules)
+    in_test = test_data or _is_test_path(path, rules)
     is_config = bool(re.search(cfg["config_file_pattern"], path))
-    named = [re.compile(cfg["name_pattern"] + SECRET_QUOTED_VALUE)]
-    if is_config:
+    named = [] if test_data else [re.compile(cfg["name_pattern"] + SECRET_QUOTED_VALUE)]
+    if is_config and not test_data:
         named.append(re.compile(cfg["name_pattern"] + SECRET_UNQUOTED_VALUE))
     # Each found value is recorded by its prefix label, or "" when it has no known prefix.
     real, fake = [], []
@@ -1440,6 +1475,8 @@ def detect_secret(hunk, path, rules):
                 if _is_fake_value(m.group(0), cfg):
                     if not in_test:
                         fake.append(prefix["label"])
+                elif in_test and prefix["real_min_length"] and not _looks_random(_key_body(m.group(0), prefix)):
+                    continue  # A made-up key, made up to look made up.
                 else:
                     real.append(prefix["label"])
     if real:
@@ -2412,13 +2449,15 @@ def classify_hunk(file_diff, hunk, rules):
     """
     signals = []
     path = file_diff.path
-    # Test data is input for the tests: what its lines say is not a change to the code.
+    # Test data is input for the tests: what its lines say is not a change to
+    # the code, apart from a key that looks real.
     test_data = _is_test_data_path(path, rules)
     drop = None if test_data else detect_drop_column(hunk, path, rules)
     if drop:
         signals.append(drop)
     # Before the content rules, so a test-value Look outranks a content-word Look.
-    for s in () if test_data else (
+    # In test data only a random-looking key counts (see detect_secret).
+    for s in (detect_secret(hunk, path, rules),) if test_data else (
         detect_secret(hunk, path, rules),
         detect_sign_in(hunk, path, rules),
         detect_boundary(hunk, path, rules),
@@ -2444,13 +2483,8 @@ def classify_hunk(file_diff, hunk, rules):
     if new_fn:
         signals.append(new_fn)
     path_signal = classify_file_path(path, rules) or detect_generated_marker(file_diff, rules)
-    if path_signal and path_signal.rule == "test_data":
-        # A new file is a new test case; an edit names its format when it has one.
-        data_reason = data_change_reason(path)
-        if file_diff.status == "added":
-            path_signal = outcome(rules, "test_data", "new_test_data")
-        elif data_reason:
-            path_signal = Signal(path_signal.pile, data_reason[0].upper() + data_reason[1:] + ".", "test_data")
+    if path_signal and path_signal.rule == "test_data" and file_diff.status == "added":
+        path_signal = outcome(rules, "test_data", "new_test_data")
     if path_signal:
         signals.append(path_signal)
     if path_signal and path_signal.rule in GENERATED_RULES:

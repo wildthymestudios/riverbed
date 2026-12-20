@@ -180,15 +180,26 @@ All notable changes to Riverbed are listed here. The format follows
   statement a test `.sql` file runs still counts.
 - focused-read: a hunk that deletes a function whole reads "removes
   has_credential_content" instead of listing it under "changes".
-- focused-read: test data is never flagged for what its lines say. A
-  fixture, expected output or sample diff (`.diff`, `.patch`, `.json`,
-  `.yml`, `.txt`, `.snap` and the like) in a `tests/`, `evals/`,
-  `fixtures/`, `testdata/` or similar folder no longer Stops on a dropped
-  column, a DELETE or a key it quotes, and no longer gets a "Test
-  credential values" Look. A new one reads "new test case"; an edit names
-  its format ("changes JSON values") or reads "test data changed". The
-  new `test_data` rule in rules.json holds the path pattern. A test `.sql`
-  file is not test data: the statements in it run.
+- focused-read: test data is not flagged for what its lines say, apart
+  from a key that looks real. A fixture, expected output or sample diff
+  (`.diff`, `.patch`, `.json`, `.yml`, `.txt`, `.snap` and the like) in a
+  `tests/`, `evals/`, `fixtures/`, `testdata/` or similar folder no longer
+  Stops on a dropped column, a DELETE or a made-up key it quotes, and no
+  longer gets a "Test credential values" Look. A key of a known shape that
+  looks random still Stops there. A new file reads "new test case" and an
+  edit reads "test data changed", whatever its format. The new `test_data`
+  rule in rules.json holds the path pattern. A test `.sql` file is not
+  test data: the statements in it run.
+- focused-read: in a test file or test data, a key of a known shape
+  (`ghp_`, `github_pat_`, `sk-`, `AKIA`, `xoxb-`, ...) Stops only when it
+  also looks random. A run of four of one character, four letters or
+  digits counting up or down (`0123`, `abcd`), a short repeated pattern or
+  a word such as `example`, `fake`, `test`, `dummy` or `placeholder` marks
+  it as made up; only the part after the key's prefix is judged. In
+  product code a key of a known shape still Stops on its shape alone. The
+  fake keys in this repository's tests and eval fixtures repeat a short
+  pattern on purpose, and the tests that need a real-looking key draw one
+  at run time.
 - focused-read: docs no longer get a "Test credential values" Look for a
   made-up key they quote. A real-looking key in docs still Stops.
 - focused-read: a row for the same change in 4 or more files names files

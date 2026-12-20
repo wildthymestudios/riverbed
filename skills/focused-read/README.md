@@ -83,10 +83,13 @@ The rest come from the changed lines:
   that. Test files that use auth helpers are just tests: the rule skips
   them unless a real-looking secret was added.
 - a committed credential, or a dropped column. In a test file most
-  values are made up, so only a known key prefix (`ghp_`, `sk-`, `AKIA`,
-  ...) or a long random-looking value counts; words and obvious fakes
-  such as `"old-access"` or `"fake-token"` do not. SQL in a test file is
-  test input, so only a migration call that drops a column counts there.
+  values are made up, so only a key of a known shape (`ghp_`, `sk-`,
+  `AKIA`, ...) that also looks random, or a long random-looking value,
+  counts. Words and obvious fakes such as `"old-access"` or
+  `"fake-token"` do not, and neither does a key with a run of one
+  character, a sequence such as `0123` or `abcd`, a short repeated
+  pattern, or a word such as `example`. SQL in a test file is test input,
+  so only a migration call that drops a column counts there.
 - an added data-deletion statement: `DELETE FROM`, `TRUNCATE TABLE`, `.destroy_all(`
   or `.objects.all().delete(`. The rule does not read a WHERE clause, so it
   cannot tell a bulk delete from a single row. In a test file a statement
@@ -95,12 +98,14 @@ The rest come from the changed lines:
 - code that decides a security boundary: a request size or rate limit, a
   sandbox or access rule, or how processes and hosts talk to each other.
 
-Test data is never flagged for what its lines say. A fixture, expected
-output or sample diff (`.diff`, `.patch`, `.json`, `.yml`, `.txt`,
-`.snap` and the like) in a `tests/`, `evals/`, `fixtures/` or similar
-folder is a Look that reads "new test case", or names what changed in
-an existing one. Docs quote made-up keys as examples, so a fake key there
-is nothing; a real-looking one still Stops.
+Test data is not flagged for what its lines say, apart from a key that
+looks real. A fixture, expected output or sample diff (`.diff`,
+`.patch`, `.json`, `.yml`, `.txt`, `.snap` and the like) in a `tests/`,
+`evals/`, `fixtures/` or similar folder is a Look that reads "new test
+case", or "test data changed" for an edit. A key of a known shape
+that looks random Stops there, as in a test file; a made-up one does
+not. Docs quote made-up keys as examples, so a fake key there is
+nothing; a real-looking one still Stops.
 
 Lockfiles, generated files, docs (`.md`, `.mdx`, `.rst`, `.adoc`),
 imports, docstring-only edits and pure renames are Skim. A file under

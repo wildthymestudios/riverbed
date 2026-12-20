@@ -6,7 +6,7 @@ index 5555555..6666666 100644
    const url = `https://api.github.com/repos/${repo}/issues`;
 -  const res = await fetch(url);
 +  const res = await fetch(url, {
-+    headers: { Authorization: "Bearer ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7" },
++    headers: { Authorization: "Bearer ghp_Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1" },
 +  });
    if (!res.ok) throw new Error(`GitHub returned ${res.status}`);
    return res.json();

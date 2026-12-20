@@ -1477,7 +1477,7 @@ index 28a0688..e5f76f5 100644
 +def test_custom_credential_reason_keeps_the_known_prefix_detail(tmp_path):
 +    rules_path = _custom_rules(tmp_path, _relabel_credentials)
 +    # This is fake: not a real token, made up for this test.
-+    line = '+x = "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"'
++    line = '+x = "ghp_Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1"'
 +    assert _secret_signals("src/app.py", line, rules_path) == [("look", "Custom secret (ghp_ key).", "secret_value")]
 +
 +

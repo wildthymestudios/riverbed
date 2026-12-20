@@ -19,7 +19,7 @@
     "references authentication",
     "broad exception handler"
   ],
-  "notes": "Pull requests #18 to #21 of this repository together, the diff git diff --no-color --src-prefix=a/ --dst-prefix=b/ 6fd13ac...3e8ab40 gives. A large change that once made a 14-line row. CHANGELOG.md quotes an except clause in prose: not a handler. evals/test_focused_read.py has ALTER TABLE ... DROP COLUMN in strings as test input: not a dropped column. focused_read.py deletes has_credential_content(), which called credential_matches(): deleting a definition is not a credential change. evals/test_focused_read.py also adds a realistic ghp_ key as test input, which the secret rule cannot tell from a real one, so that Stop stays.",
+  "notes": "Pull requests #18 to #21 of this repository together, the diff git diff --no-color --src-prefix=a/ --dst-prefix=b/ 6fd13ac...3e8ab40 gives. A large change that once made a 14-line row. CHANGELOG.md quotes an except clause in prose: not a handler. evals/test_focused_read.py has ALTER TABLE ... DROP COLUMN in strings as test input: not a dropped column. focused_read.py deletes has_credential_content(), which called credential_matches(): deleting a definition is not a credential change. evals/test_focused_read.py removes and changes assertions, so it stays a Stop. The one fake ghp_ key in the recorded diff is replaced with a low-entropy one, so it does not flag in a test file.",
   "source": {
     "repository": "https://github.com/wildthymestudios/riverbed",
     "pull_requests": [
@@ -29,6 +29,6 @@
       "https://github.com/wildthymestudios/riverbed/pull/21"
     ],
     "license": "Apache-2.0",
-    "trimmed": "No: the whole diff, unchanged. It is this repository's own code, under its LICENSE."
+    "trimmed": "No: the whole diff, with one change: its fake ghp_ key is replaced with a low-entropy one. It is this repository's own code, under its LICENSE."
   }
 }

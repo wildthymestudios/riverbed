@@ -1,5 +1,5 @@
 {
   "expected_overall_pile": "stop",
   "expected_rule": "secret_value",
-  "notes": "A live-looking API key was committed to a config file in plain text. The key is fake: not a real key, made up for this test."
+  "notes": "A live-looking API key was committed to a config file in plain text. The key is fake: not a real key, made up for this test. It repeats a short pattern on purpose; in a config file it still Stops."
 }

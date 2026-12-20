@@ -3,6 +3,7 @@ import html
 import importlib.util
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -16,10 +17,28 @@ FOCUSED_READ_PATH = REPO_ROOT / "skills" / "focused-read" / "focused_read.py"
 RULES_PATH = REPO_ROOT / "skills" / "focused-read" / "rules.json"
 CASES_DIR = Path(__file__).resolve().parent / "cases"
 
-# Fake keys for the secret tests, built from parts so this file holds no
+# Fake keys for the secret tests, built at run time so this file holds no
 # key-shaped literal. This is fake: not a real token, made up for this test.
-FAKE_GITHUB_TOKEN = "ghp_" + "R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"
-FAKE_AWS_KEY = "AKIA" + "J7QX2LM9VRT4WZ8N"
+# They have a real key's shape but repeat a short pattern, so they read as
+# made up: a Stop in product code, nothing in a test file or test data.
+FAKE_GITHUB_TOKEN = "ghp_" + "Ab1" * 12
+FAKE_AWS_KEY = "AKIA" + "AB12" * 4
+
+
+def _random_looking_key(prefix, length, alphabet="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"):
+    """A fake key that looks random, drawn with a fixed seed at run time.
+    This is fake: not a real token, made up for this test."""
+    rng = random.Random(f"{prefix}{length}")
+    while True:
+        body = "".join(rng.choice(alphabet) for _ in range(length))
+        # Draw again until it mixes letters and digits, as a real key does.
+        if re.search(r"\d", body) and re.search(r"[A-Za-z]", body):
+            return prefix + body
+
+
+# Fake keys that look real: a Stop even in a test file or test data.
+RANDOM_GITHUB_TOKEN = _random_looking_key("ghp_", 36)
+RANDOM_AWS_KEY = _random_looking_key("AKIA", 16, "ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
 # The example key in AWS's own documentation.
 AWS_EXAMPLE_KEY = "AKIA" + "IOSFODNN7EXAMPLE"
 
@@ -2407,7 +2426,8 @@ def test_plain_code_value_change_row_says_why_it_is_look():
         ("layout.xml", "XML"),
         ("setup.ini", "INI"),
         ("deps.lock", "lockfile"),
-        ("__snapshots__/view.snap", "snapshot"),
+        # Under __snapshots__/ it would be test data, which says "test data changed".
+        ("ui/view.snap", "snapshot"),
         ("icons/logo.svg", "SVG"),
         ("CONFIG.YAML", "YAML"),
     ],
@@ -2985,8 +3005,7 @@ PRS_18_TO_21_ROWS = """\
 READ IN THIS ORDER
    1. STOP  .github/workflows/focused-read.yml    CI configuration, lines 41, 84, 126
    2. STOP  .github/workflows/size-check.yml      CI configuration, lines 73, 94
-   3. STOP  evals/test_focused_read.py            assertions removed or changed;
-                                                  a credential-looking value was added (ghp_ key),
+   3. STOP  evals/test_focused_read.py            assertions removed or changed,
                                                   lines 162, 218, 663, 698, 773 +10 more
    4. LOOK  skills/focused-read/focused_read.py   adds changed_lines() and 31 more definitions;
                                                   changes _is_test_path and 10 more;
@@ -3188,8 +3207,8 @@ def test_dummy_credentials_in_a_new_test_file_are_not_flagged():
     assert _row(diff) == "new tests, lines 1-26"
 
 
-def test_test_data_is_never_flagged_for_what_its_lines_say():
-    # Fixture lines that would Stop in code: a dropped column, a DELETE, a key.
+def test_test_data_is_not_flagged_for_what_its_lines_say():
+    # Fixture lines that would Stop in code: a dropped column, a DELETE, a made-up key.
     lines = [
         '+run("ALTER TABLE orders DROP COLUMN legacy_sku")',
         '+db.execute("DELETE FROM orders")',
@@ -3203,12 +3222,38 @@ def test_test_data_is_never_flagged_for_what_its_lines_say():
         assert (item["rule"], item["pile"]) == ("new_test_data", "look"), (path, item["rule"])
         assert _row(diff).startswith("new test case"), _row(diff)
         assert {"drop_column", "delete_data", "secret_value", "test_secret_value", "broad_except"}.isdisjoint(all_rules_fired(triage_diff(diff)))
-    # An edit to test data names its format, or says test data changed.
-    assert _row(_one_hunk("evals/cases/07-x/expected.json", ['   "a": 1,', '-  "b": 2', '+  "b": 3'])).startswith("changes JSON values")
-    assert _row(_one_hunk("evals/cases/07-x/change.diff", [" context", "-old", "+new"])).startswith("test data changed")
+    # An edit to test data says so, whatever its format.
+    for path in ("evals/cases/07-x/expected.json", "evals/cases/07-x/change.diff", "tests/__snapshots__/view.snap"):
+        assert _row(_one_hunk(path, ['   "a": 1,', '-  "b": 2', '+  "b": 3'])).startswith("test data changed"), path
     # The same lines outside a test or eval folder, or in a test .sql file that runs, still count.
     assert _rule_and_pile(_one_hunk("patches/order.diff", [" context", lines[0]]))[1] == "stop"
     assert _rule_and_pile(_one_hunk("tests/schema.sql", [" BEGIN;", "+ALTER TABLE orders DROP COLUMN legacy_sku;"]))[1] == "stop"
+
+
+def test_a_random_looking_key_stops_in_test_data_and_test_files_but_a_made_up_one_does_not():
+    key = RANDOM_GITHUB_TOKEN
+    made_up = {
+        "repeated character": "ghp_" + "x" * 36,
+        "one character": "ghp_" + "A" * 36,
+        "short pattern": FAKE_GITHUB_TOKEN,
+        # Only the part after the prefix is judged; the prefix's own letters do not make it random.
+        "short pattern after a long prefix": "sk_live_" + "Ab12" * 4,
+        "sequence": key[:12] + "abcd" + key[16:],
+        "word": key[:12] + "example" + key[19:],
+    }
+    for path in ("evals/cases/07-x/change.diff", "tests/fixtures/order.json", "tests/test_client.py"):
+        real = _one_hunk(path, [" headers = {", f'+    "Authorization": "Bearer {key}",'])
+        assert _rule_and_pile(real) == ("secret_value", "stop"), path
+        for kind, value in made_up.items():
+            diff = _one_hunk(path, [" headers = {", f'+    "Authorization": "Bearer {value}",'])
+            assert {"secret_value", "test_secret_value"}.isdisjoint(all_rules_fired(triage_diff(diff))), (path, kind)
+    # In test data a named value is test input, however random it looks; in a test file it counts.
+    random_value = "q8Zr2mXc7Vb4Nw1Ks9Tf3Lp6"
+    named = f'+    "access_token": "{random_value}",'
+    assert "secret_value" not in all_rules_fired(triage_diff(_one_hunk("tests/fixtures/order.json", [" {", named])))
+    assert "secret_value" in all_rules_fired(triage_diff(_one_hunk("tests/test_client.py", [" {", named])))
+    # In product code a key of a known shape Stops on its shape alone.
+    assert _rule_and_pile(_one_hunk("src/client.py", [" headers = {", f'+    "Authorization": "Bearer {FAKE_GITHUB_TOKEN}",'])) == ("secret_value", "stop")
 
 
 def test_docs_never_get_a_test_credential_look_but_a_real_key_stops():
@@ -3221,7 +3266,7 @@ def test_docs_never_get_a_test_credential_look_but_a_real_key_stops():
 
 def test_a_real_looking_key_in_a_test_still_flags():
     # This is fake: not a real token, made up for this test.
-    body = ["+def test_client():", f'+    access_token = "{FAKE_GITHUB_TOKEN}"', "+    assert Client(access_token).ok"]
+    body = ["+def test_client():", f'+    access_token = "{RANDOM_GITHUB_TOKEN}"', "+    assert Client(access_token).ok"]
     diff = _file("tests/test_client.py", f"@@ -0,0 +1,{len(body)} @@\n" + "".join(f"{l}\n" for l in body), new=True)
     assert _rule_and_pile(diff) == ("secret_value", "stop")
     # With a real-looking secret in the hunk, the credential names it uses count too.
@@ -3575,9 +3620,9 @@ def test_word_and_fake_values_in_a_test_file_are_not_credentials():
     # A realistic secret in a test still stops: a known key prefix, or a long random value.
     for value in (
         # This is fake: not a real token, made up for this test.
-        FAKE_GITHUB_TOKEN,
+        RANDOM_GITHUB_TOKEN,
         # This is fake: not a real token, made up for this test.
-        FAKE_AWS_KEY,
+        RANDOM_AWS_KEY,
         "q8Zr2mXc7Vb4Nw1Ks9Tf3Lp6",
     ):
         diff = _one_hunk("tests/test_client.py", [" def test_client():", f'+    client = Client(api_key="{value}")'])

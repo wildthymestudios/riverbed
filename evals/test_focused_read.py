@@ -3336,6 +3336,31 @@ def test_the_enclosing_python_function_survives_quotes_in_comments_continuations
 
 
 @needs_git
+@pytest.mark.parametrize("context", ["-U0", "-U3"])
+def test_a_change_right_after_a_nested_function_names_the_outer_one(tmp_path, monkeypatch, context):
+    text = (
+        "def outer(values):\n"
+        + "".join(f"    step_{k} = values.get({k!r})\n" for k in range(6))
+        + "    def inner(x):\n"
+        "        return x\n"
+        "    total = inner(values)\n"
+        "    return total\n"
+    )
+    repo = _new_repo(tmp_path, {"pkg/outer.py": text})
+    monkeypatch.chdir(repo)
+    # A replaced line: named from the added line, which is in outer.
+    _write(repo, "pkg/outer.py", text.replace("    total = inner(values)\n", "    total = inner(values, strict=True)\n"))
+    _git(repo, "add", "-A")
+    row = _row(_staged_patch(repo, context))
+    assert "outer" in row and "inner" not in row.replace("inner(values", ""), row
+    # A removed line between the two: outer holds the lines on both sides.
+    _write(repo, "pkg/outer.py", text.replace("    total = inner(values)\n", ""))
+    _git(repo, "add", "-A")
+    row = _row(_staged_patch(repo, context))
+    assert "outer" in row and "changes inner" not in row, row
+
+
+@needs_git
 def test_files_outside_the_repository_or_not_regular_are_not_read(tmp_path, monkeypatch):
     text = "def solve(values):\n" + "".join(f"    step_{k} = values.get({k!r})\n" for k in range(8)) + "    return extra(values)\n"
     changed = text.replace("extra(values)", "extra(values, strict=True)")

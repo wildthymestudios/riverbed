@@ -1076,8 +1076,10 @@ def enclosing_definition(hunk):
     When the hunk shows none before the change, falls back to the function
     name git puts after the @@ header, except in Python: there git often picks
     a code sample from a docstring above the hunk, and drops its indent, so
-    the header cannot be told from a real definition. Comment, blank and
-    docstring lines are skipped when looking for the first change.
+    the header cannot be told from a real definition. In Python, when the
+    file on disk matches the hunk, its parsed definitions decide instead,
+    before any def line the hunk shows (see _file_definition). Comment,
+    blank and docstring lines are skipped when looking for the first change.
 
     Example: a hunk whose context shows "def total(items):" above the change -> total.
     """
@@ -1089,7 +1091,11 @@ def enclosing_definition(hunk):
             continue
         if not text.strip() or _is_comment_line(text) or i in hunk.prose:
             continue
-        return name or last or _header_definition(hunk, i)
+        if name:
+            return name
+        # A def line shown above the change may belong to a function that
+        # ended before it; the file's own definitions say for sure.
+        return (hunk.new_file_defs and _file_definition(hunk, i)) or last or _header_definition(hunk, i)
     return None
 
 
@@ -1120,12 +1126,25 @@ def _file_definition(hunk, index):
     m = HUNK_HEADER_RE.match(hunk.header)
     if not m:
         return None
-    # Where body[index] sits in the new file. A removed line has no line
-    # there, so take the new line just above where it was.
-    line_no = int(m.group(3)) + sum(1 for k, _ in hunk.body[:index] if k in (" ", "+"))
-    if hunk.body[index][0] == "-":
-        line_no -= 1
-    holding = [(start, name) for start, end, name in defs if start <= line_no <= end]
+    body = hunk.body
+    if body[index][0] == "-":
+        # A removed line has no line in the new file. When the same run of
+        # changes adds lines, it was replaced: take the first added line.
+        end = index
+        while end < len(body) and body[end][0] != " ":
+            end += 1
+        index = next((k for k in range(index, end) if body[k][0] == "+"), index)
+    # Where body[index] sits in the new file. "+N,0" (nothing on the new
+    # side) means after line N, so the next new line is N + 1.
+    first = int(m.group(3)) + (0 if m.group(4) != "0" else 1)
+    line_no = first + sum(1 for k, _ in body[:index] if k in (" ", "+"))
+    if body[index][0] == "+":
+        wanted = [line_no]
+    else:
+        # Only removed: the lines sat between new lines line_no - 1 and
+        # line_no, so the definition must hold both (one, at the end of the file).
+        wanted = [line_no - 1] + ([line_no] if line_no <= len(hunk.new_file or []) else [])
+    holding = [(start, name) for start, end, name in defs if all(start <= n <= end for n in wanted)]
     return max(holding)[1] if holding else None
 
 

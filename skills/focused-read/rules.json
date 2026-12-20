@@ -2,6 +2,7 @@
   "_comment": "focused-read's rules, in the same sections and order as focused_read.py. Every rule has a name and a one-line why. A rule that gives one result has a pile and a reason; one that gives several lists them under outcomes, each named as it appears in a report's rule field. A rule with path matches the file's path, and one with content matches the hunk's changed lines; the detector in that rule's section of focused_read.py reads the rest. Precedence orders only the path and content rules: when several path rules match one file the first wins, and content rules report in that order. Across everything that fires on a hunk, the highest pile wins; on a tie, the first in focused_read.py's classify_hunk order (detectors, then content rules, then tests, new functions, path rules). Words and pairs match the words of a name split on camelCase, snake_case and kebab-case, so accessToken is access + token. A rule that matches names or text in changed code (the content rules, the authentication rule and the limits and protections rules) gives its reason as a label, then what it matched and on which line: the label names a category, and the match is the evidence.",
   "precedence": [
     "secrets_file",
+    "ci_config",
     "deploy_config",
     "migration",
     "payments_module",
@@ -47,7 +48,7 @@
         "outcomes": {
           "test_secret_value": ["look", "Test credential values."]
         },
-        "_comment": "A named value is a credential only when it is a quoted string literal, or unquoted in a config/data file. Known key prefixes count anywhere. Values with a fake marker, or far shorter than a real key of their prefix, go to Look."
+        "_comment": "A named value is a credential only when it is a quoted string literal, or unquoted in a config/data file. Known key prefixes count anywhere. Values with a fake marker, or far shorter than a real key of their prefix, go to Look. In a test file only a real key with a known prefix, or a long random-looking value, counts; words and fakes there are nothing."
       }
     ]
   },
@@ -60,9 +61,9 @@
         "outcomes": {
           "auth_definition": ["stop", "Authentication logic."],
           "auth_module": ["stop", "Authentication module."],
-          "auth_content": ["look", "References authentication or credentials."]
+          "auth_content": ["look", "Uses credential names."]
         },
-        "_comment": "Changed code that names a credential (content_words and content_pairs, in names or in one-word strings such as a header name) is worth a Look in any code file outside docs and examples. It is a Stop when product code also has a name_words word in a name: a new definition or the file (auth_definition, then auth_module). A name with no credential match is nothing. Pairs here need their words next to each other, in order. Each reason is the outcome's label, then the names matched and their lines.",
+        "_comment": "Changed code that names a credential (content_words and content_pairs, in names or in one-word strings such as a header name) is worth a Look in any code file outside docs and examples, and in a test file only when a real-looking secret was added to it. It is a Stop when product code also has a name_words word in a name: a new definition or the file (auth_definition, then auth_module). A name with no credential match is nothing. Pairs here need their words next to each other, in order. Each reason is the outcome's label, then the names matched and their lines.",
         "name_words": [
           "auth", "authn", "authz", "oauth", "reauth", "login", "logout", "signin", "signout", "signon",
           "sso", "password", "passwd", "credential", "credentials", "authenticate", "authentication",
@@ -113,6 +114,7 @@
           {"path": "(?i)\\.sql$", "content": "(?i)(delete\\s+from|truncate\\s+table)"}
         ],
         "skip_docs": true,
+        "skip_test_strings": true,
         "target": "added"
       },
       {
@@ -208,11 +210,18 @@
     "about": "Build, deploy and dependency changes reach every environment at once.",
     "rules": [
       {
+        "name": "ci_config",
+        "pile": "stop",
+        "reason": "CI configuration.",
+        "why": "CI runs with the repository's secrets.",
+        "path": "(^|/)\\.github/workflows/.*\\.ya?ml$|(^|/)(\\.circleci/config\\.ya?ml|Jenkinsfile)$|(^|/)(\\.gitlab-ci|azure-pipelines|bitbucket-pipelines)\\.ya?ml$|(^|/)\\.?(azure-pipelines|pipelines)/.*\\.ya?ml$|(^|/)build/(.*/)?[^/]*pipelines?[^/]*\\.ya?ml$"
+      },
+      {
         "name": "deploy_config",
         "pile": "stop",
-        "reason": "CI or deployment configuration.",
-        "why": "CI runs with the repository's secrets, and deployment config changes what runs in production.",
-        "path": "(^|/)\\.github/workflows/.*\\.ya?ml$|(^|/)(Dockerfile|docker-compose\\.ya?ml|\\.circleci/config\\.ya?ml|Jenkinsfile)$"
+        "reason": "Deployment configuration.",
+        "why": "Deployment config changes what runs in production.",
+        "path": "(^|/)(Dockerfile|docker-compose\\.ya?ml)$"
       },
       {
         "name": "dependency_manifest",
@@ -231,6 +240,7 @@
         "pile": "look",
         "reason": "A broad exception handler was added.",
         "why": "A catch-all handler can swallow errors it was never meant to.",
+        "skip_docs": true,
         "content": "\\bexcept\\s*(?:(?:Base)?Exception(?:\\s+as\\s+\\w+)?)?\\s*:|\\bcatch\\s*\\(\\s*(?:Exception|Error|\\w*Throwable)(?:\\s+[A-Za-z_$][\\w$]*)?\\s*\\)|\\bcatch\\s*\\{",
         "path_content": [
           {"path": "\\.(js|jsx|mjs|cjs|ts|tsx)$", "content": "\\bcatch\\s*\\(\\s*[A-Za-z_$][\\w$]*\\s*\\)"}
@@ -254,7 +264,8 @@
         "pile": "skim",
         "reason": "Generated or vendored file.",
         "why": "Generated and vendored files come from somewhere else; review the source they come from.",
-        "path": "(^|/)(dist|build|generated|__generated__|vendor|node_modules)/|\\.(min\\.(js|css)|pb\\.go|g\\.dart)$|_pb2(_grpc)?\\.pyi?$|\\.generated\\.[^/]+$",
+        "path": "(^|/)(dist|generated|__generated__|vendor|node_modules)/|(^|/)build/(.*/)?[^/]+\\.(class|o|obj|so|dylib|dll|a|jar|war|pyc|wasm|map)$|(^|/)build/(outputs|intermediates|generated|tmp)/|\\.(min\\.(js|css)|pb\\.go|g\\.dart)$|_pb2(_grpc)?\\.pyi?$|\\.generated\\.[^/]+$",
+        "skip_tests_under": "(^|/)(build|dist)/",
         "marker": "@generated|DO NOT EDIT|Code generated .* DO NOT EDIT|auto-generated|autogenerated"
       },
       {
@@ -262,7 +273,7 @@
         "pile": "skim",
         "reason": "Documentation file.",
         "why": "Documentation does not run.",
-        "path": "\\.(md|rst)$|(^|/)docs/.*\\.txt$|(^|/)(?i:readme|changelog)[^/]*\\.txt$"
+        "path": "\\.(md|mdx|markdown|rst|adoc|asciidoc)$|(^|/)docs/.*\\.txt$|(^|/)(?i:readme|changelog)[^/]*\\.txt$"
       }
     ]
   }

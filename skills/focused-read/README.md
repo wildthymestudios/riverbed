@@ -16,7 +16,7 @@ A Stop means "slow down and read this part yourself." It is never a
 verdict on the code.
 
 A real run looks like this (the `What this change does:` block is the
-agent's contribution; everything from `4 files, 5 hunks.` down is the
+agent's contribution; everything from `4 files changed in 5 places.` down is the
 script's unedited output):
 
 ```
@@ -31,29 +31,40 @@ Outside the stated task:
 - Drops the test's check that a sent reminder has a user
   - tests/test_client.py
 
-4 files, 5 hunks.
+4 files changed in 5 places.
 
 READ IN THIS ORDER
   1. STOP  tests/test_client.py   assertions removed or changed, removed line 6
-  2. LOOK  src/notify/client.py   new function send_batch() added, lines 11-18
+  2. LOOK  src/notify/client.py   adds send_batch(), lines 11-18
 
-SKIM: 3 hunks
-  imports  2
-  docs     1
+Skim: imports in __init__.py and client.py, docs in README.md.
 ```
 
 Line ranges cover the lines that changed. `lines 11-18` counts in the new
 file; `removed line 6` is a change that only removes lines, counted in
-the old file. A change to one line reads `line 12`.
+the old file. A change to one line reads `line 12`. A file with several
+changes gives the line each one starts on. A row names what changed: functions,
+classes and top-level names it adds, changes or removes, at most three of
+one kind and five line numbers, then how many more there are (`and 6
+more`, `+46 more`). In Python, a change below a def line the diff
+doesn't show is named from the file on disk, when the script runs in the
+repository and the file matches the diff. When no name can be found it
+says `changes code`. A
+row takes at most four lines, and no line of it is wider than 100
+characters: a long path gets a line of its own, with the reason below it.
+The last line says what can be skimmed, by kind, naming up to three files
+of each.
 
 ## What makes a Stop
 
-Most Stops come from what the changed code does. Four kinds of path also
+Most Stops come from what the changed code does. Five kinds of path also
 Stop on their own, whatever the change in them is:
 
 - environment files such as `.env` and `.env.production`.
-- deployment and CI config: GitHub Actions workflows, a Dockerfile,
-  `docker-compose.yml`, `.circleci/config.yml` and a Jenkinsfile.
+- CI config: GitHub Actions workflows, `.circleci/config.yml`, a
+  Jenkinsfile, `.gitlab-ci.yml`, and Azure Pipelines files, including
+  ones kept under `build/`.
+- deployment config: a Dockerfile and `docker-compose.yml`.
 - migrations: code and SQL files under `migration/`, `migrations/` or
   `db/migrate/`.
 - payment or checkout modules: code files whose names start with
@@ -66,20 +77,29 @@ The rest come from the changed lines:
   file or a new function whose name has an authentication word (auth,
   login, session, account, ...). The name alone is not enough: a chat
   session is not a match. The same code anywhere else is a Look,
-  "references authentication or credentials". These rules match names, so
-  they cannot tell a user signing in from code calling an API with a key;
-  each reason says what it matched and on which line, for example
-  "matched `accessToken` on line 42".
-- a committed credential, or a dropped column.
+  "uses credential names such as accessToken". These rules match names,
+  so they cannot tell a user signing in from code calling an API with a
+  key. A row gives one or two of the names it matched and none past
+  that. Test files that use auth helpers are just tests: the rule skips
+  them unless a real-looking secret was added.
+- a committed credential, or a dropped column. In a test file most
+  values are made up, so only a known key prefix (`ghp_`, `sk-`, `AKIA`,
+  ...) or a long random-looking value counts; words and obvious fakes
+  such as `"old-access"` or `"fake-token"` do not. SQL in a test file is
+  test input, so only a migration call that drops a column counts there.
 - an added data-deletion statement: `DELETE FROM`, `TRUNCATE TABLE`, `.destroy_all(`
   or `.objects.all().delete(`. The rule does not read a WHERE clause, so it
-  cannot tell a bulk delete from a single row.
+  cannot tell a bulk delete from a single row. In a test file a statement
+  inside a string is test input and does not count.
 - a test that loses or changes an assertion, or a deleted test file.
 - code that decides a security boundary: a request size or rate limit, a
   sandbox or access rule, or how processes and hosts talk to each other.
 
-Lockfiles, generated files, docstring-only edits and pure renames are
-Skim. Everything else is Look, listed code first, then config, docs and
+Lockfiles, generated files, docs (`.md`, `.mdx`, `.rst`, `.adoc`),
+imports, docstring-only edits and pure renames are Skim. A file under
+`build/` counts as generated only when it is build output, such as a
+`.jar` or anything under `build/outputs/`; build scripts and tests there
+are read like any other code. Everything else is Look, listed code first, then config, docs and
 tests, with the code the rest of the change uses at the top.
 
 ## Found a false alarm or a miss?

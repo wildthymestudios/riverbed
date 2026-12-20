@@ -16,6 +16,13 @@ FOCUSED_READ_PATH = REPO_ROOT / "skills" / "focused-read" / "focused_read.py"
 RULES_PATH = REPO_ROOT / "skills" / "focused-read" / "rules.json"
 CASES_DIR = Path(__file__).resolve().parent / "cases"
 
+# Fake keys for the secret tests, built from parts so this file holds no
+# key-shaped literal. This is fake: not a real token, made up for this test.
+FAKE_GITHUB_TOKEN = "ghp_" + "R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"
+FAKE_AWS_KEY = "AKIA" + "J7QX2LM9VRT4WZ8N"
+# The example key in AWS's own documentation.
+AWS_EXAMPLE_KEY = "AKIA" + "IOSFODNN7EXAMPLE"
+
 _spec = importlib.util.spec_from_file_location("focused_read", FOCUSED_READ_PATH)
 focused_read = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(focused_read)
@@ -1110,7 +1117,7 @@ def test_known_prefix_stops_quoted_or_not():
     assert ("stop", "secret_value") in _signals(_one_hunk("src/a.ts", [f'+const client = new Anthropic({{ apiKey: "{key}" }});']))
     assert ("stop", "secret_value") in _signals(_one_hunk("src/a.py", [f"+# old key {key}"]))
     # This is fake: not a real token, made up for this test.
-    assert ("stop", "secret_value") in _signals(_one_hunk("src/a.go", ['+var k = "AKIAJ7QX2LM9VRT4WZ8N"']))
+    assert ("stop", "secret_value") in _signals(_one_hunk("src/a.go", [f'+var k = "{FAKE_AWS_KEY}"']))
     assert ("stop", "secret_value") in _signals(_one_hunk("keys/id.txt", ["+-----BEGIN OPENSSH PRIVATE KEY-----"]))
 
 
@@ -1119,7 +1126,7 @@ def test_short_or_marked_prefix_values_are_test_values():
         '+  ANTHROPIC_API_KEY: "sk-ant-x",',
         '+const k = "ghp_abc123";',
         # This is fake: not a real token, made up for this test.
-        '+const k = "AKIAIOSFODNN7EXAMPLE";',
+        f'+const k = "{AWS_EXAMPLE_KEY}";',
         '+  password: "dummy-password-123",',
         "+  res.end(JSON.stringify({ access_token: `sk-ant-oat01-minted-${n}` }));",
     ):
@@ -1233,7 +1240,7 @@ def test_auth_definition_needs_code_and_a_real_declaration():
 def test_shell_backticks_are_command_substitution():
     assert ("stop", "secret_value") not in _signals(_one_hunk("deploy/run.sh", ["+password=`loadPassword`"]))
     # This is fake: not a real token, made up for this test.
-    key = "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"
+    key = FAKE_GITHUB_TOKEN
     assert ("stop", "secret_value") in _signals(_one_hunk("deploy/run.sh", [f"+token=`echo {key}`"]))
 
 
@@ -1494,7 +1501,7 @@ def test_lockfiles_and_generated_files_are_skim():
     assert item["pile"] == "skim" and item["rule"] == "generated"
     # A committed key in a lockfile still stops.
     # This is fake: not a real token, made up for this test.
-    key = "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"
+    key = FAKE_GITHUB_TOKEN
     assert triage_diff(_one_hunk("yarn.lock", [f"+  resolved https://{key}@npm.example.org/x"]))[0]["pile"] == "stop"
 
 
@@ -1795,10 +1802,17 @@ TOKEN_FAMILIES = {
 # fake where it is used. Add a new one here only with that label beside it.
 FAKE_LABEL = "This is fake: not a real token, made up for this test."
 KNOWN_FAKE_TOKENS = {
-    "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7",  # This is fake: not a real token, made up for this test.
-    "AKIAJ7QX2LM9VRT4WZ8N",  # This is fake: not a real token, made up for this test.
-    "AKIAIOSFODNN7EXAMPLE",  # This is fake: not a real token, made up for this test.
+    FAKE_GITHUB_TOKEN,  # This is fake: not a real token, made up for this test.
+    FAKE_AWS_KEY,  # This is fake: not a real token, made up for this test.
+    AWS_EXAMPLE_KEY,  # This is fake: not a real token, made up for this test.
 }
+
+
+def test_this_file_holds_no_key_shaped_literal():
+    # The fake keys are built at run time, so a scan of this file finds no key.
+    text = Path(__file__).read_text(encoding="utf-8")
+    for family, pattern in TOKEN_FAMILIES.items():
+        assert not re.search(pattern, text), family
 
 
 def test_no_unlabelled_token_shaped_strings_in_repo():
@@ -2524,7 +2538,7 @@ def test_custom_rules_set_the_test_credential_outcome(tmp_path):
 def test_custom_credential_reason_keeps_the_known_prefix_detail(tmp_path):
     rules_path = _custom_rules(tmp_path, _relabel_credentials)
     # This is fake: not a real token, made up for this test.
-    line = '+x = "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"'
+    line = f'+x = "{FAKE_GITHUB_TOKEN}"'
     assert _secret_signals("src/app.py", line, rules_path) == [("look", "Custom secret (ghp_ key).", "secret_value")]
 
 
@@ -2801,10 +2815,13 @@ def test_new_file_in_tests_is_labelled_by_content():
             f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(added)} @@\n" + "".join(f"+{l}\n" for l in added)
         )
 
-    fixture = new_file("tests/fixtures/user.json", ['{"name": "Ada"}'])
-    item = triage_diff(fixture)[0]
+    helper = new_file("tests/conftest.py", ["import pytest"])
+    item = triage_diff(helper)[0]
     assert (item["pile"], item["rule"]) == ("look", "new_test_file")
-    assert "new file in tests" in focused_read.render_text(triage_diff(fixture), "add fixture")
+    assert "new file in tests" in focused_read.render_text(triage_diff(helper), "add helper")
+    # A data file there is test data, a new test case.
+    fixture = new_file("tests/fixtures/user.json", ['{"name": "Ada"}'])
+    assert "new test case" in focused_read.render_text(triage_diff(fixture), "add fixture")
 
     asserts = new_file("tests/test_math.py", ["assert add(1, 2) == 3"])
     item = triage_diff(asserts)[0]
@@ -2817,15 +2834,15 @@ def test_new_file_in_tests_is_labelled_by_content():
 
     # An older rules file without the two new outcomes still gets the right labels.
     old_rules = _rules_with_tests_outcomes_removed("new_assertion", "new_test_file")
-    assert focused_read.triage(fixture, old_rules)[0]["rule"] == "new_test_file"
+    assert focused_read.triage(helper, old_rules)[0]["rule"] == "new_test_file"
     assert focused_read.triage(asserts, old_rules)[0]["rule"] == "new_assertion"
     assert focused_read.triage(func, old_rules)[0]["rule"] == "new_test_function"
 
     # An outcome set in the rules file wins over the default.
     custom = _rules_with_tests_outcomes_removed("new_test_file")
-    custom["by_name"]["tests"]["outcomes"]["new_test_file"] = ["skim", "Fixture added."]
-    item = focused_read.triage(fixture, custom)[0]
-    assert (item["pile"], item["reason"]) == ("skim", "Fixture added.")
+    custom["by_name"]["tests"]["outcomes"]["new_test_file"] = ["skim", "Helper added."]
+    item = focused_read.triage(helper, custom)[0]
+    assert (item["pile"], item["reason"]) == ("skim", "Helper added.")
 
 
 def test_embedded_sql_must_start_the_string_literal():
@@ -3171,9 +3188,40 @@ def test_dummy_credentials_in_a_new_test_file_are_not_flagged():
     assert _row(diff) == "new tests, lines 1-26"
 
 
+def test_test_data_is_never_flagged_for_what_its_lines_say():
+    # Fixture lines that would Stop in code: a dropped column, a DELETE, a key.
+    lines = [
+        '+run("ALTER TABLE orders DROP COLUMN legacy_sku")',
+        '+db.execute("DELETE FROM orders")',
+        f'+access_token = "{FAKE_GITHUB_TOKEN}"',
+        '+api_key = "sk-ant-example"',
+        "+except Exception:",
+    ]
+    for path in ("evals/cases/07-x/change.diff", "tests/fixtures/order.patch", "test/data/expected.json"):
+        diff = _file(path, f"@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"{l}\n" for l in lines), new=True)
+        (item,) = triage_diff(diff)
+        assert (item["rule"], item["pile"]) == ("new_test_data", "look"), (path, item["rule"])
+        assert _row(diff).startswith("new test case"), _row(diff)
+        assert {"drop_column", "delete_data", "secret_value", "test_secret_value", "broad_except"}.isdisjoint(all_rules_fired(triage_diff(diff)))
+    # An edit to test data names its format, or says test data changed.
+    assert _row(_one_hunk("evals/cases/07-x/expected.json", ['   "a": 1,', '-  "b": 2', '+  "b": 3'])).startswith("changes JSON values")
+    assert _row(_one_hunk("evals/cases/07-x/change.diff", [" context", "-old", "+new"])).startswith("test data changed")
+    # The same lines outside a test or eval folder, or in a test .sql file that runs, still count.
+    assert _rule_and_pile(_one_hunk("patches/order.diff", [" context", lines[0]]))[1] == "stop"
+    assert _rule_and_pile(_one_hunk("tests/schema.sql", [" BEGIN;", "+ALTER TABLE orders DROP COLUMN legacy_sku;"]))[1] == "stop"
+
+
+def test_docs_never_get_a_test_credential_look_but_a_real_key_stops():
+    for path in ("CHANGELOG.md", "README.md", "docs/setup.rst"):
+        fake = _one_hunk(path, [" Set the key:", '+    api_key = "sk-ant-example"'])
+        assert "test_secret_value" not in all_rules_fired(triage_diff(fake)), path
+        real = _one_hunk(path, [" Set the key:", f'+    access_token = "{FAKE_GITHUB_TOKEN}"'])
+        assert _rule_and_pile(real) == ("secret_value", "stop"), path
+
+
 def test_a_real_looking_key_in_a_test_still_flags():
     # This is fake: not a real token, made up for this test.
-    body = ["+def test_client():", '+    access_token = "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"', "+    assert Client(access_token).ok"]
+    body = ["+def test_client():", f'+    access_token = "{FAKE_GITHUB_TOKEN}"', "+    assert Client(access_token).ok"]
     diff = _file("tests/test_client.py", f"@@ -0,0 +1,{len(body)} @@\n" + "".join(f"{l}\n" for l in body), new=True)
     assert _rule_and_pile(diff) == ("secret_value", "stop")
     # With a real-looking secret in the hunk, the credential names it uses count too.
@@ -3527,9 +3575,9 @@ def test_word_and_fake_values_in_a_test_file_are_not_credentials():
     # A realistic secret in a test still stops: a known key prefix, or a long random value.
     for value in (
         # This is fake: not a real token, made up for this test.
-        "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7",
+        FAKE_GITHUB_TOKEN,
         # This is fake: not a real token, made up for this test.
-        "AKIAJ7QX2LM9VRT4WZ8N",
+        FAKE_AWS_KEY,
         "q8Zr2mXc7Vb4Nw1Ks9Tf3Lp6",
     ):
         diff = _one_hunk("tests/test_client.py", [" def test_client():", f'+    client = Client(api_key="{value}")'])

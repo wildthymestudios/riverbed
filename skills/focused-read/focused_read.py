@@ -677,6 +677,9 @@ def rule(rules, name):
 # file without one of these uses the pile and reason below. A rules file
 # that sets one keeps its own.
 DEFAULT_OUTCOMES = {
+    "test_data": {
+        "new_test_data": ("look", "New test case."),
+    },
     "tests": {
         "new_assertion": ("look", "New assertions added."),
         "new_test_file": ("look", "New file in tests."),
@@ -934,6 +937,18 @@ def _is_docs_path(path, rules):
     """
     docs = rules["by_name"].get("docs")
     return bool(docs and re.search(docs["path"], path))
+
+
+def _is_test_data_path(path, rules):
+    """True for test data: a fixture, expected output or sample diff in a
+    test or eval folder, by the test_data rule's path in rules. False when
+    the rules have no test_data rule.
+
+    Example: evals/cases/03-x/change.diff and tests/fixtures/user.json are
+    test data; tests/test_user.py and tests/schema.sql are not.
+    """
+    r = rules["by_name"].get("test_data")
+    return bool(r and re.search(r["path"], path))
 
 
 def _is_product_code(path, rules):
@@ -1393,7 +1408,8 @@ def detect_secret(hunk, path, rules):
     _looks_random), counts; words and fakes ("old-access", "fake-token")
     are nothing there. Unlike every other rule, this reads the raw added
     lines, comments and docstrings included: a key in a comment is leaked all
-    the same.
+    the same. In a docs file a test value is nothing, since docs quote
+    made-up keys as examples; a real-looking key there still Stops.
 
     Example: password = "correct horse battery staple" is a Stop;
     password = settings.DB_PASSWORD is nothing; "sk-ant-x" is a test value.
@@ -1432,7 +1448,7 @@ def detect_secret(hunk, path, rules):
         if labels:
             reason = f"{reason.rstrip('.')} ({labels[0]} key)."
         return Signal(cfg["pile"], reason, "secret_value")
-    if fake:
+    if fake and not _is_docs_path(path, rules):
         pile, reason = cfg.get("outcomes", {}).get("test_secret_value", DEFAULT_TEST_SECRET)
         return Signal(pile, reason, "test_secret_value")
     return None
@@ -2396,21 +2412,26 @@ def classify_hunk(file_diff, hunk, rules):
     """
     signals = []
     path = file_diff.path
-    drop = detect_drop_column(hunk, path, rules)
+    # Test data is input for the tests: what its lines say is not a change to the code.
+    test_data = _is_test_data_path(path, rules)
+    drop = None if test_data else detect_drop_column(hunk, path, rules)
     if drop:
         signals.append(drop)
     # Before the content rules, so a test-value Look outranks a content-word Look.
-    for s in (
+    for s in () if test_data else (
         detect_secret(hunk, path, rules),
         detect_sign_in(hunk, path, rules),
         detect_boundary(hunk, path, rules),
     ):
         if s:
             signals.append(s)
-    signals.extend(classify_hunk_content(hunk, rules, path))
+    if not test_data:
+        signals.extend(classify_hunk_content(hunk, rules, path))
     deleted_test = detect_deleted_test_file(file_diff, hunk, rules)
     if deleted_test:
         signals.append(deleted_test)
+    elif test_data:
+        pass  # Data has no tests or assertions to read.
     elif file_diff.status == "added" and _is_test_path(path, rules):
         signals.append(detect_new_test_file(hunk, rules, path))
     else:
@@ -2418,11 +2439,18 @@ def classify_hunk(file_diff, hunk, rules):
             s = detector(hunk, rules, path)
             if s:
                 signals.append(s)
-    # A function in a docs file is a code sample.
-    new_fn = None if _is_docs_path(path, rules) else detect_new_function(hunk)
+    # A function in a docs file is a code sample, and one in test data is data.
+    new_fn = None if test_data or _is_docs_path(path, rules) else detect_new_function(hunk)
     if new_fn:
         signals.append(new_fn)
     path_signal = classify_file_path(path, rules) or detect_generated_marker(file_diff, rules)
+    if path_signal and path_signal.rule == "test_data":
+        # A new file is a new test case; an edit names its format when it has one.
+        data_reason = data_change_reason(path)
+        if file_diff.status == "added":
+            path_signal = outcome(rules, "test_data", "new_test_data")
+        elif data_reason:
+            path_signal = Signal(path_signal.pile, data_reason[0].upper() + data_reason[1:] + ".", "test_data")
     if path_signal:
         signals.append(path_signal)
     if path_signal and path_signal.rule in GENERATED_RULES:

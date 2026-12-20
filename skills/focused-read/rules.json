@@ -10,6 +10,7 @@
     "lockfile",
     "generated",
     "docs",
+    "test_data",
     "tests",
     "delete_data",
     "broad_except"
@@ -203,6 +204,16 @@
         },
         "function_pattern": "^\\s*(def test_\\w+|(async\\s+)?fn test_\\w+|#\\[([\\w:]+::)?test(\\([^)]*\\))?\\]|it\\(|test\\(|describe\\(|func Test\\w+|@Test\\b)",
         "assert_pattern": "^\\s*assert\\b|assert\\s*\\(|assert\\.\\w|self\\.assert\\w+\\(|expect\\s*\\(|\\.toBe\\b|\\.toEqual\\b|\\.toThrow\\b|\\.toHaveLength\\b|\\.toHaveBeen\\w*|\\.not\\.|\\.toMatch\\b|\\.toContain\\b|\\.resolves\\b|\\.rejects\\b"
+      },
+      {
+        "name": "test_data",
+        "pile": "look",
+        "reason": "Test data changed.",
+        "why": "A fixture, expected output or sample diff in a test or eval folder is input for the tests, not code that runs, so what its lines say (a dropped column, a key, a DELETE) is not a change to review.",
+        "path": "(^|/)(tests?|__tests__|specs?|testing|evals?|testdata|test_data|fixtures?|__fixtures__|__snapshots__)/(.*/)?[^/]+\\.(diff|patch|json|jsonl|ndjson|ya?ml|txt|snap|golden|csv|tsv|xml|html?|out|stdout|stderr|expected)$",
+        "outcomes": {
+          "new_test_data": ["look", "New test case."]
+        }
       }
     ]
   },

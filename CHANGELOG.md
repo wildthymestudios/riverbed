@@ -180,6 +180,17 @@ All notable changes to Riverbed are listed here. The format follows
   statement a test `.sql` file runs still counts.
 - focused-read: a hunk that deletes a function whole reads "removes
   has_credential_content" instead of listing it under "changes".
+- focused-read: test data is never flagged for what its lines say. A
+  fixture, expected output or sample diff (`.diff`, `.patch`, `.json`,
+  `.yml`, `.txt`, `.snap` and the like) in a `tests/`, `evals/`,
+  `fixtures/`, `testdata/` or similar folder no longer Stops on a dropped
+  column, a DELETE or a key it quotes, and no longer gets a "Test
+  credential values" Look. A new one reads "new test case"; an edit names
+  its format ("changes JSON values") or reads "test data changed". The
+  new `test_data` rule in rules.json holds the path pattern. A test `.sql`
+  file is not test data: the statements in it run.
+- focused-read: docs no longer get a "Test credential values" Look for a
+  made-up key they quote. A real-looking key in docs still Stops.
 - focused-read: a row for the same change in 4 or more files names files
   that share a name by their path below the folder they share ("Read
   cart/handler.py:1; spot-check items/handler.py and users/handler.py.")

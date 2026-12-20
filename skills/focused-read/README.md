@@ -95,6 +95,13 @@ The rest come from the changed lines:
 - code that decides a security boundary: a request size or rate limit, a
   sandbox or access rule, or how processes and hosts talk to each other.
 
+Test data is never flagged for what its lines say. A fixture, expected
+output or sample diff (`.diff`, `.patch`, `.json`, `.yml`, `.txt`,
+`.snap` and the like) in a `tests/`, `evals/`, `fixtures/` or similar
+folder is a Look that reads "new test case", or names what changed in
+an existing one. Docs quote made-up keys as examples, so a fake key there
+is nothing; a real-looking one still Stops.
+
 Lockfiles, generated files, docs (`.md`, `.mdx`, `.rst`, `.adoc`),
 imports, docstring-only edits and pure renames are Skim. A file under
 `build/` counts as generated only when it is build output, such as a

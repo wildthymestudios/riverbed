@@ -97,10 +97,11 @@ All notable changes to Riverbed are listed here. The format follows
   files)`. No group's folder holds another group: a folder's group takes
   in the folders inside it (`src/` and `src/sub/` make one `src/`
   group), and a lone file stays out of a group when joining would make
-  `internal/ (3 files)` next to `internal/config/ (5 files)`. Files in no group are listed by path after
-  the groups, as "plus 4 other files: ...", or "top-level files" when all
-  of them are, even when they also have a row. Groups are listed in
-  reading order. The HTML report lists those files too.
+  `internal/ (3 files)` next to `internal/config/ (5 files)`. Files in
+  no group are listed by path after the groups, as "plus 4 other files:
+  ...", or "top-level files" when all of them are, even when they also
+  have a row. Groups are listed in reading order. The HTML report lists
+  those files too.
 - focused-read: the note under READ IN THIS ORDER ("Stops first. Within
   each pile: ...") is gone from the text report, the pull request comment
   and the HTML report. The rows follow the heading directly, in the same

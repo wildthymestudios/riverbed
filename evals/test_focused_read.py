@@ -215,7 +215,7 @@ def test_dependency_and_broad_except_phrases():
     )
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "add dependency and catch-all")
-    assert "new dependency — lines 6-6" in out
+    assert "new dependency — line 6" in out
     assert "broad exception handler added — lines 13-14" in out
 
 
@@ -695,7 +695,7 @@ def test_unclassified_files_show_name_and_lines_never_filler():
         assert "read to be safe" not in text.lower()
 
     assert "src/one_hunk.py" in out
-    assert "lines 6-6" in out
+    assert "line 6" in out
     assert "src/two_hunks.py   changes code; no rule describes the change — lines 9, 31" in out
 
 
@@ -1014,7 +1014,7 @@ def test_prose_is_not_listed_as_names():
     diff = _file("src/page.tsx", _hunk_at(10, [" export function Page() {", "-  <p>Old</p>", f"+  <p>{words}</p>"]))
     item = triage_diff(diff)[0]
     assert item["reason"] == "Changes Page."
-    assert _row(diff) == "changes Page — lines 11-11"
+    assert _row(diff) == "changes Page — line 11"
 
 
 def test_data_file_gets_no_description():
@@ -1284,7 +1284,7 @@ def test_pr47_short_rows_render_on_one_line():
     diff_text = (CASES_DIR / "05-stop-login-loosened" / "change.diff").read_text()
     out = focused_read.render_text(triage_diff(diff_text), None)
     line = next(l for l in out.splitlines() if " src/login.py " in l)
-    assert line.rstrip().endswith("authentication module, matched `is_authorized` — lines 6-6"), line
+    assert line.rstrip().endswith("authentication module, matched `is_authorized` — line 6"), line
 
 
 def test_new_file_with_only_authentication_definitions_says_new_file():
@@ -1652,7 +1652,7 @@ def test_a_hunk_that_leaves_no_lines_points_at_its_removed_lines():
     obj = focused_read.to_json_obj(triage_diff(diff), None)
     assert (obj["items"][0]["lines"], obj["items"][0]["lines_side"]) == ("1-1", "old")
     out = focused_read.render_text(triage_diff(diff), None)
-    assert "0-0" not in out and "removed lines 1-1" in out
+    assert "0-0" not in out and "removed line 1" in out
 
 
 def test_a_name_in_a_string_does_not_put_a_file_first():
@@ -2312,7 +2312,7 @@ def test_rename_with_one_changed_line_points_at_that_line():
     )
     items = triage_diff(diff)
     assert [(i["lines"], i["lines_side"]) for i in items] == [("15-15", "new")]
-    assert "lines 15-15" in focused_read.render_text(items)
+    assert "line 15" in focused_read.render_text(items)
 
 
 def test_two_separate_edits_in_one_hunk_span_both():
@@ -2351,7 +2351,7 @@ def test_row_lists_new_starts_then_removed_starts():
     removed = "@@ -40,3 +41,1 @@\n" + " keep = 0\n-gone_41 = 1\n-gone_42 = 2\n"
     one_each = _raw_diff("src/x.py", "@@ -10,1 +10,2 @@", ["+x_10 = 1", " keep = 0"]) + removed
     assert _row(one_each).endswith("lines 10; removed lines 41")
-    assert _row(added).endswith("lines 10-10")
+    assert _row(added).endswith("line 10")
 
 
 # ---------------------------------------------------------------------------
@@ -2363,15 +2363,73 @@ def test_plain_code_value_change_row_says_why_it_is_look():
     diff = _one_hunk("src/crlf.py", [" a = 1", "-b = 2", "+b = 3"])
     row = _row(diff)
     assert row.startswith("changes code; no rule describes the change"), row
-    assert "lines 11-11" in row
+    assert "line 11" in row
     assert "changes code; no rule describes the change" in focused_read.render_text(triage_diff(diff))
 
 
-def test_data_change_row_says_data_changed():
-    diff = _one_hunk("config.yaml", [" name: app", "-retries: 2", "+retries: 3"])
-    row = _row(diff)
-    assert row.startswith("data changed"), row
-    assert "data changed" in focused_read.render_text(triage_diff(diff))
+@pytest.mark.parametrize(
+    "path, fmt",
+    [
+        ("config.json", "JSON"),
+        ("config.yml", "YAML"),
+        ("config.yaml", "YAML"),
+        ("settings.toml", "TOML"),
+        ("data/prices.csv", "CSV"),
+        ("data/prices.tsv", "TSV"),
+        ("layout.xml", "XML"),
+        ("setup.ini", "INI"),
+        ("deps.lock", "lockfile"),
+        ("__snapshots__/view.snap", "snapshot"),
+        ("icons/logo.svg", "SVG"),
+        ("CONFIG.YAML", "YAML"),
+    ],
+)
+def test_data_change_row_names_the_file_format(path, fmt):
+    # An edit to a data file says which values changed, not "data changed".
+    diff = _one_hunk(path, [" name: app", "-retries: 2", "+retries: 3"])
+    items = triage_diff(diff)
+    # A lockfile is Skim whatever it says, so it has no row; every other format is a Look row.
+    if not path.endswith(".lock"):
+        row = _row(diff)
+        assert row.startswith(f"changes {fmt} values"), row
+        assert f"changes {fmt} values" in focused_read.render_text(items)
+    assert focused_read.describe_change(focused_read.parse_diff(diff)[0].hunks[0], path).reason == f"Changes {fmt} values."
+    assert "data changed" not in focused_read.render_text(items).lower()
+
+
+def test_every_data_extension_has_a_format_name():
+    extensions = re.search(r"\(([^)]*)\)", focused_read.DATA_FILE_RE.pattern).group(1)
+    expanded = set()
+    for ext in extensions.split("|"):
+        expanded |= {"yml", "yaml"} if ext == "ya?ml" else {ext}
+    assert expanded == set(focused_read.DATA_FORMATS)
+
+
+def test_one_line_range_says_line_and_longer_range_says_lines():
+    # A single changed line reads "line 12", never "lines 12-12", in every output.
+    one = _one_hunk("src/one.py", [" a = 1", "-b = 2", "+b = 3"])
+    items = triage_diff(one)
+    assert items[0]["lines"] == "11-11"
+    text = focused_read.render_text(items)
+    assert " line 11\n" in text and "11-11" not in text
+    html_out = focused_read.render_html(items)
+    assert "line 11" in html_out and "11-11" not in html_out
+    reason = focused_read.to_json_obj(items)["read_order"][0]["reason"]
+    assert reason.endswith(" line 11"), reason
+
+    removed = _raw_diff("src/x.py", "@@ -10,3 +10,2 @@", [" keep = 0", "-gone_11 = 1", " keep = 0"])
+    assert _row(removed).endswith("removed line 11")
+
+    longer = _one_hunk("src/two.py", [" a = 1", "-b = 2", "-c = 3", "+b = 4", "+c = 5"])
+    assert _row(longer).endswith("lines 11-12")
+
+    parts = [
+        make_file_diff(f"src/reminders/r{i}.py", "old_client.send(reminder)", "notify.send(reminder)")
+        for i in range(1, 6)
+    ]
+    rows = focused_read.build_rows(triage_diff("\n".join(parts)))
+    collapsed_text = " ".join(rows[0]["reason_lines"])
+    assert re.search(r"Read r1\.py:\d+;", collapsed_text), collapsed_text
 
 
 # ---------------------------------------------------------------------------

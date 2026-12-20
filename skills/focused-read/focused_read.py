@@ -1901,6 +1901,32 @@ MAX_LISTED_IDENTIFIERS = 6
 # Files whose lines are data, not code: the describers would read values as names.
 DATA_FILE_RE = re.compile(r"\.(json|ya?ml|toml|csv|tsv|xml|ini|lock|snap|svg)$", re.IGNORECASE)
 
+# The format each DATA_FILE_RE extension names, for reasons like "changes JSON values".
+DATA_FORMATS = {
+    "json": "JSON",
+    "yml": "YAML",
+    "yaml": "YAML",
+    "toml": "TOML",
+    "csv": "CSV",
+    "tsv": "TSV",
+    "xml": "XML",
+    "ini": "INI",
+    "lock": "lockfile",
+    "snap": "snapshot",
+    "svg": "SVG",
+}
+
+
+def data_change_reason(path):
+    """The reason for an edit to a data file, named for its format, or None for other files.
+
+    Example: "config/app.yaml" -> "changes YAML values".
+    """
+    match = DATA_FILE_RE.search(path)
+    if not match:
+        return None
+    return f"changes {DATA_FORMATS[match.group(1).lower()]} values"
+
 
 CHANGE_DESCRIBERS = [
     ("identifier_swap", describe_identifier_swap),
@@ -1921,10 +1947,11 @@ def describe_change(hunk, path=""):
     the first that answers wins. Comments are ignored throughout. Data
     files (JSON, YAML, ...) get no description.
 
-    Example: an edited line in config.json -> "Data changed."
+    Example: an edited line in config.json -> "Changes JSON values."
     """
-    if DATA_FILE_RE.search(path):
-        return Signal("look", "Data changed.", "default")
+    data_reason = data_change_reason(path)
+    if data_reason:
+        return Signal("look", data_reason[0].upper() + data_reason[1:] + ".", "default")
     name = enclosing_definition(hunk)
     removed, added = hunk.removed_code, hunk.added_code
     for rule, describer in CHANGE_DESCRIBERS:
@@ -2502,25 +2529,40 @@ def _file_group_reason(file_items, file_status):
         reason_text = "; ".join(phrases)
     elif file_pile == "look":
         # Nothing more specific to say, so give the general reason the file is in Look.
-        reason_text = "data changed" if DATA_FILE_RE.search(path) else "changes code; no rule describes the change"
+        reason_text = data_change_reason(path) or "changes code; no rule describes the change"
     else:
         reason_text = None
     return file_pile, reason_text
+
+
+def _line_range_text(lines):
+    """Say a "start-end" range in words: "lines 1-112", or "line 12" when it is one line."""
+    start, _, end = lines.partition("-")
+    return f"line {start}" if start == end else f"lines {lines}"
+
+
+def _single_line_ref(lines):
+    """A "start-end" range for a file:line reference: "12" when it is one line, else unchanged."""
+    if not lines:
+        return lines
+    start, _, end = lines.partition("-")
+    return start if start == end else lines
 
 
 def _lines_clause(file_items):
     """Say where a file's changes are, for its row in the report.
 
     One hunk gives its range: "lines 10-14", or "removed lines 11-12" when the
-    hunk only removes lines. Several hunks give the line each one starts on:
-    new-file lines first, then removed lines. Example: "lines 8, 30; removed lines 41".
+    hunk only removes lines. A range of one line reads "line 12" or "removed
+    line 12". Several hunks give the line each one starts on: new-file lines
+    first, then removed lines. Example: "lines 8, 30; removed lines 41".
     """
     lined = [i for i in file_items if i["lines"]]
     if not lined:
         return ""
     if len(lined) == 1:
-        label = "removed lines" if lined[0].get("lines_side") == "old" else "lines"
-        return f"{label} {lined[0]['lines']}"
+        removed = "removed " if lined[0].get("lines_side") == "old" else ""
+        return removed + _line_range_text(lined[0]["lines"])
     parts = []
     for side, label in (("new", "lines"), ("old", "removed lines")):
         starts = sorted(_item_start(i) for i in lined if (i.get("lines_side") or "new") == side)
@@ -2632,7 +2674,7 @@ def _row_from_group(chosen_items):
     location = f"{label} ({len(files)} files)"
     line1 = f"Same change in each: {removed_line} removed, {added_line} added."
     line2 = (
-        f"Read {Path(repr_item['file']).name}:{repr_item['lines']}; "
+        f"Read {Path(repr_item['file']).name}:{_single_line_ref(repr_item['lines'])}; "
         f"spot-check {Path(spot_items[0]['file']).name} and {Path(spot_items[1]['file']).name}."
     )
     return {

@@ -1078,7 +1078,8 @@ def enclosing_definition(hunk):
     a code sample from a docstring above the hunk, and drops its indent, so
     the header cannot be told from a real definition. In Python, when the
     file on disk matches the hunk, its parsed definitions decide instead,
-    before any def line the hunk shows (see _file_definition). Comment,
+    before any def line the hunk shows (see _file_definition), and a change
+    no definition in the file holds has no enclosing definition. Comment,
     blank and docstring lines are skipped when looking for the first change.
 
     Example: a hunk whose context shows "def total(items):" above the change -> total.
@@ -1094,8 +1095,11 @@ def enclosing_definition(hunk):
         if name:
             return name
         # A def line shown above the change may belong to a function that
-        # ended before it; the file's own definitions say for sure.
-        return (hunk.new_file_defs and _file_definition(hunk, i)) or last or _header_definition(hunk, i)
+        # ended before it; the file's own definitions say for sure, and
+        # None from them means the change is at the top level.
+        if hunk.new_file_defs:
+            return _file_definition(hunk, i)
+        return last or _header_definition(hunk, i)
     return None
 
 
@@ -1531,11 +1535,14 @@ def _deleted_definition_lines(hunk):
     file says nothing of the context size, so there its own line counts
     decide: it reaches the end only when the new file on disk ends where
     the hunk's new side ends. Without the file it does not, so a partial
-    delete made with -U0 is never read as a whole one.
+    delete made with -U0 is never read as a whole one. A definition the
+    hunk defines again on an added line is replaced, not deleted, so its
+    removed lines still count as changed code.
 
     Example: "-def f():", "-    return token", " ", " def g():" -> {0, 1}.
     """
     body = hunk.body
+    redefined = {_definition_name(t) for i, (k, t) in enumerate(body) if k == "+" and i not in hunk.prose}
     old = [k for k, (kind, _) in enumerate(body) if kind in (" ", "-")]
     changed = [k for k, (kind, _) in enumerate(body) if kind != " "]
     leading = changed[0] if changed else 0
@@ -1573,7 +1580,7 @@ def _deleted_definition_lines(hunk):
                 end = scan + 1
             scan += 1
         lines = [old[k] for k in range(start, end)]
-        if (ended or at_end_of_file) and all(body[k][0] == "-" for k in lines):
+        if (ended or at_end_of_file) and all(body[k][0] == "-" for k in lines) and _definition_name(text) not in redefined:
             deleted.update(lines)
         pos = max(end, pos + 1)
     return deleted
@@ -3440,12 +3447,23 @@ def _group_reason(chosen_items, quoted_chars=MAX_QUOTED_CHARS):
     removed_line = _shorten(_normalized_nonblank(hunk.removed)[0], quoted_chars)
     added_line = _shorten(_normalized_nonblank(hunk.added)[0], quoted_chars)
     repr_item, spot_items = chosen_items[0], chosen_items[1:3]
+    first, second, third = _group_file_names([repr_item["file"]] + [i["file"] for i in spot_items])
     line1 = f"Same change in each: {removed_line} removed, {added_line} added."
-    line2 = (
-        f"Read {Path(repr_item['file']).name}:{_single_line_ref(repr_item['lines'])}; "
-        f"spot-check {Path(spot_items[0]['file']).name} and {Path(spot_items[1]['file']).name}."
-    )
+    line2 = f"Read {first}:{_single_line_ref(repr_item['lines'])}; spot-check {second} and {third}."
     return [line1, line2]
+
+
+def _group_file_names(paths):
+    """Short names for the files a collapsed group quotes: each file's name,
+    or, when two of them share a name, each path below the folder they share.
+
+    Example: ["api/a/handler.py", "api/b/handler.py"] -> ["a/handler.py", "b/handler.py"].
+    """
+    names = [Path(p).name for p in paths]
+    if len(set(names)) == len(names):
+        return names
+    common = os.path.commonpath([str(Path(p).parent) for p in paths])
+    return [os.path.relpath(p, common).replace(os.sep, "/") if common else p for p in paths]
 
 
 def _row_from_group(chosen_items):

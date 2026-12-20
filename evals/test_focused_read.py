@@ -589,6 +589,14 @@ def test_four_plus_identical_hunks_collapse_to_one_row():
     assert f"spot-check {spot1} and {spot2}." in collapsed_text
 
 
+def test_a_collapsed_row_tells_files_with_the_same_name_apart():
+    parts = [make_file_diff(f"api/{name}/handler.py", "log(old)", "log(new)") for name in ("cart", "items", "users", "zones")]
+    rows = focused_read.build_rows(triage_diff("\n".join(parts)))
+    assert len(rows) == 1
+    text = " ".join(rows[0]["reason_lines"])
+    assert "Read cart/handler.py:" in text and "spot-check items/handler.py and users/handler.py." in text, text
+
+
 def test_stop_file_multiple_hunks_same_reason_collapses_to_one_row():
     diff_text = (
         "diff --git a/apps/cli/src/stages.test.ts b/apps/cli/src/stages.test.ts\n"
@@ -3167,6 +3175,25 @@ def test_renaming_a_function_while_removing_its_credential_check_still_matches()
     assert "auth_content" in all_rules_fired(triage_diff(diff)) or "auth_module" in all_rules_fired(triage_diff(diff))
 
 
+def test_rewriting_a_whole_function_without_its_credential_check_still_stops():
+    # git shows the whole old body removed and the new one added, but login() stays.
+    diff = _one_hunk("src/auth.py", [
+        " import os",
+        "-def login(request):",
+        "-    if not check(request.access_token):",
+        "-        raise Denied()",
+        "-    return ok()",
+        "+def login(request):",
+        "+    return ok()",
+        " ",
+        " ",
+        " def other():",
+    ])
+    rule, pile = _rule_and_pile(diff)
+    assert rule.startswith("auth_") and pile == "stop", rule
+    assert "removes login" not in _row(diff)
+
+
 def test_deleting_a_whole_definition_at_the_end_of_a_file_is_not_a_credential_change():
     diff = _raw_diff("src/detect.py", "@@ -10,5 +10,3 @@", [
         "     return found",
@@ -3313,6 +3340,20 @@ def test_a_python_change_names_the_function_it_is_in_from_the_file_on_disk(tmp_p
     _write(repo, "pkg/utils.py", text.replace("            values,\n", "            values, strict=True,\n"))
     _git(repo, "add", "-A")
     assert _row(_staged_patch(repo)).startswith("changes solve,"), _row(_staged_patch(repo))
+
+
+@needs_git
+def test_a_module_level_python_change_below_a_function_is_not_named_after_it(tmp_path, monkeypatch):
+    text = "def setup():\n    return 1\n\nrun(old)\n"
+    repo = _new_repo(tmp_path, {"app/main.py": text})
+    _write(repo, "app/main.py", text.replace("run(old)", "run(new)"))
+    _git(repo, "add", "-A")
+    diff = _staged_patch(repo)
+    # The def line is in the context above the change.
+    assert " def setup():" in diff
+    monkeypatch.chdir(repo)
+    # The file on disk puts run(new) at the top level, outside setup().
+    assert "setup" not in _row(diff), _row(diff)
 
 
 @needs_git

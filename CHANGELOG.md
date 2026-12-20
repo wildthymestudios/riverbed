@@ -147,10 +147,11 @@ All notable changes to Riverbed are listed here. The format follows
   that a hunk deletes whole, such as a removed `has_credential_content()`
   that called `credential_matches()`. Deleted code cannot run, and its
   callers change in hunks of their own. Removing a credential check from a
-  function that stays is still a match. A hunk at the top of a file no
-  longer assumes git's 3 lines of context: it counts as reaching the end
-  of the file only when the file on disk ends where the hunk does, so a
-  partial delete in a diff made with `-U0` keeps its flag.
+  function that stays is still a match, also when the change rewrites the
+  whole function and git shows it removed and added again. A hunk at the
+  top of a file no longer assumes git's 3 lines of context: it counts as
+  reaching the end of the file only when the file on disk ends where the
+  hunk does, so a partial delete in a diff made with `-U0` keeps its flag.
 - focused-read: the authentication Look no longer fires in test files,
   where tests that use auth helpers or set dummy credentials
   (`os.environ["PAYMENTS_API_KEY"] = "x"`) are just tests. It fires
@@ -179,6 +180,10 @@ All notable changes to Riverbed are listed here. The format follows
   statement a test `.sql` file runs still counts.
 - focused-read: a hunk that deletes a function whole reads "removes
   has_credential_content" instead of listing it under "changes".
+- focused-read: a row for the same change in 4 or more files names files
+  that share a name by their path below the folder they share ("Read
+  cart/handler.py:1; spot-check items/handler.py and users/handler.py.")
+  instead of "handler.py" three times.
 
 - focused-read: empty or unreadable input exits 1 with a message on
   stderr instead of an empty report.

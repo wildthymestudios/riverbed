@@ -46,7 +46,10 @@ the old file. A change to one line reads `line 12`. A file with several
 changes gives the line each one starts on. A row names what changed: functions,
 classes and top-level names it adds, changes or removes, at most three of
 one kind and five line numbers, then how many more there are (`and 6
-more`, `+46 more`). When no name can be found it says `changes code`. A
+more`, `+46 more`). In Python, a change below a def line the diff
+doesn't show is named from the file on disk, when the script runs in the
+repository and the file matches the diff. When no name can be found it
+says `changes code`. A
 row takes at most four lines, and no line of it is wider than 100
 characters: a long path gets a line of its own, with the reason below it.
 The last line says what can be skimmed, by kind, naming up to three files

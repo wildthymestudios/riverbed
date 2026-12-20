@@ -39,7 +39,8 @@ matters.
    into the same script command instead.
    Do not change into the skill's folder first. `git diff` would then read
    that folder instead of the change you were asked to review.
-   Add `--html out.html` if a shareable report is useful.
+   Add `--html out.html` if a shareable report is useful. It writes the
+   file and prints nothing else unless `--text` is given too.
    If you don't have a one-line task description, omit `--task`. The
    script then says so instead of guessing one.
    If the script exits with a nonzero status, show its stderr to the

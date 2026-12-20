@@ -12,9 +12,10 @@ All notable changes to Riverbed are listed here. The format follows
 - README: install steps for any agent come first, then how to use it
   with your agent (Codex included); the Claude Code plugin moved to its
   own section. The intro no longer names Claude Code.
-- The focused-read comment on pull requests says to have your agent run
-  the focused-read skill, with `/riverbed:focused-read` as the Claude Code
-  command.
+- The focused-read comment on pull requests says the sort is by rules
+  only, which can miss risky changes, and to have your agent run the
+  focused-read skill for a full read, with `/riverbed:focused-read` as the
+  Claude Code command.
 - focused-read: clearer labels for authentication matches. The rules
   match credential names in the code (`apiKey`, `accessToken`, cookies,
   auth headers), which cannot tell a user signing in from code calling an
@@ -146,7 +147,10 @@ All notable changes to Riverbed are listed here. The format follows
   that a hunk deletes whole, such as a removed `has_credential_content()`
   that called `credential_matches()`. Deleted code cannot run, and its
   callers change in hunks of their own. Removing a credential check from a
-  function that stays is still a match.
+  function that stays is still a match. A hunk at the top of a file no
+  longer assumes git's 3 lines of context: it counts as reaching the end
+  of the file only when the file on disk ends where the hunk does, so a
+  partial delete in a diff made with `-U0` keeps its flag.
 - focused-read: the authentication Look no longer fires in test files,
   where tests that use auth helpers or set dummy credentials
   (`os.environ["SQUARE_ACCESS_TOKEN"] = "x"`) are just tests. It fires
@@ -201,7 +205,14 @@ All notable changes to Riverbed are listed here. The format follows
   "changes code"; a data file names its format, such as "changes JSON
   values". The hunk's own reason reads "Changes NAME." or "Changes code."
   without "no rule describes the change". In Python, git's hunk header is
-  still not used, since it is often a code sample from a docstring.
+  still not used, since it is often a code sample from a docstring. When
+  the script runs in the repository and the file on disk matches the
+  hunk, the enclosing def or class is read from the file instead
+  ("changes _solve_generator").
+- focused-read: `--html OUT` writes the report to OUT and prints nothing
+  else, unless `--text` is given too. It used to print the JSON as well.
+- focused-read: without `--task`, the task line reads "(not provided; pass
+  --task to include it)".
 - focused-read: a change inside a bracketed import list (Python's
   `from x import (` and Go's `import (`) is Skim as imports.
 - focused-read: new Go and Rust functions read as new functions ("adds

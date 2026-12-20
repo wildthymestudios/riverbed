@@ -3028,8 +3028,8 @@ def test_row_names_one_or_two_matched_identifiers():
 def test_a_reason_keeps_the_case_of_an_acronym():
     diff = _one_hunk(".github/workflows/x.yml", ["-    runs-on: ubuntu-22.04", "+    runs-on: ubuntu-latest"])
     assert _row(diff).startswith("CI configuration,")
-    assert focused_read._lower_first("Changes JSON values") == "changes JSON values"
-    assert focused_read._lower_first("IPC transport") == "IPC transport"
+    assert focused_read.lower_first("Changes JSON values") == "changes JSON values"
+    assert focused_read.lower_first("IPC transport") == "IPC transport"
 
 
 def test_broad_except_does_not_match_prose_in_markdown():
@@ -3261,3 +3261,26 @@ def test_specific_phrases_count_toward_the_three_name_cap():
 def test_one_more_function_is_singular():
     hunks = [_hunk_at(10 + 30 * i, [" ", f"+def helper_{i}(x):", f"+    return x + {i}"]) for i in range(4)]
     assert _row(_file("src/four.py", *hunks)).startswith("adds helper_0(), helper_1(), helper_2() and 1 more function,")
+
+
+# ---------------------------------------------------------------------------
+# A reason that follows another keeps the case of an acronym.
+# ---------------------------------------------------------------------------
+
+
+def test_lowercasing_a_reason_keeps_acronyms_and_mixed_case_words():
+    # Ordinary first words are lowercased; acronyms and words with a later capital keep their case.
+    assert focused_read.lower_first("Changes Page") == "changes Page"
+    assert focused_read.lower_first("References authentication") == "references authentication"
+    for text in ("CI or deployment configuration", "API key", "SQL statement", "JSON values",
+                 "YAML values", "HTTP client", "IPv6 address", "displayUserSignups changed"):
+        assert focused_read.lower_first(text) == text
+    # In a report: a CI workflow row reads "CI ...", never "cI ...", in text, HTML and JSON.
+    diff = make_file_diff(".github/workflows/ci.yml", "    runs-on: ubuntu-22.04", "    runs-on: ubuntu-24.04")
+    items = triage_diff(diff)
+    text = focused_read.render_text(items, "bump runner")
+    html_out = focused_read.render_html(items, "bump runner")
+    reason = focused_read.to_json_obj(items, "bump runner")["read_order"][0]["reason"]
+    assert "CI configuration" in text and "cI " not in text, text
+    assert "CI configuration" in html_out and "cI " not in html_out
+    assert reason.startswith("CI configuration"), reason

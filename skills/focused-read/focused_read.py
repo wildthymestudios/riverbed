@@ -2540,14 +2540,21 @@ RULE_TO_PHRASE = {
 }
 
 
-def _lower_first(text):
-    """Lowercase a reason's first letter so it can sit mid-row, unless its
-    first word is an acronym or a name that keeps its case.
+# The first word of a text: letters, digits and the characters names use.
+FIRST_WORD_RE = re.compile(r"[\w.'-]*")
 
-    Example: "Changes JSON values" -> "changes JSON values"; "CI configuration" stays.
+
+def lower_first(text):
+    """Lowercase a reason's first letter so it can follow another in a row.
+
+    A first word that is an acronym or has another capital after its first
+    letter keeps its case.
+
+    Example: "Changes Page" -> "changes Page"; "CI or deployment
+    configuration" and "JSON values" stay as they are.
     """
-    first = re.match(r"[^\s,;:]*", text).group(0)
-    if len(first) > 1 and not first[1:].islower():
+    word = FIRST_WORD_RE.match(text).group(0)
+    if any(c.isupper() for c in word[1:]):
         return text
     return text[:1].lower() + text[1:]
 
@@ -2575,7 +2582,7 @@ def _canonical_phrase(item, file_status):
         return None
     if rule in DESCRIBER_RULES and not reason.startswith(LOWERCASE_OPENINGS):
         return reason
-    return _lower_first(reason)
+    return lower_first(reason)
 
 
 # A reason from matched_reason: the rule's label, then what it matched.
@@ -2643,7 +2650,7 @@ def _matched_phrase(label, names):
     -> a phrase that reads "references authentication or credentials,
     matched `accessToken`".
     """
-    return _NamesPhrase(f"{_lower_first(label)}, matched ", [f"`{n}`" for n in names])
+    return _NamesPhrase(f"{lower_first(label)}, matched ", [f"`{n}`" for n in names])
 
 
 # "Changes NAME; ..." or "Changes NAME." from describe_identifiers / the default.
@@ -2729,7 +2736,7 @@ def _file_group_reason(file_items, file_status):
         elif rule in SPECIFIC_DESCRIBER_RULES:
             phrase = it["reason"].rstrip(".")
             if phrase.startswith(LOWERCASE_OPENINGS):
-                phrase = _lower_first(phrase)
+                phrase = lower_first(phrase)
             if phrase not in specific:
                 specific.append(phrase)
                 subject = _specific_subject(phrase)

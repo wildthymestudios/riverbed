@@ -114,11 +114,16 @@ All notable changes to Riverbed are listed here. The format follows
   `deploy_config`, "Deployment configuration". Both are Stop. Anything that
   matches on the rule name `deploy_config` for a workflow file needs
   updating.
+- focused-read: a reason keeps the case of a first word that is an acronym
+  or has another capital after its first letter. "CI or deployment
+  configuration" no longer reads "cI or deployment configuration", and
+  the same holds for API, SQL, JSON, YAML, HTTP and names such as
+  `displayUserSignups`. Ordinary first words are still lowercased, as in
+  "changes Page". This applies to rows in text, HTML, the pull request
+  comment and the `reason` of rows in JSON `read_order`.
 
 ### Fixed
 
-- focused-read: a reason that starts with an acronym keeps its case in a
-  row: "CI configuration", not "cI configuration".
 - focused-read: `broad_except` no longer matches prose in Markdown and
   other docs files, such as a changelog line that quotes `except
   Exception:`.

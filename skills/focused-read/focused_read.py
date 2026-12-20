@@ -1313,7 +1313,9 @@ def credential_matches(hunk, rules):
     Reads names (identifiers, and one-word strings such as a header name) on
     changed code lines, and the name of an existing function the change sits
     in: a change inside is_authorized() changes who is authorized. (A function
-    the hunk adds is a name, not content.) Ignores comments, docstrings, imports and prose in
+    the hunk adds is a name, not content.) A definition the hunk deletes
+    whole is skipped: code that is gone cannot run, and every caller it had
+    changes too, in a hunk of its own. Ignores comments, docstrings, imports and prose in
     strings, so log("login failed") is not a match. A bare "token"
     is not enough (a cancellation token, a count of model tokens); it needs a
     qualifier such as access, refresh, id or session.
@@ -1324,9 +1326,10 @@ def credential_matches(hunk, rules):
     cfg = rule(rules, "sign_in")
     words, pairs = set(cfg["content_words"]), cfg["content_pairs"]
     added_definitions = {_definition_name(t) for i, (k, t) in enumerate(hunk.body) if k == "+" and i not in hunk.prose}
+    deleted = _deleted_definition_lines(hunk)
     found, seen = [], set()
     for i, line in hunk.changed_code():
-        if _is_import_line(line):
+        if _is_import_line(line) or i in deleted:
             continue
         for name in _line_names(line):
             if name in seen:
@@ -1335,10 +1338,58 @@ def credential_matches(hunk, rules):
             if name not in added_definitions and _words_match(_name_words(name), words, pairs, adjacent=True):
                 found.append(hunk.match_at(name, i))
     enclosing = enclosing_definition(hunk)
-    if enclosing and enclosing not in added_definitions and enclosing not in seen:
+    deleted_definitions = {_definition_name(hunk.body[i][1]) for i in deleted}
+    if enclosing and enclosing not in added_definitions | deleted_definitions and enclosing not in seen:
         if _words_match(_name_words(enclosing), words, pairs, adjacent=True):
             found.append({"name": enclosing, "line": None, "where": "enclosing"})
     return found
+
+
+CLOSING_LINE_RE = re.compile(r"^\s*[)}\]]+[;,]?\s*$")
+
+
+def _indent(line):
+    return len(line) - len(line.lstrip())
+
+
+def _deleted_definition_lines(hunk):
+    """Indexes into hunk.body of every definition the hunk deletes whole:
+    the definition line, any decorators right above it, and its body. The
+    body is every line after it that is blank or indented deeper, up to the
+    last such line that is not blank, plus a closing bracket line at the
+    definition's own indent. A definition counts only when all of those
+    lines are removed. The hunk must show where the body ends: a body that
+    runs to the end of the hunk may go on past it.
+
+    Example: "-def f():", "-    return token", " ", " def g():" -> {0, 1}.
+    """
+    body = hunk.body
+    deleted = set()
+    i = 0
+    while i < len(body):
+        kind, text = body[i]
+        if kind != "-" or i in hunk.prose or not _definition_name(text):
+            i += 1
+            continue
+        start = i
+        while start > 0 and body[start - 1][0] == "-" and body[start - 1][1].strip().startswith("@") and _indent(body[start - 1][1]) == _indent(text):
+            start -= 1
+        level = _indent(text)
+        # end is one past the definition's last non-blank line; blank lines after it don't count.
+        end = scan = i + 1
+        while scan < len(body):
+            line = body[scan][1]
+            if line.strip() and _indent(line) <= level:
+                if CLOSING_LINE_RE.match(line) and _indent(line) == level:
+                    end = scan + 1
+                break
+            if line.strip():
+                end = scan + 1
+            scan += 1
+        if scan < len(body) and all(body[k][0] == "-" for k in range(start, end)):
+            deleted.update(range(start, end))
+        i = end
+    return deleted
 
 
 def _sign_in_definitions(hunk, cfg):
@@ -1436,7 +1487,8 @@ def detect_drop_column(hunk, path, rules):
     Hunk.code_view, so a comment or docstring is not a Stop. SQL in a string
     counts only when the string or the line starts with it, so a sentence
     that says "drop column" doesn't. Documentation files are skipped. In a
-    .sql file, DROP COLUMN counts anywhere. The column name comes from the
+    test file, SQL is test input, so only a migration call counts there. In
+    a .sql file, DROP COLUMN counts anywhere. The column name comes from the
     statement or call that matched, not from other text in the hunk.
 
     Example: run("ALTER TABLE orders DROP COLUMN legacy_sku") -> "Drops column legacy_sku."
@@ -1448,7 +1500,8 @@ def detect_drop_column(hunk, path, rules):
     lines = hunk.code_view("+")
     added_text = "\n".join(code for _, code in lines)
     found = []
-    for st in _statement_starts(added_text):
+    in_test = _is_test_path(path, rules)
+    for st in [] if in_test else _statement_starts(added_text):
         m = DROP_COLUMN_TRIGGER_RE.match(added_text, st)
         if m:
             found.append((m, "kw"))
@@ -2228,89 +2281,117 @@ MAX_SPLIT_GROUPS = 4
 
 def _group_dir(file_path):
     parent = str(Path(file_path).parent)
-    return "" if parent == "." else parent
+    return "" if parent == "." else parent.replace(os.sep, "/")
 
 
-def _parent_dir(dir_path):
-    if dir_path == "":
-        return None
-    parent = str(Path(dir_path).parent)
-    return "" if parent == "." else parent
+def _common_dir(a, b):
+    """The deepest folder two folders share, or "" when they share none."""
+    common = []
+    for x, y in zip(a.split("/"), b.split("/")):
+        if x != y:
+            break
+        common.append(x)
+    return "/".join(common)
 
 
 def _dir_label(dir_path):
-    return "(root)" if dir_path == "" else dir_path.replace(os.sep, "/") + "/"
+    return dir_path + "/"
+
+
+def _merge_groups(groups, a, b):
+    """Merge the groups in folders a and b into one in the folder they share."""
+    files = groups.pop(a) | groups.pop(b)
+    common = _common_dir(a, b)
+    groups[common] = groups.get(common, set()) | files
+
+
+def _closest_group(groups, d):
+    """The other group whose folder shares the deepest folder with d: on a
+    tie the smaller group, then the first by folder. None when no other
+    group shares a folder with d."""
+    best = None
+    for other in sorted(groups):
+        if other == d:
+            continue
+        common = _common_dir(d, other)
+        if not common:
+            continue
+        key = (-common.count("/") - 1, len(groups[other]))
+        if best is None or key < best[0]:
+            best = (key, other)
+    return best[1] if best else None
 
 
 def _coarsen_groups(file_paths):
-    """Group files by directory, merging lone files up into their parent
-    directory until every group has 2+ files (or can't merge further), then
-    rolling up to shallower prefixes if more than MAX_SPLIT_GROUPS remain.
-    """
-    groups = {}
-    for f in sorted(file_paths):
-        groups.setdefault(_group_dir(f), set()).add(f)
+    """Group files by folder. Returns (groups, others): groups maps a folder
+    to its files, and others lists the files in no group.
 
-    merged = True
-    while merged:
-        merged = False
-        for d in list(groups.keys()):
-            if len(groups[d]) < 2:
-                parent = _parent_dir(d)
-                if parent is None:
-                    continue
-                files = groups.pop(d)
-                groups.setdefault(parent, set()).update(files)
-                merged = True
-                break
+    Files at the top of the repository are others. A folder with one file
+    merges with the group that shares the deepest folder with it (a lone
+    .github/pull_request_template.md joins .github/workflows/ as .github/);
+    when no group shares a folder with it, its file is one of the others.
+    Then, while there are more than MAX_SPLIT_GROUPS groups, the two that
+    share the deepest folder merge; when no two share one, the smallest
+    groups' files become others.
+    """
+    groups, others = {}, []
+    for f in sorted(file_paths):
+        d = _group_dir(f)
+        if d:
+            groups.setdefault(d, set()).add(f)
+        else:
+            others.append(f)
+
+    while True:
+        lone = next((d for d in sorted(groups) if len(groups[d]) < 2), None)
+        if lone is None:
+            break
+        other = _closest_group(groups, lone)
+        if other is None:
+            others.extend(groups.pop(lone))
+        else:
+            _merge_groups(groups, lone, other)
 
     while len(groups) > MAX_SPLIT_GROUPS:
-        promoted = {}
-        any_promoted = False
-        for d, files in groups.items():
-            parent = _parent_dir(d)
-            if parent is None:
-                promoted.setdefault(d, set()).update(files)
-            else:
-                promoted.setdefault(parent, set()).update(files)
-                any_promoted = True
-        groups = promoted
-        if not any_promoted:
-            break
+        pairs = [(a, b) for a in sorted(groups) for b in sorted(groups) if a < b and _common_dir(a, b)]
+        if pairs:
+            a, b = max(pairs, key=lambda p: _common_dir(*p).count("/"))
+            _merge_groups(groups, a, b)
+        else:
+            smallest = min(sorted(groups), key=lambda d: len(groups[d]))
+            others.extend(groups.pop(smallest))
 
-    return groups
+    return groups, sorted(others)
 
 
-def _split_groups(items):
-    """Coherent, multi-file areas (never the repo root) plus the leftover
-    files that only ever coarsen down to the root. Those aren't a real
-    area, so they're reported separately rather than as a "(root)" group.
+def _split_groups(items, rows):
+    """The suggested split: (groups, others). groups is a list of (label,
+    file count) in reading order: the group whose file comes first in READ IN
+    THIS ORDER comes first, and groups with no file there come last. others
+    lists every file in no group, so each file is counted once.
     """
     files = {i["file"] for i in items}
-    groups = _coarsen_groups(files)
-    coherent = {_dir_label(d): len(fs) for d, fs in groups.items() if d != "" and len(fs) >= 2}
-    strays = sorted(groups.get("", set()))
-    return coherent, strays
+    groups, others = _coarsen_groups(files)
+    rank = {row_file: k for k, row_file in enumerate(_files_in_read_order(rows))}
+    def first(d):
+        return min((rank.get(f, len(rank)) for f in groups[d]), default=len(rank)), d
+    return [(_dir_label(d), len(groups[d])) for d in sorted(groups, key=first)], others
 
 
-def _file_groups(items):
-    coherent, _ = _split_groups(items)
-    return coherent
+def _files_in_read_order(rows):
+    """Files in the order READ IN THIS ORDER first shows them, each once."""
+    order = []
+    for row in rows:
+        for f in row["files"]:
+            if f not in order:
+                order.append(f)
+    return order
 
 
-def _files_in_read_order(items):
-    """Every file that has at least one Stop or Look hunk ends up shown
-    somewhere in READ IN THIS ORDER, either as its own row or folded into a
-    cross-file identical-change row. Only Skim-only files are absent.
-    """
-    return {i["file"] for i in items if i["pile"] in ("stop", "look")}
-
-
-def _strays_line(stray_files):
-    n = len(stray_files)
+def _others_line(other_files):
+    n = len(other_files)
     word = "file" if n == 1 else "files"
-    names = ", ".join(sorted(Path(f).name for f in stray_files))
-    return f"plus {n} other {word}: {names}"
+    return f"plus {n} top-level {word}: {', '.join(other_files)}"
 
 
 def _group_letters(n):
@@ -2367,6 +2448,18 @@ RULE_TO_PHRASE = {
 }
 
 
+def _lower_first(text):
+    """Lowercase a reason's first letter so it can sit mid-row, unless its
+    first word is an acronym or a name that keeps its case.
+
+    Example: "Changes JSON values" -> "changes JSON values"; "CI configuration" stays.
+    """
+    first = re.match(r"[^\s,;:]*", text).group(0)
+    if len(first) > 1 and not first[1:].islower():
+        return text
+    return text[:1].lower() + text[1:]
+
+
 def _item_start(item):
     return int(item["lines"].split("-")[0]) if item["lines"] else 0
 
@@ -2390,7 +2483,7 @@ def _canonical_phrase(item, file_status):
         return None
     if rule in DESCRIBER_RULES and not reason.startswith(LOWERCASE_OPENINGS):
         return reason
-    return reason[0].lower() + reason[1:]
+    return _lower_first(reason)
 
 
 # A reason from matched_reason: the rule's label, then what it matched.
@@ -2408,16 +2501,34 @@ def _matched_names(item):
     return []
 
 
+class _NamesPhrase:
+    """A phrase that lists names, such as "changes a, b, c and 4 more". A row
+    can list fewer of them to stay within MAX_ROW_LINES.
+
+    Example: _NamesPhrase("adds ", ["a()", "b()"], more=" functions").text(1)
+    -> "adds a() and 1 more functions".
+    """
+
+    def __init__(self, prefix, names, more=""):
+        self.prefix = prefix
+        self.names = list(names)
+        self.more = more
+
+    def text(self, limit):
+        listed = _join_names(self.names, limit=limit)
+        return self.prefix + listed + (self.more if len(self.names) > limit else "")
+
+
 def _matched_phrase(label, names):
     """A row's phrase for a rule that matched names: its label, lowercased,
     and the names merged across the file's hunks, without line numbers (the
     row gives the lines).
 
     Example: ("References authentication or credentials", ["accessToken"])
-    -> "references authentication or credentials, matched `accessToken`".
+    -> a phrase that reads "references authentication or credentials,
+    matched `accessToken`".
     """
-    listed = _join_names([f"`{n}`" for n in names], limit=NAMES_PER_PHRASE)
-    return f"{label[0].lower()}{label[1:]}, matched {listed}"
+    return _NamesPhrase(f"{_lower_first(label)}, matched ", [f"`{n}`" for n in names])
 
 
 # "Changes NAME; ..." or "Changes NAME." from describe_identifiers / the default.
@@ -2427,6 +2538,7 @@ CHANGES_NAME_RE = re.compile(r"^Changes (?!code\b)([\w$.]+)[;.]")
 SPECIFIC_DESCRIBER_RULES = frozenset({"identifier_swap", "wrapped_in_condition", "return_changed", "added_locals"})
 
 
+# How many names of one kind a row lists before it says "and N more".
 NAMES_PER_PHRASE = 3
 
 
@@ -2442,17 +2554,33 @@ def _new_function_names(items):
     return names
 
 
+def _specific_subject(phrase):
+    """The name a specific describer phrase is about, or None for one about
+    "the code" or "existing code".
+
+    Example: "price's return value changes" -> "price".
+    """
+    if phrase.startswith(("the code ", "puts ")):
+        return None
+    return re.sub(r"'s$", "", phrase.split(" ", 1)[0])
+
+
 def _file_group_reason(file_items, file_status):
-    """One pile and one short reason for every hunk in a file.
+    """One pile and the phrases of one short reason for every hunk in a file.
 
     The file is STOP if any hunk is STOP. The reason has at most one phrase of
     each kind, in this order: rule phrases (assertions removed, new dependency,
-    ...), specific describer phrases (identifier swapped, wrapped in a
+    ...), a specific describer phrase (identifier swapped, wrapped in a
     condition, ...), new functions, the functions or constants changed, new
-    tests. Names are merged across hunks and capped. A test file's helper
+    tests. Names are merged across hunks; the row caps how many it shows. A
+    specific phrase is kept only when it is the file's one: several of them
+    read alike ("a now calls x instead of y", "b now calls x instead of y"),
+    so their names join the "changes" list instead. A test file's helper
     functions are not listed; "new tests" covers them. A file with nothing to
-    say falls back to "changes code; no rule describes the change" (or "data
-    changed" for a data file).
+    say falls back to "changes code; no rule describes the change" (or
+    "changes JSON values" and the like for a data file).
+
+    Returns (pile, phrases): each phrase is a string or a _NamesPhrase.
     """
     stop_items = [i for i in file_items if i["pile"] == "stop"]
     look_items = [i for i in file_items if i["pile"] == "look"]
@@ -2461,7 +2589,9 @@ def _file_group_reason(file_items, file_status):
     path = file_items[0]["file"]
     is_test = file_items[0].get("_is_test", False)
 
-    rule_phrases, specific, changed, new_tests = [], [], [], False
+    rule_phrases, specific, new_tests = [], [], False
+    # Names from "changes NAME" reasons and from specific phrases, in line order.
+    changed, changes_names, specific_names = [], set(), set()
     # Rules whose reasons name what they matched: one phrase per label, names merged.
     matched_by_label = {}
     for it in sorted(primary_items, key=_item_start):
@@ -2473,13 +2603,20 @@ def _file_group_reason(file_items, file_status):
         elif rule in SPECIFIC_DESCRIBER_RULES:
             phrase = it["reason"].rstrip(".")
             if phrase.startswith(LOWERCASE_OPENINGS):
-                phrase = phrase[0].lower() + phrase[1:]
+                phrase = _lower_first(phrase)
             if phrase not in specific:
                 specific.append(phrase)
+                subject = _specific_subject(phrase)
+                if subject:
+                    specific_names.add(subject)
+                    if subject not in changed:
+                        changed.append(subject)
         elif rule in DESCRIBER_RULES or rule == "default":
             m = CHANGES_NAME_RE.match(it["reason"])
-            if m and m.group(1) not in changed:
-                changed.append(m.group(1))
+            if m:
+                changes_names.add(m.group(1))
+                if m.group(1) not in changed:
+                    changed.append(m.group(1))
         elif rule not in RULE_TO_PHRASE and MATCHED_REASON_RE.match(it["reason"]):
             label = MATCHED_REASON_RE.match(it["reason"]).group(1)
             if label not in matched_by_label:
@@ -2495,9 +2632,13 @@ def _file_group_reason(file_items, file_status):
     if file_pile == "look":
         new_tests = new_tests or any(i["rule"] == "new_test_function" for i in look_items)
 
-    # A specific phrase about NAME says the same as "changes NAME" at greater
-    # length, so it is dropped when the row will also say "changes NAME".
-    specific = [ph for ph in specific if re.sub(r"'s$", "", ph.split(" ", 1)[0]) not in changed]
+    if len(specific) > 1:
+        specific = []
+    else:
+        # A specific phrase about NAME says the same as "changes NAME" at greater
+        # length, so it is dropped when the row will also say "changes NAME".
+        specific = [ph for ph in specific if _specific_subject(ph) not in changes_names]
+        changed = [n for n in changed if n in changes_names]
     phrases = list(rule_phrases) + specific
     new_names = [] if is_test else _new_function_names(file_items)
     # "authentication logic" already covers the definitions it matched; their names stay out of the reason.
@@ -2516,23 +2657,18 @@ def _file_group_reason(file_items, file_status):
         elif not phrases and not new_tests:
             phrases.append("new file")
     elif new_names:
-        noun = "function" if len(new_names) == 1 else "functions"
-        listed = _join_names([f"{n}()" for n in new_names], limit=NAMES_PER_PHRASE)
-        phrases.append(f"{'also adds' if file_pile == 'stop' else 'new ' + noun} {listed}" + ("" if file_pile == "stop" else " added"))
+        verb = "also adds " if file_pile == "stop" else "adds "
+        phrases.append(_NamesPhrase(verb, [f"{n}()" for n in new_names], more=" functions"))
     changed = [n for n in changed if n not in new_names]
     if changed and file_status != "added":
-        phrases.append(f"changes {_join_names(changed, limit=NAMES_PER_PHRASE)}")
+        phrases.append(_NamesPhrase("changes ", changed))
     if new_tests and "new tests" not in phrases:
         phrases.append("new tests")
 
-    if phrases:
-        reason_text = "; ".join(phrases)
-    elif file_pile == "look":
+    if not phrases and file_pile == "look":
         # Nothing more specific to say, so give the general reason the file is in Look.
-        reason_text = data_change_reason(path) or "changes code; no rule describes the change"
-    else:
-        reason_text = None
-    return file_pile, reason_text
+        phrases.append(data_change_reason(path) or "changes code; no rule describes the change")
+    return file_pile, phrases
 
 
 def _line_range_text(lines):
@@ -2549,26 +2685,39 @@ def _single_line_ref(lines):
     return start if start == end else lines
 
 
-def _lines_clause(file_items):
+# How many line numbers a row gives before it says "+N more".
+LINES_PER_ROW = 5
+
+
+def _lines_clause(file_items, limit=LINES_PER_ROW):
     """Say where a file's changes are, for its row in the report.
 
-    One hunk gives its range: "lines 10-14", or "removed lines 11-12" when the
-    hunk only removes lines. A range of one line reads "line 12" or "removed
-    line 12". Several hunks give the line each one starts on: new-file lines
-    first, then removed lines. Example: "lines 8, 30; removed lines 41".
+    Each side of the diff with one hunk gives that hunk's range: "lines
+    10-14" or "line 12", and "removed lines 11-12" or "removed line 12" for
+    a hunk that only removes lines. A side with several hunks gives the line
+    each one starts on. New-file lines come first, then removed lines. At
+    most `limit` numbers are given; "+N more" counts the hunks left out.
+    Example: "lines 8, 30; removed line 41", or "lines 8, 30, 52, 77, 90 +3 more".
     """
     lined = [i for i in file_items if i["lines"]]
-    if not lined:
-        return ""
-    if len(lined) == 1:
-        removed = "removed " if lined[0].get("lines_side") == "old" else ""
-        return removed + _line_range_text(lined[0]["lines"])
-    parts = []
-    for side, label in (("new", "lines"), ("old", "removed lines")):
-        starts = sorted(_item_start(i) for i in lined if (i.get("lines_side") or "new") == side)
-        if starts:
-            parts.append(label + " " + ", ".join(str(s) for s in starts))
-    return "; ".join(parts)
+    sides = []
+    for side, label in (("new", ""), ("old", "removed ")):
+        side_items = sorted((i for i in lined if (i.get("lines_side") or "new") == side), key=_item_start)
+        if len(side_items) == 1:
+            sides.append((label, [_line_range_text(side_items[0]["lines"])], True))
+        elif side_items:
+            sides.append((label, [str(_item_start(i)) for i in side_items], False))
+    parts, shown, hidden = [], 0, 0
+    for label, numbers, is_range in sides:
+        room = max(limit - shown, 0)
+        hidden += max(len(numbers) - room, 0)
+        numbers = numbers[:room]
+        shown += len(numbers)
+        if not numbers:
+            continue
+        parts.append(label + (numbers[0] if is_range else "lines " + ", ".join(numbers)))
+    text = "; ".join(parts)
+    return f"{text} +{hidden} more" if hidden else text
 
 
 # Where a file sits in the reading order, within its pile: the code that
@@ -2627,20 +2776,57 @@ def _changed_line_count(file_items):
     return sum(len(it["_hunk"].added) + len(it["_hunk"].removed) for it in file_items if it.get("_hunk") is not None)
 
 
+# A row of the report is at most this many lines.
+MAX_ROW_LINES = 4
+
+
+def _reason_units(phrases, limits, lines_text):
+    """The pieces a row's reason wraps by: one per phrase, ending in its separator, then the lines.
+
+    Example: (["new tests"], [None], "lines 1-5") -> ["new tests,", "lines 1-5"].
+    """
+    texts = [p.text(limit) if isinstance(p, _NamesPhrase) else p for p, limit in zip(phrases, limits)]
+    if lines_text:
+        texts.append(lines_text)
+    return [t + (";" if i < len(phrases) - 1 else ",") if i < len(texts) - 1 else t for i, t in enumerate(texts)]
+
+
+def _fit_reason(phrases, file_items):
+    """The pieces of a row's reason, shortened until the row wraps to at most
+    MAX_ROW_LINES lines. Name lists shrink first, the last list in the row
+    first, down to one name each; then the row gives fewer line numbers; then
+    phrases after the first are left out.
+    """
+    phrases = list(phrases)
+    limits = [NAMES_PER_PHRASE if isinstance(p, _NamesPhrase) else None for p in phrases]
+    line_limit = LINES_PER_ROW
+    while True:
+        units = _reason_units(phrases, limits, _lines_clause(file_items, line_limit))
+        if len(_wrap_units(units)) <= MAX_ROW_LINES:
+            return units
+        shrinkable = [k for k, p in enumerate(phrases) if limits[k] and min(limits[k], len(p.names)) > 1]
+        if shrinkable:
+            k = shrinkable[-1]
+            limits[k] = min(limits[k], len(phrases[k].names)) - 1
+        elif line_limit > 1:
+            line_limit = max(line_limit - 2, 1)
+        elif len(phrases) > 1:
+            phrases.pop()
+            limits.pop()
+        else:
+            return units
+
+
 def _row_from_file(file_path, file_items):
     file_status = file_items[0].get("status", "modified")
-    file_pile, reason_text = _file_group_reason(file_items, file_status)
-    lines_text = _lines_clause(file_items)
-
-    if reason_text and lines_text:
-        composed = f"{reason_text}, {lines_text}"
-    else:
-        composed = reason_text or lines_text
+    file_pile, phrases = _file_group_reason(file_items, file_status)
+    units = _fit_reason(phrases, file_items)
 
     return {
         "pile": file_pile,
         "location": file_path,
-        "reason_lines": [composed] if composed else [],
+        "files": [file_path],
+        "reason_lines": units,
         "sort_key": (file_path, 0),
         "role": file_role(file_path, file_items[0].get("_is_test", False)),
         "size": _changed_line_count(file_items),
@@ -2655,11 +2841,23 @@ def _file_rows(remaining_items):
     return [_row_from_file(file_path, file_items) for file_path, file_items in sorted(by_file.items())]
 
 
+# The longest line of code a row quotes before it cuts the line short.
+MAX_QUOTED_CHARS = 40
+
+
+def _shorten(code):
+    """A line of code short enough to quote in a row: cut at MAX_QUOTED_CHARS, ending in "...".
+
+    Example: a 60-character line -> its first 37 characters and "...".
+    """
+    return code if len(code) <= MAX_QUOTED_CHARS else code[: MAX_QUOTED_CHARS - 3] + "..."
+
+
 def _row_from_group(chosen_items):
     files = [i["file"] for i in chosen_items]
     hunks = [i["_hunk"] for i in chosen_items]
-    removed_line = _normalized_nonblank(hunks[0].removed)[0]
-    added_line = _normalized_nonblank(hunks[0].added)[0]
+    removed_line = _shorten(_normalized_nonblank(hunks[0].removed)[0])
+    added_line = _shorten(_normalized_nonblank(hunks[0].added)[0])
 
     parents = {str(Path(f).parent) for f in files}
     if len(parents) == 1:
@@ -2680,6 +2878,7 @@ def _row_from_group(chosen_items):
     return {
         "pile": "look",
         "location": location,
+        "files": files,
         "reason_lines": [line1, line2],
         "sort_key": (label, 0),
         "role": file_role(files[0], chosen_items[0].get("_is_test", False)),
@@ -2717,10 +2916,7 @@ def _mark_used_elsewhere(rows):
 
 
 # Said under READ IN THIS ORDER when the list is long enough for the order to matter.
-ORDER_NOTE = (
-    "Stops first. Within each pile: code, then config, docs and tests; "
-    "code the rest of this change uses comes first, then bigger changes."
-)
+ORDER_NOTE = "Stops first. Within each pile: code, then config, docs and tests."
 
 
 ORDER_NOTE_MIN_ROWS = 6
@@ -2751,7 +2947,38 @@ def skim_category(item):
     return SKIM_RULE_TO_CATEGORY.get(item.get("rule"), "other")
 
 
-REASON_WRAP_WIDTH = 60
+REASON_WRAP_WIDTH = 72
+
+
+# "and 6 more", "and 6 more functions" and "+6 more": a row does not break a line inside them.
+MORE_RE = re.compile(r"(?:\band |\+)\d+ more(?: functions)?")
+NO_BREAK = "\u00a0"
+
+
+def _wrap_units(units, width=REASON_WRAP_WIDTH):
+    """Wrap a row's reason to width. A piece that fits on the current line
+    goes there; otherwise it starts a new line, so a clause is not split
+    across lines unless it is longer than a line by itself.
+
+    "and 6 more" and "+6 more" stay on one line.
+
+    Example: ["assertions removed or changed,", "lines 162, 218, 663"] at 40
+    -> ["assertions removed or changed,", "lines 162, 218, 663"].
+    """
+    lines, current = [], ""
+    for unit in units:
+        unit = MORE_RE.sub(lambda m: m.group(0).replace(" ", NO_BREAK), unit)
+        if current and len(current) + 1 + len(unit) <= width:
+            current += " " + unit
+            continue
+        if current:
+            lines.append(current)
+        parts = textwrap.wrap(unit, width=width, break_long_words=False, break_on_hyphens=False) or [""]
+        lines.extend(parts[:-1])
+        current = parts[-1]
+    if current:
+        lines.append(current)
+    return [line.replace(NO_BREAK, " ") for line in lines]
 
 
 def render_rows(rows):
@@ -2764,8 +2991,7 @@ def render_rows(rows):
         pile_field = r["pile"].upper().ljust(4)
         loc_field = r["location"].ljust(loc_width)
         prefix = f"  {num_field} {pile_field}  "
-        reason_text = " ".join(r["reason_lines"])
-        wrapped = textwrap.wrap(reason_text, width=REASON_WRAP_WIDTH) or [""]
+        wrapped = _wrap_units(r["reason_lines"]) or [""]
         indent = " " * (len(prefix) + loc_width + 3)
         lines.append(f"{prefix}{loc_field}   {wrapped[0]}")
         for extra in wrapped[1:]:
@@ -2822,26 +3048,22 @@ def _should_show_groups(n_files, n_hunks, groups_counts):
 def render_text(items, task=None):
     n_files = len({i["file"] for i in items})
     n_hunks = _hunk_count(items)
-    groups_counts, stray_files = _split_groups(items)
-    show_groups = _should_show_groups(n_files, n_hunks, groups_counts)
+    rows = build_rows(items)
+    groups, other_files = _split_groups(items, rows)
+    show_groups = _should_show_groups(n_files, n_hunks, groups)
 
     lines = [_task_line(task), "", _files_hunks_header(n_files, n_hunks, show_groups)]
     if show_groups:
-        letters = _group_letters(len(groups_counts))
-        for letter, (label, count) in zip(letters, sorted(groups_counts.items())):
-            file_word = "file" if count == 1 else "files"
-            lines.append(f"  {letter}. {label} ({count} {file_word})")
-        read_order_files = _files_in_read_order(items)
-        footnote_files = [f for f in stray_files if f not in read_order_files]
-        if footnote_files:
-            lines.append(f"  {_strays_line(footnote_files)}")
+        for letter, (label, count) in zip(_group_letters(len(groups)), groups):
+            lines.append(f"  {letter}. {label} ({count} files)")
+        if other_files:
+            lines.append(f"  {_others_line(other_files)}")
 
-    rows = build_rows(items)
     if rows:
         lines.append("")
         lines.append("READ IN THIS ORDER")
         if len(rows) >= ORDER_NOTE_MIN_ROWS:
-            lines.extend("  " + l for l in textwrap.wrap(ORDER_NOTE, width=REASON_WRAP_WIDTH + 20))
+            lines.append("  " + ORDER_NOTE)
         lines.extend(render_rows(rows))
 
     skims = [i for i in items if i["pile"] == "skim"]
@@ -2853,21 +3075,18 @@ def render_text(items, task=None):
 def render_html(items, task=None):
     n_files = len({i["file"] for i in items})
     n_hunks = _hunk_count(items)
-    groups_counts = _file_groups(items)
-    show_groups = _should_show_groups(n_files, n_hunks, groups_counts)
+    rows = build_rows(items)
+    groups, other_files = _split_groups(items, rows)
+    show_groups = _should_show_groups(n_files, n_hunks, groups)
     header = _files_hunks_header(n_files, n_hunks, show_groups)
 
     if show_groups:
-        letters = _group_letters(len(groups_counts))
-        li = "".join(
-            f"<li><code>{html.escape(label)}</code> ({count} {'file' if count == 1 else 'files'})</li>"
-            for letter, (label, count) in zip(letters, sorted(groups_counts.items()))
-        )
-        groups_html = f"<p>{html.escape(header)}</p><ol>{li}</ol>"
+        li = "".join(f"<li><code>{html.escape(label)}</code> ({count} files)</li>" for label, count in groups)
+        others = f"<p>{html.escape(_others_line(other_files))}</p>" if other_files else ""
+        groups_html = f"<p>{html.escape(header)}</p><ol type=\"a\">{li}</ol>{others}"
     else:
         groups_html = f"<p>{html.escape(header)}</p>"
 
-    rows = build_rows(items)
     rows_html = ""
     if rows:
         li = "".join(
@@ -2905,11 +3124,11 @@ def _json_items(items):
 def to_json_obj(items, task=None):
     n_files = len({i["file"] for i in items})
     n_hunks = _hunk_count(items)
-    groups_counts = _file_groups(items)
-    show_groups = _should_show_groups(n_files, n_hunks, groups_counts)
-    groups = [{"label": label, "files": count} for label, count in sorted(groups_counts.items())] if show_groups else []
-
     rows = build_rows(items)
+    split, _ = _split_groups(items, rows)
+    show_groups = _should_show_groups(n_files, n_hunks, split)
+    groups = [{"label": label, "files": count} for label, count in split] if show_groups else []
+
     read_order = [
         {"pile": r["pile"], "location": r["location"], "reason": " ".join(r["reason_lines"])}
         for r in rows

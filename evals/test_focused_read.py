@@ -398,7 +398,7 @@ def test_split_grouping_matches_real_project_shape():
 
 
 def test_strays_become_footnote_not_root_group():
-    """engine/src (many files), engine/src/prompts (2 files), and two
+    """engine/src (many files), engine/prompts (2 files), and two
     unrelated strays (a cli test and a changelog) must produce two coherent
     lettered groups, never a "(root)" group, and never a stray shown as
     its own single-file group. Both strays are named in the footnote, the
@@ -418,11 +418,11 @@ def test_strays_become_footnote_not_root_group():
         )
     for i in range(1, 3):
         parts.append(
-            f"diff --git a/engine/src/prompts/p{i}.md b/engine/src/prompts/p{i}.md\n"
+            f"diff --git a/engine/prompts/p{i}.md b/engine/prompts/p{i}.md\n"
             f"new file mode 100644\n"
             f"index 0000000..{i + 100:07x}\n"
             f"--- /dev/null\n"
-            f"+++ b/engine/src/prompts/p{i}.md\n"
+            f"+++ b/engine/prompts/p{i}.md\n"
             f"@@ -0,0 +1,1 @@\n"
             f"+Prompt {i}\n"
         )
@@ -452,7 +452,7 @@ def test_strays_become_footnote_not_root_group():
 
     assert "Consider splitting it:" in out
     assert "engine/src/ (11 files)" in out
-    assert "engine/src/prompts/ (2 files)" in out
+    assert "engine/prompts/ (2 files)" in out
     assert len(obj["groups"]) == 2
 
     # the two strays never get their own lettered group...
@@ -470,7 +470,7 @@ def test_strays_become_footnote_not_root_group():
 
 
 def test_footnote_names_every_file_in_no_group():
-    """engine/src (coherent group), engine/src/prompts (coherent group),
+    """engine/src (coherent group), engine/prompts (coherent group),
     apps/cli/src/stages.test.ts (a Stop hunk, and a stray since it has no
     sibling in its directory), and CHANGELOG.md (a stray, Skim, no sibling
     either). stages.test.ts shows up as its own STOP row and is also named
@@ -489,11 +489,11 @@ def test_footnote_names_every_file_in_no_group():
         )
     for i in range(1, 3):
         parts.append(
-            f"diff --git a/engine/src/prompts/p{i}.md b/engine/src/prompts/p{i}.md\n"
+            f"diff --git a/engine/prompts/p{i}.md b/engine/prompts/p{i}.md\n"
             f"new file mode 100644\n"
             f"index 0000000..{i + 100:07x}\n"
             f"--- /dev/null\n"
-            f"+++ b/engine/src/prompts/p{i}.md\n"
+            f"+++ b/engine/prompts/p{i}.md\n"
             f"@@ -0,0 +1,1 @@\n"
             f"+Prompt {i}\n"
         )
@@ -523,7 +523,7 @@ def test_footnote_names_every_file_in_no_group():
 
     assert "Consider splitting it:" in out
     assert "engine/src/ (10 files)" in out
-    assert "engine/src/prompts/ (2 files)" in out
+    assert "engine/prompts/ (2 files)" in out
     assert "STOP  apps/cli/src/stages.test.ts" in out
     assert "plus 2 other files: CHANGELOG.md, apps/cli/src/stages.test.ts" in out
 
@@ -2945,8 +2945,8 @@ READ IN THIS ORDER
    3. STOP  evals/test_focused_read.py            assertions removed or changed;
                                                   a credential-looking value was added (ghp_ key),
                                                   lines 162, 218, 663, 698, 773 +10 more
-   4. LOOK  skills/focused-read/focused_read.py   adds changed_lines() and 29 more definitions;
-                                                  changes DIFF_HEADER_RE and 12 more;
+   4. LOOK  skills/focused-read/focused_read.py   adds changed_lines() and 31 more definitions;
+                                                  changes DIFF_HEADER_RE and 13 more;
                                                   removes has_credential_content,
                                                   lines 48, 125, 190, 383, 451 +46 more
    5. LOOK  skills/focused-read/rules.json        changes JSON values, lines 47, 109, 193, 234, 265
@@ -3297,6 +3297,7 @@ def test_word_and_fake_values_in_a_test_file_are_not_credentials():
         '+\t\t\tname: "kept a token after a lock timeout",',
         '+\t\t\tsetKeyring(t, gh.Credential{Token: "old-access", RefreshToken: "old-refresh"})',
         '+\t\t\tclient := New(token: "fake-token", api_key: "new-api-key-2", password: "placeholder")',
+        '+\t\t\tcache := Cache{RefreshToken: "old-cache-refresh-fixture-20261220"}',
     ])
     fired = all_rules_fired(triage_diff(fixture))
     assert not {"secret_value", "test_secret_value"} & fired, fired
@@ -3322,11 +3323,14 @@ def test_a_build_folder_is_generated_only_when_it_holds_build_output():
 
     # Hand-written CI under build/, as in microsoft/vscode, is CI configuration.
     assert rule_for("build/azure-pipelines/cli/cli-compile.yml") == "ci_config"
+    assert rule_for("build/pipeline.yml") == "ci_config"
     assert rule_for("azure-pipelines.yml") == "ci_config"
     assert rule_for(".gitlab-ci.yml") == "ci_config"
     # A test is a test wherever it sits.
     diff = _file("build/lib/test/privilegedConnections.test.ts", _hunk_at(0, ["+test('keeps the token out', () => {", "+  expect(x).toBe(1);", "+});"]), new=True)
     assert {i["pile"] for i in triage_diff(diff)} == {"look"}
+    in_output = _one_hunk("build/outputs/test/test_app.py", [" def test_app():", "-    assert run() == 1", "+    run()"])
+    assert all_rules_fired(triage_diff(in_output)) >= {"removed_assertion"}
     # Build output is still generated.
     for path in ("build/libs/app.jar", "build/outputs/apk/app.txt", "dist/app.js", "src/api.min.js"):
         assert rule_for(path) == "generated", path
@@ -3366,6 +3370,15 @@ def test_rows_name_what_changed_instead_of_saying_no_rule_describes_it():
     py_import = _one_hunk("app/utils.py", ["-from contextlib import AsyncExitStack", "+from contextlib import (", "+    AbstractContextManager,", "+    AsyncExitStack,", "+)"])
     assert triage_diff(go_import)[0]["rule"] == "import_only"
     assert triage_diff(py_import)[0]["rule"] == "import_only"
+    # A list can close on the line of its last name; code after it is code.
+    py_inline = _one_hunk("app/utils.py", [" from a import (", "-    b)", "+    b, c)", " ", "-refresh()", "+refresh(c)"])
+    assert triage_diff(py_inline)[0]["rule"] != "import_only"
+    # Other names a hunk adds next to a new function, and a function deleted next to another change.
+    mixed_new = _one_hunk("app/values.py", [" import os", "+VALUE = 1", "+", "+def new():", "+    return VALUE"])
+    assert _row(mixed_new).startswith("adds new() and VALUE")
+    mixed_gone = _one_hunk("app/values.py", [" import os", "-VALUE = 1", "+VALUE = 2", " ", "-def gone():", "-    return VALUE", " ", " ", " def kept():"])
+    row = _row(mixed_gone)
+    assert "changes VALUE" in row and "removes gone" in row, row
     # Go and Rust functions are new functions too, and a test file with no new tests names its helpers.
     go_new = _one_hunk("pkg/factory/default_test.go", [" }", "+func (c *recordingConfig) SetErrOut(w io.Writer) {", "+\tc.errOut = w", "+}"])
     assert _row(go_new) == "adds SetErrOut(), lines 11-13"
@@ -3398,6 +3411,17 @@ def test_no_printed_row_line_is_wider_than_the_text_width():
     assert path_row[1].index(path_row[1].strip()) == path_row[0].index(long_path)
     # A short path keeps its reason on the same line.
     assert any(b[0].rstrip().endswith("line 11") or "changes alpha" in b[0] for b in rows)
+
+
+def test_a_collapsed_row_with_long_file_names_stays_within_the_width():
+    long = "a_file_name_long_enough_to_fill_most_of_a_line_on_its_own_and_then_some_more_text_v{}.py"
+    diff = "".join(
+        _file(f"src/{long.format(n)}", _hunk_at(10, ["     x = 1", "-    run(old_name)", "+    run(new_name)"])) for n in range(4)
+    )
+    report = focused_read.render_text(triage_diff(diff), "rename")
+    for block in _row_blocks(report):
+        assert len(block) <= focused_read.MAX_ROW_LINES, "\n".join(block)
+        assert all(len(line) <= focused_read.TEXT_WIDTH for line in block), "\n".join(block)
 
 
 def test_a_delete_statement_inside_a_string_in_a_test_is_not_a_stop():
@@ -3436,6 +3460,9 @@ def test_no_split_group_is_a_folder_that_holds_another_group():
     groups, others = focused_read._coarsen_groups(paths)
     assert sorted(groups) == ["internal/authflow", "internal/config", "pkg/cmd/factory"]
     assert others == ["internal/gh/gh.go"]
+    # A folder with files of its own takes in the folders inside it.
+    groups, _ = focused_read._coarsen_groups(["src/a.py", "src/b.py", "src/sub/c.py", "src/sub/d.py", "lib/e.py", "lib/f.py"])
+    assert sorted(groups) == ["lib", "src"]
     for a in groups:
         for b in groups:
             assert a == b or not b.startswith(a + "/"), (a, b)

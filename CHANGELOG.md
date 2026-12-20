@@ -94,9 +94,10 @@ All notable changes to Riverbed are listed here. The format follows
 - focused-read: the suggested split counts every file. A folder with one
   file joins the group that shares the deepest folder with it, so
   `.github/pull_request_template.md` and two workflows make `.github/ (3
-  files)`. A folder never joins a group when the folder they share holds
-  another group, so the split does not show `internal/ (3 files)` next to
-  `internal/config/ (5 files)`. Files in no group are listed by path after
+  files)`. No group's folder holds another group: a folder's group takes
+  in the folders inside it (`src/` and `src/sub/` make one `src/`
+  group), and a lone file stays out of a group when joining would make
+  `internal/ (3 files)` next to `internal/config/ (5 files)`. Files in no group are listed by path after
   the groups, as "plus 4 other files: ...", or "top-level files" when all
   of them are, even when they also have a row. Groups are listed in
   reading order. The HTML report lists those files too.
@@ -160,7 +161,9 @@ All notable changes to Riverbed are listed here. The format follows
 - focused-read: the generated rule no longer matches every `build/`
   folder. A file there is generated only when it is build output (`.jar`,
   `.class`, `.o`, `.map` and the like, or anything under `build/outputs/`,
-  `build/intermediates/`, `build/generated/` or `build/tmp/`). On
+  `build/intermediates/`, `build/generated/` or `build/tmp/`). A test
+  under `build/` or `dist/` is a test. Pipeline YAML under `build/` is CI
+  configuration. On
   microsoft/vscode #354298 four hand-written Azure Pipelines files are now
   Stops and a new test there is a Look; they were Skim.
 - focused-read: `.mdx`, `.markdown`, `.adoc` and `.asciidoc` files are

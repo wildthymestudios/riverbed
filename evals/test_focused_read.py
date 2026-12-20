@@ -3315,6 +3315,62 @@ def test_a_python_change_names_the_function_it_is_in_from_the_file_on_disk(tmp_p
     assert _row(_staged_patch(repo)).startswith("changes solve,"), _row(_staged_patch(repo))
 
 
+@needs_git
+def test_the_enclosing_python_function_survives_quotes_in_comments_continuations_and_form_feeds(tmp_path, monkeypatch):
+    text = (
+        "def solve(values):\n"
+        "    # a comment with \"\"\" in it\n"
+        "    total = compute(\n"
+        "values,\n"
+        "    )\n"
+        "    \f\n"
+        + "".join(f"    step_{k} = values.get({k!r})\n" for k in range(8))
+        + "    return total + extra(values)\n"
+    )
+    repo = _new_repo(tmp_path, {"pkg/solve.py": text})
+    _write(repo, "pkg/solve.py", text.replace("extra(values)", "extra(values, strict=True)"))
+    _git(repo, "add", "-A")
+    diff = _staged_patch(repo)
+    monkeypatch.chdir(repo)
+    assert _row(diff).startswith("solve's"), _row(diff)
+
+
+@needs_git
+def test_files_outside_the_repository_or_not_regular_are_not_read(tmp_path, monkeypatch):
+    text = "def solve(values):\n" + "".join(f"    step_{k} = values.get({k!r})\n" for k in range(8)) + "    return extra(values)\n"
+    changed = text.replace("extra(values)", "extra(values, strict=True)")
+    repo = _new_repo(tmp_path, {"pkg/solve.py": text})
+    _write(repo, "pkg/solve.py", changed)
+    _git(repo, "add", "-A")
+    diff = _staged_patch(repo)
+    monkeypatch.chdir(repo)
+    assert _row(diff).startswith("solve's"), _row(diff)
+    # The same file reached by a symlink that leaves the repository is not read.
+    outside = tmp_path / "outside.py"
+    outside.write_text(changed, encoding="utf-8")
+    (repo / "pkg" / "solve.py").unlink()
+    (repo / "pkg" / "solve.py").symlink_to(outside)
+    assert "solve" not in _row(diff), _row(diff)
+    # A FIFO is not opened, so the report does not hang.
+    if hasattr(os, "mkfifo"):
+        (repo / "pkg" / "solve.py").unlink()
+        os.mkfifo(str(repo / "pkg" / "solve.py"))
+        assert "solve" not in _row(diff)
+
+
+@needs_git
+def test_a_whole_definition_deleted_at_the_top_of_a_file_is_read_from_the_file_in_any_language(tmp_path, monkeypatch):
+    js = "function hasCredentialContent(hunk) {\n  return credentialMatches(hunk)\n}\n"
+    repo = _new_repo(tmp_path, {"src/auth.js": js + "const VERSION = 1\n", "src/gone.py": "def has_credential_content(hunk):\n    return credential_matches(hunk)\n"})
+    _write(repo, "src/auth.js", "const VERSION = 1\n")
+    (repo / "src" / "gone.py").unlink()
+    _git(repo, "add", "-A")
+    monkeypatch.chdir(repo)
+    for context in ("-U0", "-U3"):
+        fired = all_rules_fired(triage_diff(_staged_patch(repo, context)))
+        assert not {"auth_content", "auth_module", "auth_definition"} & fired, (context, fired)
+
+
 def test_html_prints_nothing_but_the_report_file(tmp_path, capsys):
     diff_path = tmp_path / "change.diff"
     diff_path.write_text(_one_hunk("src/a.py", [" def f():", "-    return 1", "+    return 2"]), encoding="utf-8")

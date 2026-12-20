@@ -23,12 +23,14 @@ if sys.version_info < (3, 8):
     sys.exit(1)
 
 import argparse
+import ast
 import bisect
 import copy
 import html
 import json
 import os
 import re
+import stat
 import string
 import textwrap
 from collections import Counter
@@ -92,6 +94,8 @@ class Hunk:
     # The new file's lines, read from disk, when the file there matches every
     # new-side line of this hunk (see attach_new_files); else None.
     new_file: list = field(default=None, repr=False, compare=False)
+    # Python only: (first line, last line, name) of each def and class in new_file.
+    new_file_defs: list = field(default=None, repr=False, compare=False)
     _views: dict = field(default_factory=dict, repr=False, compare=False)
 
     def code_view(self, side):
@@ -1101,59 +1105,28 @@ def _header_definition(hunk, index=None):
     return _definition_name(hunk.header.split("@@", 2)[-1].strip())
 
 
-PY_STRING_RE = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"")
-
-
 def _file_definition(hunk, index):
-    """Python only: the innermost def or class that holds body[index], read
-    from hunk.new_file, or None when the file was not read or no definition
-    holds the line.
-
-    Reads the file from the top down to the line, skipping triple-quoted
-    strings (so a def in a docstring sample is not taken) and lines inside
-    open brackets, and keeps a stack of the definitions whose indented body
-    is still open.
+    """Python only: the innermost def or class that holds body[index], from
+    the definitions Python's own parser found in the new file (see
+    attach_new_files), or None when the file was not read, did not parse or
+    no definition holds the line.
 
     Example: "    return token" at line 40, with "def refresh(self):" at
-    line 31 above it in the file -> refresh.
+    line 31 above it in the file and its body running past line 40 -> refresh.
     """
-    lines = hunk.new_file
-    if lines is None or index is None:
+    defs = hunk.new_file_defs
+    if not defs or index is None:
         return None
     m = HUNK_HEADER_RE.match(hunk.header)
     if not m:
         return None
-    # Where body[index] sits in the new file: the lines above it are the new file's.
+    # Where body[index] sits in the new file. A removed line has no line
+    # there, so take the new line just above where it was.
     line_no = int(m.group(3)) + sum(1 for k, _ in hunk.body[:index] if k in (" ", "+"))
-    target = hunk.body[index][1]
-    level = _indent(target)
-    stack = []
-    quote = None
-    depth = 0
-    for text in lines[: max(line_no - 1, 0)]:
-        if quote:
-            if quote in text:
-                quote = None
-            continue
-        stripped = text.strip()
-        has_triple = '"""' in text or "'''" in text
-        code = text if has_triple else PY_STRING_RE.sub("''", text).split("#", 1)[0]
-        if depth == 0 and stripped and not stripped.startswith("#"):
-            indent = _indent(text)
-            while stack and stack[-1][0] >= indent:
-                stack.pop()
-            name = _definition_name(text)
-            if name and re.match(r"^\s*(?:async\s+)?(?:def|class)\s", text):
-                stack.append((indent, name))
-        for q in ('"""', "'''"):
-            if code.count(q) % 2 == 1:
-                quote = q
-                break
-        if not quote:
-            depth = max(depth + sum(code.count(c) for c in "([{") - sum(code.count(c) for c in ")]}"), 0)
-    while stack and stack[-1][0] >= level:
-        stack.pop()
-    return stack[-1][1] if stack else None
+    if hunk.body[index][0] == "-":
+        line_no -= 1
+    holding = [(start, name) for start, end, name in defs if start <= line_no <= end]
+    return max(holding)[1] if holding else None
 
 
 # Definitions other than functions, classes and types that a change can
@@ -2457,26 +2430,73 @@ def _repo_root():
     return here
 
 
+def _git_lines(text):
+    """Split file text into lines where git does, at "\n" only (a form feed
+    or a Unicode line separator does not end a line), dropping a "\r" before it."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
+def _read_new_file(root, rel_path):
+    """The lines of root/rel_path, or None. Reads only a regular file that
+    resolves to a place inside root (a symlink out of the repository is not
+    followed) and holds at most NEW_FILE_MAX_BYTES."""
+    try:
+        real_root = os.path.realpath(str(root))
+        real = os.path.realpath(os.path.join(real_root, rel_path))
+        if os.path.commonpath([real_root, real]) != real_root or not stat.S_ISREG(os.stat(real).st_mode):
+            return None
+        fd = os.open(real, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
+            data = handle.read(NEW_FILE_MAX_BYTES + 1)
+    except (OSError, ValueError):
+        return None
+    if len(data) > NEW_FILE_MAX_BYTES:
+        return None
+    return _git_lines(data.decode("utf-8", "replace"))
+
+
+def _python_definitions(lines):
+    """(first line, last line, name) of every def and class in a Python
+    file, from Python's own parser; [] when the file does not parse."""
+    try:
+        tree = ast.parse("\n".join(lines) + "\n")
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return []
+    kinds = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    return [
+        (node.lineno, getattr(node, "end_lineno", node.lineno), node.name)
+        for node in ast.walk(tree)
+        if isinstance(node, kinds)
+    ]
+
+
 def attach_new_files(files):
-    """Read each changed Python file from disk and give it to every hunk of
-    the file whose new-side lines (unchanged and added) are the file's lines
-    at those line numbers. The script runs in the repository under review,
-    so for a diff of the working tree or the checked-out branch the file on
+    """Read each changed file from disk and give it to every hunk of the
+    file whose new-side lines (unchanged and added) are the file's lines at
+    those line numbers. The script runs in the repository under review, so
+    for a diff of the working tree or the checked-out branch the file on
     disk is the new side. A diff of anything else won't match, and its
-    hunks get nothing.
+    hunks get nothing. A deleted file's hunks get an empty file: nothing is
+    left after them. Python hunks also get the file's definitions.
     """
     root = None
     for f in files:
-        if f.status == "deleted" or not f.hunks or not f.hunks[0].python:
+        if not f.hunks:
+            continue
+        if f.status == "deleted":
+            for h in f.hunks:
+                h.new_file = []
             continue
         root = root or _repo_root()
-        try:
-            disk = root / f.new_path
-            if disk.stat().st_size > NEW_FILE_MAX_BYTES:
-                continue
-            lines = disk.read_bytes().decode("utf-8", "replace").splitlines()
-        except (OSError, ValueError):
+        lines = _read_new_file(root, f.new_path)
+        if lines is None:
             continue
+        defs = None
         for h in f.hunks:
             m = HUNK_HEADER_RE.match(h.header)
             if not m:
@@ -2487,10 +2507,13 @@ def attach_new_files(files):
                 if not ok:
                     break
                 if kind in (" ", "+"):
-                    ok = n - 1 < len(lines) and lines[n - 1].rstrip("\r") == text.rstrip("\r")
+                    ok = n - 1 < len(lines) and lines[n - 1] == text.rstrip("\r")
                     n += 1
             if ok:
                 h.new_file = lines
+                if h.python:
+                    defs = _python_definitions(lines) if defs is None else defs
+                    h.new_file_defs = defs
 
 
 def triage(diff_text, rules):

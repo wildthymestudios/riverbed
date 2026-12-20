@@ -70,8 +70,10 @@ jobs:
       - name: Look for a linked issue in the body
         id: issue
         run: |
-          # Template comments (which contain an example like #12) don't count.
-          if printf '%s' "$PR_BODY" | perl -0pe 's/<!--.*?-->//gs' | grep -Eiq '(^|[^&[:alnum:]])([[:alnum:]_.-]+/[[:alnum:]_.-]+)?#[0-9]+|github\.com/[^/[:space:]]+/[^/[:space:]]+/issues/[0-9]+'; then
+          # A linked issue needs a keyword (close, fix, resolve, ref or see) before its number,
+          # or a github.com issue URL. Template comments (which contain an example
+          # like "See #12") don't count.
+          if printf '%s' "$PR_BODY" | perl -0pe 's/<!--.*?-->//gs' | grep -Eiq '(^|[^[:alnum:]_])(close[sd]?|fix(e[sd])?|resolve[sd]?|refs?|see):?[[:space:]]+([[:alnum:]_.-]+/[[:alnum:]_.-]+)?#[0-9]+([^[:alnum:]_]|$)|https?://github\.com/[^/[:space:]]+/[^/[:space:]]+/issues/[0-9]+([?#][^[:space:]]*)?[.,;:!?)]*([[:space:]]|$)'; then
             echo "linked=true" >> "$GITHUB_OUTPUT"
           else
             echo "linked=false" >> "$GITHUB_OUTPUT"
@@ -89,7 +91,7 @@ jobs:
           <!-- riverbed:size-check -->
           Thanks for this. It changes $LINES lines outside \`evals/cases/\`, and the description doesn't link an issue yet.
 
-          For changes this size, please open an issue first (or link an existing one in the description, for example \`#12\`), so we can agree it fits before you or the reviewer spend more time on it. Smaller pull requests and new test cases don't need one. See [CONTRIBUTING.md]($GITHUB_SERVER_URL/$REPO/blob/master/CONTRIBUTING.md).
+          For changes this size, please open an issue first (or link an existing one in the description, for example \`See #12\`), so we can agree it fits before you or the reviewer spend more time on it. Smaller pull requests and new test cases don't need one. See [CONTRIBUTING.md]($GITHUB_SERVER_URL/$REPO/blob/master/CONTRIBUTING.md).
 
           _This note is advice, not a required check. It goes away once an issue is linked._
           NOTE

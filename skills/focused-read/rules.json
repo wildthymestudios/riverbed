@@ -44,6 +44,9 @@
           {"label": "private key", "pattern": "-----BEGIN [A-Z ]*PRIVATE KEY-----", "real_min_length": 0}
         ],
         "fake_markers": ["test", "fake", "dummy", "example", "placeholder", "minted", "xxx"],
+        "outcomes": {
+          "test_secret_value": ["look", "Test credential values."]
+        },
         "_comment": "A named value is a credential only when it is a quoted string literal, or unquoted in a config/data file. Known key prefixes count anywhere. Values with a fake marker, or far shorter than a real key of their prefix, go to Look."
       }
     ]
@@ -259,7 +262,7 @@
         "pile": "skim",
         "reason": "Documentation file.",
         "why": "Documentation does not run.",
-        "path": "\\.(md|rst|txt)$"
+        "path": "\\.(md|rst)$|(^|/)docs/.*\\.txt$|(^|/)(?i:readme|changelog)[^/]*\\.txt$"
       }
     ]
   }

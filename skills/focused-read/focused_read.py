@@ -1108,12 +1108,12 @@ GO_LISTED_NAME_RE = re.compile(r"^\s+([A-Za-z_]\w*)\b[^=]*=(?!=)")
 
 
 def _changed_definitions(hunk):
-    """The definitions on the hunk's changed code lines, as (name, added,
+    """The definitions on the hunk's changed code lines, as (name, state,
     index into body of its first line) in order: functions, classes, types
-    and top-level names. added is True for a name only the new side
-    defines.
+    and top-level names. state is "added" for a name only the new side
+    defines, "removed" for one only the old side defines, else "changed".
 
-    Example: "+class SmsConsentEvent(ndb.Model):" -> [("SmsConsentEvent", True, 4)].
+    Example: "+class SmsConsentEvent(ndb.Model):" -> [("SmsConsentEvent", "added", 4)].
     """
     header = hunk.header.split("@@", 2)[-1].strip()
     in_list = bool(GO_NAME_LIST_RE.match(header))
@@ -1135,7 +1135,8 @@ def _changed_definitions(hunk):
         if name not in sides:
             order.append((name, i))
         sides.setdefault(name, set()).add(hunk.body[i][0])
-    return [(n, sides[n] == {"+"}, i) for n, i in order]
+    states = {frozenset("+"): "added", frozenset("-"): "removed"}
+    return [(n, states.get(frozenset(sides[n]), "changed"), i) for n, i in order]
 
 
 def _join_names(names, limit=4):
@@ -1296,9 +1297,9 @@ def _is_fake_value(value, cfg):
     return False
 
 
-# A value made of words, with numbers between them: "old-access",
-# "fake token", "test_key_2", "old-cache-refresh-fixture-20261220".
-WORDY_VALUE_RE = re.compile(r"^[A-Za-z]+(?:[-_. :/]+(?:[A-Za-z]+|\d+))*[-_.]?$")
+# A value made of words, with numbers or versions between them:
+# "old-access", "fake token", "test_key_2", "old-fixture-v20261220".
+WORDY_VALUE_RE = re.compile(r"^[A-Za-z]+(?:[-_. :/]+(?:[A-Za-z]+|[A-Za-z]{0,2}\d+))*[-_.]?$")
 
 
 def _looks_random(value):
@@ -2147,17 +2148,21 @@ def describe_change(hunk, path=""):
     if gone and all(i in deleted for i, _ in hunk.changed_code()):
         return Signal("look", f"Removes {_join_names(gone)}.", "removed_definition", gone)
     definitions = [d for d in _changed_definitions(hunk) if d[0] not in gone]
+    gone_at += [(n, i) for n, state, i in definitions if state == "removed"]
+    gone = [n for n, _ in gone_at]
     name = enclosing_definition(hunk)
     if name in gone:
         name = None
     if not name:
         # The first definition the change edits; one it only adds is listed as added.
-        name = next((n for n, new, _ in definitions if not new), None)
+        name = next((n for n, state, _ in definitions if state == "changed"), None)
     # For the row: every name the change is about, as matched "definition"
-    # entries the ones it adds, and as "removed" entries the ones it deletes whole.
-    names = ([name] if name else []) + [n for n, new, _ in definitions if n != name and not new]
+    # entries the ones it adds, and as "removed" entries the ones it removes.
+    names = ([name] if name else []) + [n for n, state, _ in definitions if n != name and state == "changed"]
     new_definitions = [
-        {"name": n, "line": hunk.line_number(i), "where": "definition"} for n, new, i in definitions if new and n != name
+        {"name": n, "line": hunk.line_number(i), "where": "definition"}
+        for n, state, i in definitions
+        if state == "added" and n != name
     ] + [{"name": n, "line": hunk.line_number(i), "where": "removed"} for n, i in gone_at]
     removed, added = hunk.removed_code, hunk.added_code
     for rule, describer in CHANGE_DESCRIBERS:
@@ -2213,7 +2218,10 @@ def _import_block_lines(hunk):
             if open_at is None and IMPORT_BLOCK_OPEN_RE.match(line):
                 open_at = i
             elif open_at is not None and ")" in line.split("#", 1)[0].split("//", 1)[0]:
-                found.update(j for j in range(open_at, i + 1) if hunk.body[j][0] in (" ", side))
+                # The closing line is an import line only when nothing runs after the ")".
+                after = line.split(")", 1)[1].split("#", 1)[0].split("//", 1)[0].strip()
+                end = i + 1 if not after else i
+                found.update(j for j in range(open_at, end) if hunk.body[j][0] in (" ", side))
                 open_at = None
         if open_at is not None:
             # The list runs past the end of the hunk.
@@ -2929,13 +2937,18 @@ def _file_group_reason(file_items, file_status):
         elif rule == "new_function":
             # Other names the hunk adds or changes alongside its new functions.
             functions = set(_signal(it).get("names", []))
-            for n, new, _ in _changed_definitions(it["_hunk"]) if it.get("_hunk") else []:
+            hunk = it.get("_hunk")
+            deleted = _deleted_definition_lines(hunk) if hunk else set()
+            gone = {_definition_name(hunk.body[i][1]) for i in deleted} if hunk else set()
+            for n, state, _ in _changed_definitions(hunk) if hunk else []:
                 if n in functions:
                     continue
-                kept = added_definitions if new else changed
+                kept = {"added": added_definitions, "changed": changed}.get(state, removed_names)
+                if n in gone:
+                    kept = removed_names
                 if n not in kept:
                     kept.append(n)
-                if not new:
+                if kept is changed:
                     changes_names.add(n)
         elif rule in SPECIFIC_DESCRIBER_RULES:
             phrase = it["reason"].rstrip(".")

@@ -2946,8 +2946,8 @@ READ IN THIS ORDER
                                                   a credential-looking value was added (ghp_ key),
                                                   lines 162, 218, 663, 698, 773 +10 more
    4. LOOK  skills/focused-read/focused_read.py   adds changed_lines() and 31 more definitions;
-                                                  changes DIFF_HEADER_RE and 13 more;
-                                                  removes has_credential_content,
+                                                  changes _is_test_path and 10 more;
+                                                  removes DIFF_HEADER_RE and 3 more,
                                                   lines 48, 125, 190, 383, 451 +46 more
    5. LOOK  skills/focused-read/rules.json        changes JSON values, lines 47, 109, 193, 234, 265
    6. LOOK  .claude-plugin/marketplace.json       changes JSON values, line 12
@@ -3297,7 +3297,7 @@ def test_word_and_fake_values_in_a_test_file_are_not_credentials():
         '+\t\t\tname: "kept a token after a lock timeout",',
         '+\t\t\tsetKeyring(t, gh.Credential{Token: "old-access", RefreshToken: "old-refresh"})',
         '+\t\t\tclient := New(token: "fake-token", api_key: "new-api-key-2", password: "placeholder")',
-        '+\t\t\tcache := Cache{RefreshToken: "old-cache-refresh-fixture-20261220"}',
+        '+\t\t\tcache := Cache{RefreshToken: "old-cache-refresh-fixture-20261220", AccessToken: "new-fixture-v20261220"}',
     ])
     fired = all_rules_fired(triage_diff(fixture))
     assert not {"secret_value", "test_secret_value"} & fired, fired
@@ -3373,12 +3373,18 @@ def test_rows_name_what_changed_instead_of_saying_no_rule_describes_it():
     # A list can close on the line of its last name; code after it is code.
     py_inline = _one_hunk("app/utils.py", [" from a import (", "-    b)", "+    b, c)", " ", "-refresh()", "+refresh(c)"])
     assert triage_diff(py_inline)[0]["rule"] != "import_only"
+    same_line = _one_hunk("app/utils.py", [" from a import (", "-    b); refresh()", "+    b); refresh(force=True)"])
+    assert triage_diff(same_line)[0]["rule"] != "import_only"
     # Other names a hunk adds next to a new function, and a function deleted next to another change.
     mixed_new = _one_hunk("app/values.py", [" import os", "+VALUE = 1", "+", "+def new():", "+    return VALUE"])
     assert _row(mixed_new).startswith("adds new() and VALUE")
     mixed_gone = _one_hunk("app/values.py", [" import os", "-VALUE = 1", "+VALUE = 2", " ", "-def gone():", "-    return VALUE", " ", " ", " def kept():"])
     row = _row(mixed_gone)
     assert "changes VALUE" in row and "removes gone" in row, row
+    replaced = _one_hunk("app/values.py", [" import os", "-def gone():", "-    return 1", "+def replacement():", "+    return 2", " ", " ", " def kept():"])
+    row = _row(replaced)
+    assert "adds replacement()" in row and "removes gone" in row and "changes gone" not in row, row
+    assert _row(_one_hunk("app/values.py", [" import os", "-VALUE = 1", " OTHER = 2"])).startswith("removes VALUE"), _row(_one_hunk("app/values.py", [" import os", "-VALUE = 1", " OTHER = 2"]))
     # Go and Rust functions are new functions too, and a test file with no new tests names its helpers.
     go_new = _one_hunk("pkg/factory/default_test.go", [" }", "+func (c *recordingConfig) SetErrOut(w io.Writer) {", "+\tc.errOut = w", "+}"])
     assert _row(go_new) == "adds SetErrOut(), lines 11-13"

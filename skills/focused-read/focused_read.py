@@ -1305,7 +1305,33 @@ AUTH_DEFINITION_RES = [
 ]
 
 
-def credential_matches(hunk, rules):
+# A line that sets an environment variable: os.environ[...], setenv(...),
+# monkeypatch.setenv, putenv, process.env.X =, ENV["X"], vi.stubEnv, t.Setenv.
+ENV_SETUP_RE = re.compile(r"\benviron\b|\b\w*[sS]etenv\b|\bputenv\b|\bprocess\.env\b|\bENV\[|\bstubEnv\b")
+
+
+def _placeholder_names(line, cfg):
+    """Names on a line that are given a placeholder: a quoted value that is
+    empty, shorter than the secret rule's min_value_length, or holds one of
+    its fake markers. The name can be a variable, a key or an argument:
+    TOKEN = "x", "TOKEN": "", setenv("TOKEN", "dummy").
+
+    Example: 'API_KEY = "test-key"' -> {"API_KEY"}.
+    """
+    names = set()
+    for m in PLACEHOLDER_VALUE_RE.finditer(line):
+        value = m.group("value")
+        if len(value) < cfg["min_value_length"] or _is_fake_value(value, cfg):
+            names.add(m.group("name"))
+    return names
+
+
+PLACEHOLDER_VALUE_RE = re.compile(
+    r"""(?P<name>[A-Za-z_$][\w$]*)["'`]?\]?\s*(?:[:=,]|=>)\s*(?P<quote>["'`])(?P<value>(?:\\.|(?!(?P=quote))[^\\])*)(?P=quote)"""
+)
+
+
+def credential_matches(hunk, rules, path=""):
     """Where changed code names a credential: passwords, tokens, cookies,
     auth headers, API keys. A list of Signal.matched entries, one per name,
     first occurrence first; empty when there is none.
@@ -1313,7 +1339,10 @@ def credential_matches(hunk, rules):
     Reads names (identifiers, and one-word strings such as a header name) on
     changed code lines, and the name of an existing function the change sits
     in: a change inside is_authorized() changes who is authorized. (A function
-    the hunk adds is a name, not content.) A definition the hunk deletes
+    the hunk adds is a name, not content.) In a test file, a name that is
+    given a placeholder value ("x", "", "dummy-token") or set as an
+    environment variable is test setup, not credential handling; a
+    real-looking key there is the secret rule's to flag. A definition the hunk deletes
     whole is skipped: code that is gone cannot run, and every caller it had
     changes too, in a hunk of its own. Ignores comments, docstrings, imports and prose in
     strings, so log("login failed") is not a match. A bare "token"
@@ -1327,12 +1356,20 @@ def credential_matches(hunk, rules):
     words, pairs = set(cfg["content_words"]), cfg["content_pairs"]
     added_definitions = {_definition_name(t) for i, (k, t) in enumerate(hunk.body) if k == "+" and i not in hunk.prose}
     deleted = _deleted_definition_lines(hunk)
+    in_test = bool(path) and _is_test_path(path, rules)
+    secret_cfg = rule(rules, "secret_value")
+    # In a test file: names the hunk sets as environment variables or gives
+    # placeholder values. They stay placeholders wherever the hunk uses them.
+    setup = set()
+    if in_test:
+        for _, line in hunk.changed_code():
+            setup |= set(_line_names(line)) if ENV_SETUP_RE.search(line) else _placeholder_names(line, secret_cfg)
     found, seen = [], set()
     for i, line in hunk.changed_code():
         if _is_import_line(line) or i in deleted:
             continue
         for name in _line_names(line):
-            if name in seen:
+            if name in seen or name in setup:
                 continue
             seen.add(name)
             if name not in added_definitions and _words_match(_name_words(name), words, pairs, adjacent=True):
@@ -1426,7 +1463,7 @@ def detect_sign_in(hunk, path, rules):
     """
     if not _is_code_not_example(path):
         return None
-    matched = credential_matches(hunk, rules)
+    matched = credential_matches(hunk, rules, path)
     if not matched:
         return None
     cfg = rule(rules, "sign_in")

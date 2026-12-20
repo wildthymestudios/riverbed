@@ -129,6 +129,15 @@ All notable changes to Riverbed are listed here. The format follows
   that called `credential_matches()`. Deleted code cannot run, and its
   callers change in hunks of their own. Removing a credential check from a
   function that stays is still a match.
+- focused-read: in a test file, the authentication rule no longer matches
+  credential names that test setup gives placeholder values or sets as
+  environment variables: `os.environ["SQUARE_ACCESS_TOKEN"] = "x"`,
+  `monkeypatch.setenv("MAILGUN_API_KEY", "dummy")`, `"auth_token": ""`.
+  A placeholder is a quoted value that is empty, shorter than the secret
+  rule's `min_value_length` or holds one of its `fake_markers`, and the
+  name stays a placeholder wherever the hunk uses it. A new test file like
+  that reads "new tests". A real-looking key in a test still Stops, through
+  the secret rule.
 
 - focused-read: empty or unreadable input exits 1 with a message on
   stderr instead of an empty report.

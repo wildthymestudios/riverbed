@@ -73,7 +73,9 @@ The rest come from the changed lines:
   "references authentication or credentials". These rules match names, so
   they cannot tell a user signing in from code calling an API with a key;
   each reason says what it matched and on which line, for example
-  "matched `accessToken` on line 42".
+  "matched `accessToken` on line 42". In a test file, a name set as an
+  environment variable or given a placeholder value (`"x"`, `""`,
+  `"dummy"`) is test setup and does not count.
 - a committed credential, or a dropped column. SQL in a test file is
   test input, so only a migration call that drops a column counts there.
 - an added data-deletion statement: `DELETE FROM`, `TRUNCATE TABLE`, `.destroy_all(`

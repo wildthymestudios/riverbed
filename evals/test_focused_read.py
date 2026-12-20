@@ -3107,3 +3107,49 @@ def test_no_output_says_hunk():
     with pytest.raises(focused_read.DiffError) as err:
         focused_read.parse_diff("diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n context\n")
     assert "hunk" not in str(err.value).lower()
+
+
+SMS_CONSENT_TEST = [
+    "+import os",
+    "+",
+    "+import pytest",
+    "+",
+    '+os.environ["SQUARE_ACCESS_TOKEN"] = "x"',
+    '+os.environ.setdefault("TWILIO_AUTH_TOKEN", "x")',
+    "+",
+    "+from app.sms import record_consent",
+    "+",
+    "+",
+    "+@pytest.fixture(autouse=True)",
+    "+def env(monkeypatch):",
+    '+    monkeypatch.setenv("MAILGUN_API_KEY", "dummy")',
+    '+    monkeypatch.setenv("STRIPE_SECRET_KEY", "")',
+    "+",
+    "+",
+    "+SETTINGS = {",
+    '+    "twilio_auth_token": "test",',
+    '+    "square_access_token": "fake",',
+    '+    "session_cookie": "x",',
+    "+}",
+    "+",
+    "+",
+    "+def test_consent_is_recorded():",
+    '+    api_key = "x"',
+    '+    assert record_consent("+15550100", api_key=api_key, settings=SETTINGS)',
+]
+
+
+def test_dummy_credentials_in_a_new_test_file_are_not_flagged():
+    diff = _file("tests/test_sms_consent.py", f"@@ -0,0 +1,{len(SMS_CONSENT_TEST)} @@\n" + "".join(f"{l}\n" for l in SMS_CONSENT_TEST), new=True)
+    items = triage_diff(diff)
+    assert not {"auth_content", "auth_definition", "auth_module"} & all_rules_fired(items)
+    assert _row(diff) == "new tests, lines 1-26"
+
+
+def test_a_real_looking_key_in_a_test_still_flags():
+    body = ["+def test_client():", '+    token = "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"', "+    assert Client(token).ok"]
+    diff = _file("tests/test_client.py", f"@@ -0,0 +1,{len(body)} @@\n" + "".join(f"{l}\n" for l in body), new=True)
+    assert _rule_and_pile(diff) == ("secret_value", "stop")
+    # A credential name given a real value in a test is still a credential match.
+    used = _one_hunk("tests/test_client.py", [" def test_client():", "-    client = Client()", "+    client = Client(access_token=load_token())"])
+    assert "auth_content" in all_rules_fired(triage_diff(used))

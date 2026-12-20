@@ -1328,8 +1328,8 @@ def _env_written_names(line):
 def _placeholder_names(line, cfg):
     """Names on a line that are given a placeholder: a quoted value that is
     empty, shorter than the secret rule's min_value_length, or holds one of
-    its fake markers. The name can be a variable, a key or an argument:
-    TOKEN = "x", "TOKEN": "", setenv("TOKEN", "dummy").
+    its fake markers. The name can be a variable, a key or a keyword
+    argument: TOKEN = "x", "TOKEN": "", Client(token="dummy").
 
     Example: 'API_KEY = "test-key"' -> {"API_KEY"}.
     """
@@ -1341,8 +1341,11 @@ def _placeholder_names(line, cfg):
     return names
 
 
+# A name given a quoted value: an assignment or keyword argument (TOKEN = "x",
+# token="x"), or a mapping entry ("token": "x", token: "x", "token" => "x").
+# Not a comparison, and not an argument after a comma: verify(token, "ok").
 PLACEHOLDER_VALUE_RE = re.compile(
-    r"""(?P<name>[A-Za-z_$][\w$]*)["'`]?\]?\s*(?:[:=,]|=>)\s*(?P<quote>["'`])(?P<value>(?:\\.|(?!(?P=quote))[^\\])*)(?P=quote)"""
+    r"""(?P<name>[A-Za-z_$][\w$]*)["'`]?\]?\s*(?::|=>|=(?![=>]))\s*(?P<quote>["'`])(?P<value>(?:\\.|(?!(?P=quote))[^\\])*)(?P=quote)"""
 )
 
 
@@ -1404,6 +1407,9 @@ def _indent(line):
     return len(line) - len(line.lstrip())
 
 
+GIT_DEFAULT_CONTEXT = 3
+
+
 def _deleted_definition_lines(hunk):
     """Indexes into hunk.body of every definition the hunk deletes whole:
     the definition line, any decorators right above it, and its body.
@@ -1416,8 +1422,9 @@ def _deleted_definition_lines(hunk):
     lines are removed, and the hunk shows where the body ends: an old line
     back at the definition's indent, or the end of the file. The hunk
     reaches the end of the file when it shows fewer unchanged lines after
-    its last change than before its first, since git shows as many as
-    there are, up to its context size.
+    its last change than before its first (or than 3, for a hunk that
+    starts at the top of the file), since git shows as many as there are,
+    up to its context size.
 
     Example: "-def f():", "-    return token", " ", " def g():" -> {0, 1}.
     """
@@ -1426,7 +1433,12 @@ def _deleted_definition_lines(hunk):
     changed = [k for k, (kind, _) in enumerate(body) if kind != " "]
     leading = changed[0] if changed else 0
     trailing = len(body) - 1 - changed[-1] if changed else 0
-    at_end_of_file = trailing < leading
+    m = HUNK_HEADER_RE.match(hunk.header)
+    # A hunk that starts at the top of the file shows every line above its
+    # first change, so its leading context says nothing of git's context
+    # size; take git's default of 3 then.
+    context = GIT_DEFAULT_CONTEXT if m and int(m.group(1)) <= 1 else leading
+    at_end_of_file = trailing < context
     deleted = set()
     pos = 0
     while pos < len(old):
@@ -2587,11 +2599,13 @@ class _NamesPhrase:
 
     With limit 0 it gives only the count: "adds 2 functions".
 
-    Example: _NamesPhrase("adds ", ["a()", "b()"], more=" functions", noun="function").text(1)
-    -> "adds a() and 1 more functions".
+    With more set, the noun follows the count: "and 1 more function".
+
+    Example: _NamesPhrase("adds ", ["a()", "b()", "c()"], more=True, noun="function").text(1)
+    -> "adds a() and 2 more functions".
     """
 
-    def __init__(self, prefix, names, more="", noun="name"):
+    def __init__(self, prefix, names, more=False, noun="name"):
         self.prefix = prefix
         self.names = list(names)
         self.more = more
@@ -2602,7 +2616,10 @@ class _NamesPhrase:
             n = len(self.names)
             return f"{self.prefix}{n} {self.noun}{'' if n == 1 else 's'}"
         listed = _join_names(self.names, limit=limit)
-        return self.prefix + listed + (self.more if len(self.names) > limit else "")
+        extra = len(self.names) - limit
+        if not self.more or extra <= 0:
+            return self.prefix + listed
+        return f"{self.prefix}{listed} {self.noun}{'' if extra == 1 else 's'}"
 
 
 class _Detail(str):
@@ -2753,7 +2770,14 @@ def _file_group_reason(file_items, file_status):
         if operations[_specific_operation(ph)] == 1 and _specific_subject(ph) not in changes_names
     ]
     kept_subjects = {ph.subject for ph in specific}
-    changed = [n for n in changed if n in changes_names or (n in folded and n not in kept_subjects)]
+    named = [n for n in changed if n in changes_names or (n in folded and n not in kept_subjects)]
+    if len(specific) + len(named) > NAMES_PER_PHRASE:
+        # A row names at most three changed definitions: past that, the
+        # specific phrases' names join the "changes" list too.
+        folded |= kept_subjects
+        specific = []
+        named = [n for n in changed if n in changes_names or n in folded]
+    changed = named
     phrases = list(rule_phrases) + specific
     new_names = [] if is_test else _new_function_names(file_items)
     # "authentication logic" already covers the definitions it matched; their names stay out of the reason.
@@ -2773,7 +2797,7 @@ def _file_group_reason(file_items, file_status):
             phrases.append("new file")
     elif new_names:
         verb = "also adds " if file_pile == "stop" else "adds "
-        phrases.append(_NamesPhrase(verb, [f"{n}()" for n in new_names], more=" functions", noun="function"))
+        phrases.append(_NamesPhrase(verb, [f"{n}()" for n in new_names], more=True, noun="function"))
     changed = [n for n in changed if n not in new_names]
     if changed and file_status != "added":
         phrases.append(_NamesPhrase("changes ", changed, noun="definition"))

@@ -3224,3 +3224,40 @@ def test_skim_line_with_long_file_names_stays_within_two_lines():
         diff += _file(path, _hunk_at(1, body))
     skim = focused_read.render_text(triage_diff(diff)).split("\n\n")[-1]
     assert skim.startswith("Skim:") and len(skim.splitlines()) <= focused_read.SKIM_MAX_LINES, skim
+
+
+def test_a_short_argument_after_a_credential_name_is_not_a_placeholder():
+    diff = _one_hunk("tests/test_client.py", [" def test_verify():", "-    verify(access_token)", '+    verify(access_token, "ok")'])
+    assert "auth_content" in all_rules_fired(triage_diff(diff))
+
+
+def test_deleting_a_whole_definition_in_a_hunk_with_no_context_is_not_a_credential_change():
+    diff = _raw_diff("src/auth.py", "@@ -1,3 +1,1 @@", [
+        "-VERSION = 1",
+        "+VERSION = 2",
+        "-def has_credential_content(hunk, rules):",
+        "-    return bool(credential_matches(hunk, rules))",
+    ])
+    assert not {"auth_content", "auth_module", "auth_definition"} & all_rules_fired(triage_diff(diff))
+    # The same lines in the middle of a file may be only the start of the body.
+    middle = _raw_diff("src/auth.py", "@@ -40,3 +40,1 @@", [
+        "-VERSION = 1",
+        "+VERSION = 2",
+        "-def has_credential_content(hunk, rules):",
+        "-    return bool(credential_matches(hunk, rules))",
+    ])
+    assert {"auth_content", "auth_module"} & all_rules_fired(triage_diff(middle))
+
+
+def test_specific_phrases_count_toward_the_three_name_cap():
+    calls = [("a", "len", "count"), ("b", "parse", "validate"), ("c", "load", "read"), ("d", "save", "write")]
+    hunks = [
+        _hunk_at(10 + 30 * i, [f" def {name}(x):", f"-    return {old}(x)", f"+    return {new}(x)"])
+        for i, (name, old, new) in enumerate(calls)
+    ]
+    assert _row(_file("src/calls.py", *hunks)).startswith("changes a, b, c and 1 more,")
+
+
+def test_one_more_function_is_singular():
+    hunks = [_hunk_at(10 + 30 * i, [" ", f"+def helper_{i}(x):", f"+    return x + {i}"]) for i in range(4)]
+    assert _row(_file("src/four.py", *hunks)).startswith("adds helper_0(), helper_1(), helper_2() and 1 more function,")

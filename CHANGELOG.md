@@ -52,6 +52,30 @@ All notable changes to Riverbed are listed here. The format follows
   - rules.json keeps the `sign_in` section and rule name, so a custom
     rules file passed with `--rules` still loads. Its own labels are used,
     followed by what matched.
+- focused-read: a Look row for an edited data file names the file's format
+  instead of saying "data changed", which read as if stored data had
+  changed. A JSON file reads "changes JSON values", and YAML, TOML, CSV,
+  TSV, XML, INI, lockfile, snapshot and SVG files read the same way. The
+  hunk's own reason changes to match, for example "Changes YAML values."
+- focused-read: a change to a single line reads "line 12" instead of
+  "lines 12-12", and "removed line 12" instead of "removed lines 12-12".
+  Longer ranges still read "lines 1-112". This applies to rows in text,
+  HTML and the pull request comment, to the `reason` of rows in JSON
+  `read_order`, and to the "Read file:line" hint on a row of repeated
+  changes. The JSON `lines` field of each item keeps its "12-12" form.
+- focused-read: output has no em dashes or en dashes. A row's reason and
+  its lines are now separated by a comma, as in "changes JSON values,
+  line 3", in text, HTML, the pull request comment and the `reason` of
+  rows in JSON `read_order`. In the HTML report a colon, not a dash,
+  follows the file name. Anything that splits a row on the old dash
+  separator needs updating.
+- focused-read: a reason keeps the case of a first word that is an acronym
+  or has another capital after its first letter. "CI or deployment
+  configuration" no longer reads "cI or deployment configuration", and
+  the same holds for API, SQL, JSON, YAML, HTTP and names such as
+  `displayUserSignups`. Ordinary first words are still lowercased, as in
+  "changes Page". This applies to rows in text, HTML, the pull request
+  comment and the `reason` of rows in JSON `read_order`.
 
 ### Fixed
 
@@ -72,7 +96,8 @@ All notable changes to Riverbed are listed here. The format follows
   surrounding context. A hunk that only removes lines reports
   `removed lines 11-12`, and JSON items gain a `lines_side` key.
 - focused-read: a Look row with no specific reason reads "changes code; no
-  rule describes the change" or "data changed".
+  rule describes the change", or for a data file names its format, such as
+  "changes JSON values".
 - focused-read: no more reasons like "x adds x".
 - focused-read: the credential rule takes its pile and reason from
   rules.json.

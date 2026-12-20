@@ -34,8 +34,8 @@ Outside the stated task:
 4 files, 5 hunks.
 
 READ IN THIS ORDER
-  1. STOP  tests/test_client.py   assertions removed or changed — removed lines 6-6
-  2. LOOK  src/notify/client.py   new function send_batch() added — lines 11-18
+  1. STOP  tests/test_client.py   assertions removed or changed, removed line 6
+  2. LOOK  src/notify/client.py   new function send_batch() added, lines 11-18
 
 SKIM: 3 hunks
   imports  2
@@ -43,8 +43,8 @@ SKIM: 3 hunks
 ```
 
 Line ranges cover the lines that changed. `lines 11-18` counts in the new
-file; `removed lines 6-6` is a change that only removes lines, counted in
-the old file.
+file; `removed line 6` is a change that only removes lines, counted in
+the old file. A change to one line reads `line 12`.
 
 ## What makes a Stop
 

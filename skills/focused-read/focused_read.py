@@ -24,6 +24,7 @@ if sys.version_info < (3, 8):
 
 import argparse
 import bisect
+import copy
 import html
 import json
 import os
@@ -709,8 +710,8 @@ def matched_reason(label, matched):
     definitions and of the file that also matched. A name that is both (a new
     definition whose own name is the match) is said once, as a definition.
 
-    Example: ("References authentication or credentials.", [accessToken on line 42])
-    -> "References authentication or credentials: matched `accessToken` on line 42."
+    Example: ("Uses credential names.", [accessToken on line 42])
+    -> "Uses credential names: matched `accessToken` on line 42."
     """
     matched = matched or []
     definitions = [m for m in matched if m["where"] == "definition"]
@@ -919,8 +920,8 @@ def _is_example_path(path):
 
 def _is_docs_path(path, rules):
     """Return True for a documentation file: one the docs rule's path
-    matches (.md, .rst, and .txt under docs/ or named like README or
-    CHANGELOG). Return False if there is no docs rule. A file
+    matches (.md, .mdx, .rst, .adoc, and .txt under docs/ or named like
+    README or CHANGELOG). Return False if there is no docs rule. A file
     is not docs just because it sits in an examples/ folder, so a .sql file
     there still counts as SQL.
     """
@@ -1045,6 +1046,11 @@ DEFINITION_RES = [
     re.compile(r"^(?:export\s+)?(?:const|let|var)\s+(\w+)\s*[:=]"),
     re.compile(r"^\s*(?:async\s+)?def\s+(\w+)"),
     re.compile(r"^func\s+(?:\([^)]*\)\s*)?(\w+)"),
+    re.compile(r"^type\s+(\w+)\s+(?:struct|interface)\b"),
+    # Rust: fn, struct, enum, trait and impl blocks.
+    re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(\w+)"),
+    re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait)\s+(\w+)"),
+    re.compile(r"^impl\b(?:<[^>]*>)?\s+(?:[\w:]+(?:<[^>]*>)?\s+for\s+)?(\w+)"),
 ]
 
 
@@ -1062,7 +1068,8 @@ def enclosing_definition(hunk):
     Walks the hunk in order and remembers the last definition line it passed.
     When the hunk shows none before the change, falls back to the function
     name git puts after the @@ header, except in Python: there git often picks
-    a code sample from a docstring above the hunk. Comment, blank and
+    a code sample from a docstring above the hunk, and drops its indent, so
+    the header cannot be told from a real definition. Comment, blank and
     docstring lines are skipped when looking for the first change.
 
     Example: a hunk whose context shows "def total(items):" above the change -> total.
@@ -1075,9 +1082,60 @@ def enclosing_definition(hunk):
             continue
         if not text.strip() or _is_comment_line(text) or i in hunk.prose:
             continue
-        header = None if hunk.python else _definition_name(hunk.header.split("@@")[-1].strip())
-        return name or last or header
+        return name or last or _header_definition(hunk)
     return None
+
+
+def _header_definition(hunk):
+    """The definition named after the hunk's @@ header, or None (see enclosing_definition)."""
+    if hunk.python:
+        return None
+    return _definition_name(hunk.header.split("@@", 2)[-1].strip())
+
+
+# Definitions other than functions, classes and types that a change can
+# name: names given a value at the top level (Python and shell constants, Go
+# const and var).
+MORE_DEFINITION_RES = [
+    re.compile(r"^(?:const|var)\s+(\w+)\b"),
+    re.compile(r"^([A-Za-z_]\w*)\s*(?::\s*[^=]+)?=(?!=)"),
+]
+
+
+# A Go const ( or var ( list: each name in it is a top-level name.
+GO_NAME_LIST_RE = re.compile(r"^(?:const|var)\s*\($")
+GO_LISTED_NAME_RE = re.compile(r"^\s+([A-Za-z_]\w*)\b[^=]*=(?!=)")
+
+
+def _changed_definitions(hunk):
+    """The definitions on the hunk's changed code lines, as (name, added,
+    index into body of its first line) in order: functions, classes, types
+    and top-level names. added is True for a name only the new side
+    defines.
+
+    Example: "+class SmsConsentEvent(ndb.Model):" -> [("SmsConsentEvent", True, 4)].
+    """
+    header = hunk.header.split("@@", 2)[-1].strip()
+    in_list = bool(GO_NAME_LIST_RE.match(header))
+    sides = {}
+    order = []
+    for i, line in hunk.changed_code():
+        if _is_import_line(line):
+            continue
+        # Read the line as written: a top-level name starts at column 0.
+        raw = hunk.body[i][1]
+        name = _definition_name(raw)
+        if not name:
+            m = next((p.match(raw) for p in MORE_DEFINITION_RES if p.match(raw)), None)
+            if not m and in_list:
+                m = GO_LISTED_NAME_RE.match(raw)
+            name = m.group(1) if m else None
+        if not name or name in KEYWORDS:
+            continue
+        if name not in sides:
+            order.append((name, i))
+        sides.setdefault(name, set()).add(hunk.body[i][0])
+    return [(n, sides[n] == {"+"}, i) for n, i in order]
 
 
 def _join_names(names, limit=4):
@@ -1135,6 +1193,10 @@ def classify_hunk_content(hunk, rules, path=""):
     - "path_content" is a list of {"path", "content"} pairs. For a file
       whose path matches, that pattern is tried too. The earliest match
       wins.
+    - "skip_test_strings": true treats text inside strings in a test file
+      as test input: "statement" is not matched there, and "path_content"
+      is matched with strings blanked out (SQL quoted inside a test .sql
+      file).
     An "added" rule with "outside_strings" or "statement" reads the unchanged
     lines too, to see where strings open and close. It still only reports a
     match that touches an added line.
@@ -1146,6 +1208,7 @@ def classify_hunk_content(hunk, rules, path=""):
     changed = hunk.changed_code()
     kinds = {"added": "+", "removed": "-", "both": "+-"}
     in_docs = _is_docs_path(path, rules)
+    in_test = bool(path) and _is_test_path(path, rules)
     for r in rules["content_rules"]:
         if r.get("skip_docs") and in_docs:
             continue
@@ -1159,9 +1222,13 @@ def classify_hunk_content(hunk, rules, path=""):
         text = "\n".join(code for _, code in lines)
         # With "outside_strings", match against the code with strings blanked out.
         code_text = _blank_strings(text) if r.get("outside_strings") else text
-        patterns = [r["content"]] + [e["content"] for e in r.get("path_content", []) if re.search(e["path"], path)]
-        found = [m for pat in patterns for m in re.finditer(pat, code_text, re.MULTILINE)]
-        if r.get("statement"):
+        test_strings = in_test and r.get("skip_test_strings")
+        path_text = _blank_strings(text) if test_strings else text
+        found = [m for m in re.finditer(r["content"], code_text, re.MULTILINE)]
+        for e in r.get("path_content", []):
+            if re.search(e["path"], path):
+                found += re.finditer(e["content"], path_text, re.MULTILINE)
+        if r.get("statement") and not test_strings:
             found += _statements_at_starts(r["statement"], text)
         hits = [(m, _touched_lines(hunk, lines, text, m, kinds[target])) for m in found]
         hits = [(m, touched) for m, touched in hits if touched]
@@ -1225,6 +1292,25 @@ def _is_fake_value(value, cfg):
     return False
 
 
+# A value made of words, with short numbers between them: "old-access",
+# "fake token", "test_key_2".
+WORDY_VALUE_RE = re.compile(r"^[A-Za-z]+(?:[-_. :/]+(?:[A-Za-z]+|\d{1,4}))*[-_.]?$")
+
+
+def _looks_random(value):
+    """A value shaped like a real secret: at least 16 characters with no
+    spaces, mixing letters with digits or symbols, with no run of a
+    character class that reads as a word list. Used in test files, where
+    most values are made up.
+
+    Example: "9f8a7c6b5d4e3f2a1b0c" is random; "old-refresh" and "fake-token" are not.
+    """
+    if len(value) < 16 or " " in value or WORDY_VALUE_RE.match(value):
+        return False
+    classes = sum(bool(re.search(p, value)) for p in (r"[a-z]", r"[A-Z]", r"\d", r"[^A-Za-z\d]"))
+    return classes >= 2 and len(set(value)) >= len(value) // 3
+
+
 # The pile and reason for a test credential when the rules file has no
 # test_secret_value outcome. Rules files made before that outcome existed don't have one.
 DEFAULT_TEST_SECRET = ("look", "Test credential values.")
@@ -1238,7 +1324,10 @@ def detect_secret(hunk, path, rules):
     identifier never counts. Known key prefixes (sk-ant-, ghp_, AKIA, ...)
     count anywhere, quoted or not. Judged by the value alone: a value holding
     a fake marker (test, example, ...) or far shorter than a real key of its
-    prefix is a test value. Unlike every other rule, this reads the raw added
+    prefix is a test value. In a test file most values are made up, so only
+    a real key with a known prefix, or a long random-looking value (see
+    _looks_random), counts; words and fakes ("old-access", "fake-token")
+    are nothing there. Unlike every other rule, this reads the raw added
     lines, comments and docstrings included: a key in a comment is leaked all
     the same.
 
@@ -1246,6 +1335,7 @@ def detect_secret(hunk, path, rules):
     password = settings.DB_PASSWORD is nothing; "sk-ant-x" is a test value.
     """
     cfg = rule(rules, "secret_value")
+    in_test = _is_test_path(path, rules)
     is_config = bool(re.search(cfg["config_file_pattern"], path))
     named = [re.compile(cfg["name_pattern"] + SECRET_QUOTED_VALUE)]
     if is_config:
@@ -1260,11 +1350,16 @@ def detect_secret(hunk, path, rules):
                     continue  # `command` in a shell script is command substitution.
                 if len(value) < cfg["min_value_length"] or SECRET_REFERENCE_RE.match(value) or "${" in value:
                     continue
+                if in_test:
+                    if _looks_random(value) and not _is_fake_value(value, cfg):
+                        real.append("")
+                    continue
                 (fake if _is_fake_value(value, cfg) else real).append("")
         for prefix in cfg["known_prefixes"]:
             for m in re.finditer(PREFIX_BOUNDARY + prefix["pattern"], line):
                 if _is_fake_value(m.group(0), cfg):
-                    fake.append(prefix["label"])
+                    if not in_test:
+                        fake.append(prefix["label"])
                 else:
                     real.append(prefix["label"])
     if real:
@@ -1305,51 +1400,7 @@ AUTH_DEFINITION_RES = [
 ]
 
 
-# Code that sets an environment variable, with the variable's name in "name":
-# os.environ["X"] = ..., os.environ.setdefault("X", ...), setenv("X", ...)
-# (monkeypatch.setenv, os.Setenv, t.Setenv), putenv("X", ...),
-# vi.stubEnv("X", ...), process.env.X = ..., process.env["X"] = ...,
-# ENV["X"] = .... Reading a variable is not setting it.
-ENV_WRITE_RES = [
-    re.compile(r"""\b(?:environ|ENV|process\.env)\[\s*["'`](?P<name>[\w$]+)["'`]\s*\]\s*=(?!=)"""),
-    re.compile(r"""\bprocess\.env\.(?P<name>[\w$]+)\s*=(?!=)"""),
-    re.compile(r"""\b(?:environ\.setdefault|\w*[sS]etenv|putenv|stubEnv)\s*\(\s*["'`](?P<name>[\w$]+)["'`]"""),
-]
-
-
-def _env_written_names(line):
-    """Names of the environment variables a line sets (see ENV_WRITE_RES).
-
-    Example: 'monkeypatch.setenv("API_KEY", key)' -> {"API_KEY"}.
-    """
-    return {m.group("name") for pat in ENV_WRITE_RES for m in pat.finditer(line)}
-
-
-def _placeholder_names(line, cfg):
-    """Names on a line that are given a placeholder: a quoted value that is
-    empty, shorter than the secret rule's min_value_length, or holds one of
-    its fake markers. The name can be a variable, a key or a keyword
-    argument: TOKEN = "x", "TOKEN": "", Client(token="dummy").
-
-    Example: 'API_KEY = "test-key"' -> {"API_KEY"}.
-    """
-    names = set()
-    for m in PLACEHOLDER_VALUE_RE.finditer(line):
-        value = m.group("value")
-        if len(value) < cfg["min_value_length"] or _is_fake_value(value, cfg):
-            names.add(m.group("name"))
-    return names
-
-
-# A name given a quoted value: an assignment or keyword argument (TOKEN = "x",
-# token="x"), or a mapping entry ("token": "x", token: "x", "token" => "x").
-# Not a comparison, and not an argument after a comma: verify(token, "ok").
-PLACEHOLDER_VALUE_RE = re.compile(
-    r"""(?P<name>[A-Za-z_$][\w$]*)["'`]?\]?\s*(?::|=>|=(?![=>]))\s*(?P<quote>["'`])(?P<value>(?:\\.|(?!(?P=quote))[^\\])*)(?P=quote)"""
-)
-
-
-def credential_matches(hunk, rules, path=""):
+def credential_matches(hunk, rules):
     """Where changed code names a credential: passwords, tokens, cookies,
     auth headers, API keys. A list of Signal.matched entries, one per name,
     first occurrence first; empty when there is none.
@@ -1357,10 +1408,7 @@ def credential_matches(hunk, rules, path=""):
     Reads names (identifiers, and one-word strings such as a header name) on
     changed code lines, and the name of an existing function the change sits
     in: a change inside is_authorized() changes who is authorized. (A function
-    the hunk adds is a name, not content.) In a test file, a name that is
-    given a placeholder value ("x", "", "dummy-token") or set as an
-    environment variable is test setup, not credential handling; a
-    real-looking key there is the secret rule's to flag. A definition the hunk deletes
+    the hunk adds is a name, not content.) A definition the hunk deletes
     whole is skipped: code that is gone cannot run, and every caller it had
     changes too, in a hunk of its own. Ignores comments, docstrings, imports and prose in
     strings, so log("login failed") is not a match. A bare "token"
@@ -1374,20 +1422,12 @@ def credential_matches(hunk, rules, path=""):
     words, pairs = set(cfg["content_words"]), cfg["content_pairs"]
     added_definitions = {_definition_name(t) for i, (k, t) in enumerate(hunk.body) if k == "+" and i not in hunk.prose}
     deleted = _deleted_definition_lines(hunk)
-    in_test = bool(path) and _is_test_path(path, rules)
-    secret_cfg = rule(rules, "secret_value")
-    # In a test file: names the hunk sets as environment variables or gives
-    # placeholder values. They stay placeholders wherever the hunk uses them.
-    setup = set()
-    if in_test:
-        for _, line in hunk.changed_code():
-            setup |= _env_written_names(line) | _placeholder_names(line, secret_cfg)
     found, seen = [], set()
     for i, line in hunk.changed_code():
         if _is_import_line(line) or i in deleted:
             continue
         for name in _line_names(line):
-            if name in seen or name in setup:
+            if name in seen:
                 continue
             seen.add(name)
             if name not in added_definitions and _words_match(_name_words(name), words, pairs, adjacent=True):
@@ -1493,19 +1533,25 @@ def detect_sign_in(hunk, path, rules):
     Stop: a new definition named with one (auth_definition, "Authentication
     logic", names kept in the signal), or a file named with one (auth_module,
     "Authentication module"). Otherwise it is a Look (auth_content,
-    "References authentication or credentials"). Every reason names what it
-    matched and where. Ignores docs and examples (tests get at most a Look),
-    and an authentication word in a name with nothing matched in the code: a
+    "Uses credential names"). Every reason names what it matched and where.
+    Ignores docs and examples, test files unless a real-looking secret was
+    added to them (see detect_secret), and an authentication word in a name with nothing matched in the code: a
     chat session or an agent session is not a match.
 
     Example: line 12 of src/auth/session.ts, "+  res.setHeader('Set-Cookie', token)"
     -> Stop, "Authentication module: matched `Cookie` on line 12; file name
-    `session.ts`." The same line in src/util/http.ts -> Look, "References
-    authentication or credentials: matched `Cookie` on line 12."
+    `session.ts`." The same line in src/util/http.ts -> Look, "Uses
+    credential names: matched `Cookie` on line 12."
     """
     if not _is_code_not_example(path):
         return None
-    matched = credential_matches(hunk, rules, path)
+    if _is_test_path(path, rules):
+        # Tests that use auth helpers are just tests. A real-looking secret
+        # in one is the secret rule's Stop; the auth match then adds the names.
+        secret = detect_secret(hunk, path, rules)
+        if not secret or secret.rule != "secret_value":
+            return None
+    matched = credential_matches(hunk, rules)
     if not matched:
         return None
     cfg = rule(rules, "sign_in")
@@ -1832,6 +1878,8 @@ NEW_FUNCTION_NAME_RES = [
     re.compile(r"^\s*(?:async\s+)?def\s+(?!test_)(\w+)\s*\("),
     re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*(\w+)\s*[<(]"),
     re.compile(r"^\s*(?:export\s+)?const\s+(\w+)\s*=\s*(?:async\s*)?\("),
+    re.compile(r"^func\s+(?:\([^)]*\)\s*)?(\w+)\s*[\[(]"),
+    re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(\w+)\s*[<(]"),
 ]
 
 
@@ -2087,14 +2135,31 @@ def describe_change(hunk, path=""):
     data_reason = data_change_reason(path)
     if data_reason:
         return Signal("look", data_reason[0].upper() + data_reason[1:] + ".", "default")
+    deleted = _deleted_definition_lines(hunk)
+    # Definitions the hunk deletes whole and does not define again.
+    redefined = {_definition_name(line) for kind, line in hunk.body if kind == "+"}
+    gone = [n for n in (_definition_name(hunk.body[i][1]) for i in sorted(deleted)) if n and n not in redefined]
+    if gone and all(i in deleted for i, _ in hunk.changed_code()):
+        return Signal("look", f"Removes {_join_names(gone)}.", "removed_definition", gone)
+    definitions = [d for d in _changed_definitions(hunk) if d[0] not in gone]
     name = enclosing_definition(hunk)
+    if name in gone:
+        name = None
+    if not name:
+        # The first definition the change edits; one it only adds is listed as added.
+        name = next((n for n, new, _ in definitions if not new), None)
+    # For the row: every name the change is about, and as matched
+    # "definition" entries the ones it adds.
+    names = ([name] if name else []) + [n for n, new, _ in definitions if n != name and not new]
+    new_definitions = [
+        {"name": n, "line": hunk.line_number(i), "where": "definition"} for n, new, i in definitions if new and n != name
+    ]
     removed, added = hunk.removed_code, hunk.added_code
     for rule, describer in CHANGE_DESCRIBERS:
         reason = describer(name, removed, added)
         if reason:
-            return Signal("look", reason, rule)
-    where = f"Changes {name}" if name else "Changes code"
-    return Signal("look", f"{where}; no rule describes the change.", "default")
+            return Signal("look", reason, rule, names, new_definitions)
+    return Signal("look", f"Changes {name}." if name else "Changes code.", "default", names, new_definitions)
 
 
 # ============================================================================
@@ -2112,12 +2177,43 @@ def detect_import_only(hunk):
 
     Example: "-import os" "+import os, sys".
     """
-    changed = hunk.added + hunk.removed
-    if not any(l.strip() for l in changed):
+    changed = [(i, line) for i, (kind, line) in enumerate(hunk.body) if kind != " "]
+    if not any(line.strip() for _, line in changed):
         return None
-    if all(_is_import_line(l) for l in changed):
+    in_block = _import_block_lines(hunk)
+    if all(i in in_block or _is_import_line(line) for i, line in changed):
         return Signal("skim", "Only import statements changed.", "import_only")
     return None
+
+
+# The line that opens a bracketed import list: Python's "from x import (" and Go's "import (".
+IMPORT_BLOCK_OPEN_RE = re.compile(r"^\s*(?:from\s+[\w.]+\s+)?import\s*\($")
+IMPORT_BLOCK_CLOSE_RE = re.compile(r"^\s*\)\s*$")
+
+
+def _import_block_lines(hunk):
+    """Indexes into hunk.body of the lines of bracketed import lists, the
+    brackets included. A list is followed on each side of the diff, so an
+    import that grows into a list ("-from a import b, c" "+from a import (")
+    counts too, and so does a list that runs past the end of the hunk.
+
+    Example: Go's 'import (' '+  "io"' ')' -> the indexes of all three lines.
+    """
+    found = set()
+    for side in ("-", "+"):
+        open_at = None
+        for i, (kind, line) in enumerate(hunk.body):
+            if kind not in (" ", side):
+                continue
+            if open_at is None and IMPORT_BLOCK_OPEN_RE.match(line):
+                open_at = i
+            elif open_at is not None and IMPORT_BLOCK_CLOSE_RE.match(line):
+                found.update(j for j in range(open_at, i + 1) if hunk.body[j][0] in (" ", side))
+                open_at = None
+        if open_at is not None:
+            # The list runs past the end of the hunk.
+            found.update(j for j in range(open_at, len(hunk.body)) if hunk.body[j][0] in (" ", side))
+    return found
 
 
 def detect_comment_only(hunk):
@@ -2239,7 +2335,8 @@ def classify_hunk(file_diff, hunk, rules):
             s = detector(hunk, rules, path)
             if s:
                 signals.append(s)
-    new_fn = detect_new_function(hunk)
+    # A function in a docs file is a code sample.
+    new_fn = None if _is_docs_path(path, rules) else detect_new_function(hunk)
     if new_fn:
         signals.append(new_fn)
     path_signal = classify_file_path(path, rules) or detect_generated_marker(file_diff, rules)
@@ -2381,22 +2478,32 @@ def _dir_label(dir_path):
 
 
 def _merge_groups(groups, a, b):
-    """Merge the groups in folders a and b into one in the folder they share."""
-    files = groups.pop(a) | groups.pop(b)
+    """Merge the groups in folders a and b into one in the folder they
+    share, with every other group inside that folder."""
     common = _common_dir(a, b)
-    groups[common] = groups.get(common, set()) | files
+    files = set()
+    for g in [g for g in groups if g in (a, b) or _contains(common, g)]:
+        files |= groups.pop(g)
+    groups[common] = files
+
+
+def _contains(folder, other):
+    """True when other is folder or sits inside it."""
+    return other == folder or other.startswith(folder + "/")
 
 
 def _closest_group(groups, d):
     """The other group whose folder shares the deepest folder with d: on a
     tie the smaller group, then the first by folder. None when no other
-    group shares a folder with d."""
+    group shares a folder with d, or when the shared folder holds a third
+    group of two or more files: "internal/" next to "internal/config/"
+    reads as if one held the other. (Lone files there join the merge.)"""
     best = None
     for other in sorted(groups):
         if other == d:
             continue
         common = _common_dir(d, other)
-        if not common:
+        if not common or any(_contains(common, g) and len(groups[g]) > 1 for g in groups if g not in (d, other)):
             continue
         key = (-common.count("/") - 1, len(groups[other]))
         if best is None or key < best[0]:
@@ -2411,10 +2518,12 @@ def _coarsen_groups(file_paths):
     Files at the top of the repository are others. A folder with one file
     merges with the group that shares the deepest folder with it (a lone
     .github/pull_request_template.md joins .github/workflows/ as .github/);
-    when no group shares a folder with it, its file is one of the others.
-    Then, while there are more than MAX_SPLIT_GROUPS groups, the two that
-    share the deepest folder merge; when no two share one, the smallest
-    groups' files become others.
+    when no group shares a folder with it, or the shared folder holds a
+    third group of two or more files, its file is one of the others. Then, while there are more
+    than MAX_SPLIT_GROUPS groups, the two that share the deepest folder
+    merge, taking in any group inside that folder; when no two share one,
+    the smallest groups' files become others. So no merge makes a group
+    whose folder holds another group.
     """
     groups, others = {}, []
     for f in sorted(file_paths):
@@ -2474,16 +2583,40 @@ def _files_in_read_order(rows):
 OTHER_FILES_LISTED = 5
 
 
-def _others_line(other_files):
-    """The split's line for the files in no group: their count, then up to OTHER_FILES_LISTED paths.
+# The "plus N other files" line wraps to at most this many lines, naming fewer files to fit.
+OTHERS_MAX_LINES = 2
 
-    Example: ["CHANGELOG.md", "docs/about.md"] -> "plus 2 top-level files: CHANGELOG.md, docs/about.md".
+
+def _others_lines(other_files):
+    """The split's printed lines for the files in no group (see
+    _others_line), wrapped at TEXT_WIDTH to at most OTHERS_MAX_LINES lines:
+    fewer paths are named when more would not fit.
+    """
+    for listed in range(min(len(other_files), OTHER_FILES_LISTED), -1, -1):
+        wrapped = textwrap.wrap(
+            _others_line(other_files, listed), TEXT_WIDTH, initial_indent="  ", subsequent_indent="    ", break_on_hyphens=False
+        )
+        if len(wrapped) <= OTHERS_MAX_LINES:
+            break
+    return wrapped
+
+
+def _others_line(other_files, listed=OTHER_FILES_LISTED):
+    """The split's line for the files in no group: their count, then up to
+    `listed` paths. "top-level" only when every one of them is.
+
+    Example: ["CHANGELOG.md", "README.md"] -> "plus 2 top-level files:
+    CHANGELOG.md, README.md"; ["CHANGELOG.md", "docs/about.md"] -> "plus 2
+    other files: CHANGELOG.md, docs/about.md".
     """
     n = len(other_files)
     word = "file" if n == 1 else "files"
-    listed = ", ".join(other_files[:OTHER_FILES_LISTED])
-    more = f" and {n - OTHER_FILES_LISTED} more" if n > OTHER_FILES_LISTED else ""
-    return f"plus {n} top-level {word}: {listed}{more}"
+    kind = "top-level" if all("/" not in f for f in other_files) else "other"
+    if not listed:
+        return f"plus {n} {kind} {word}"
+    paths = ", ".join(other_files[:listed])
+    more = f" and {n - listed} more" if n > listed else ""
+    return f"plus {n} {kind} {word}: {paths}{more}"
 
 
 def _group_letters(n):
@@ -2618,6 +2751,11 @@ class _NamesPhrase:
         self.more = more
         self.noun = noun
 
+    def copy(self):
+        twin = copy.copy(self)
+        twin.names = list(self.names)
+        return twin
+
     def text(self, limit):
         if limit == 0:
             n = len(self.names)
@@ -2641,16 +2779,53 @@ class _Detail(str):
         return obj
 
 
+# How many matched names a row gives. Past that it gives none: a list of
+# identifiers tells a stranger little, and a count tells them less.
+MATCHED_NAMES_SHOWN = 2
+
+
+# Sign-in labels and how a row says what they matched.
+CREDENTIAL_NAMES = "uses credential names"
+
+
+class _MatchedPhrase(_NamesPhrase):
+    """A rule's label and up to MATCHED_NAMES_SHOWN of the names it
+    matched, in plain words. More names than that, or limit 0, gives the
+    label alone.
+
+    Example: ("data deletion statement", ["DELETE FROM"]) -> "data deletion
+    statement (DELETE FROM)"; ("uses credential names", ["AuthConfig"]) ->
+    "uses credential names such as AuthConfig".
+    """
+
+    def __init__(self, label, names, such_as):
+        super().__init__(label, names)
+        self.such_as = such_as
+
+    def text(self, limit):
+        if not self.names or len(self.names) > min(limit, MATCHED_NAMES_SHOWN):
+            return self.prefix
+        listed = _join_names(self.names, limit=len(self.names))
+        return f"{self.prefix} such as {listed}" if self.such_as else f"{self.prefix} ({listed})"
+
+
 def _matched_phrase(label, names):
     """A row's phrase for a rule that matched names: its label, lowercased,
     and the names merged across the file's hunks, without line numbers (the
-    row gives the lines).
+    row gives the lines). A sign-in Stop label says which credential names
+    it saw too.
 
-    Example: ("References authentication or credentials", ["accessToken"])
-    -> a phrase that reads "references authentication or credentials,
-    matched `accessToken`".
+    Example: ("Uses credential names", ["accessToken"]) -> a phrase that
+    reads "uses credential names such as accessToken"; ("Authentication
+    logic", ["password"]) -> "authentication logic, uses credential names
+    such as password".
     """
-    return _NamesPhrase(f"{lower_first(label)}, matched ", [f"`{n}`" for n in names])
+    label = lower_first(label)
+    if label == CREDENTIAL_NAMES:
+        return _MatchedPhrase(label, names, such_as=True)
+    if label in ("authentication logic", "authentication module"):
+        return _MatchedPhrase(f"{label}, {CREDENTIAL_NAMES}", names, such_as=True)
+    return _MatchedPhrase(label, names, such_as=False)
 
 
 # "Changes NAME; ..." or "Changes NAME." from describe_identifiers / the default.
@@ -2662,6 +2837,11 @@ SPECIFIC_DESCRIBER_RULES = frozenset({"identifier_swap", "wrapped_in_condition",
 
 # How many names of one kind a row lists before it says "and N more".
 NAMES_PER_PHRASE = 3
+
+
+def _signal(item):
+    """The signal that gave the item its rule, as a dict; {} when there is none."""
+    return next((s for s in item.get("signals", []) if s["rule"] == item["rule"]), {})
 
 
 def _new_function_names(items):
@@ -2709,8 +2889,8 @@ def _file_group_reason(file_items, file_status):
     specific phrase is kept only when it is the file's one: several of them
     read alike ("a now calls x instead of y", "b now calls x instead of y"),
     so their names join the "changes" list instead. A test file's helper
-    functions are not listed; "new tests" covers them. A file with nothing to
-    say falls back to "changes code; no rule describes the change" (or
+    functions are not listed when it has new tests; "new tests" covers them. A file with nothing to
+    say falls back to "changes code" (or
     "changes JSON values" and the like for a data file).
 
     Returns (pile, phrases): each phrase is a string or a _NamesPhrase.
@@ -2723,6 +2903,8 @@ def _file_group_reason(file_items, file_status):
     is_test = file_items[0].get("_is_test", False)
 
     rule_phrases, specific, new_tests = [], [], False
+    # Definitions hunks remove whole, and classes and other names they add.
+    removed_names, added_definitions = [], []
     # Names from "changes NAME" reasons and from specific phrases, in line order.
     changed, changes_names, specific_names = [], set(), set()
     # Rules whose reasons name what they matched: one phrase per label, names merged.
@@ -2744,12 +2926,18 @@ def _file_group_reason(file_items, file_status):
                     specific_names.add(subject)
                     if subject not in changed:
                         changed.append(subject)
+        elif rule == "removed_definition":
+            removed_names.extend(n for n in _signal(it).get("names", []) if n not in removed_names)
         elif rule in DESCRIBER_RULES or rule == "default":
+            sig = _signal(it)
             m = CHANGES_NAME_RE.match(it["reason"])
-            if m:
-                changes_names.add(m.group(1))
-                if m.group(1) not in changed:
-                    changed.append(m.group(1))
+            for name in sig.get("names") or ([m.group(1)] if m else []):
+                changes_names.add(name)
+                if name not in changed:
+                    changed.append(name)
+            added_definitions.extend(
+                d["name"] for d in sig.get("matched", []) if d["where"] == "definition" and d["name"] not in added_definitions
+            )
         elif rule not in RULE_TO_PHRASE and MATCHED_REASON_RE.match(it["reason"]):
             label = MATCHED_REASON_RE.match(it["reason"]).group(1)
             if label not in matched_by_label:
@@ -2786,11 +2974,18 @@ def _file_group_reason(file_items, file_status):
         named = [n for n in changed if n in changes_names or n in folded]
     changed = named
     phrases = list(rule_phrases) + specific
-    new_names = [] if is_test else _new_function_names(file_items)
+    # In a test file, "new tests" covers the helpers it adds; without new tests the helpers are named.
+    skip_new = is_test and any(
+        s["rule"] in ("new_test_function", "new_test_file") for it in file_items for s in it.get("signals", [])
+    )
+    new_names = [] if skip_new else [f"{n}()" for n in _new_function_names(file_items)]
+    new_names += [] if skip_new else [n for n in added_definitions if f"{n}()" not in new_names]
     # "authentication logic" already covers the definitions it matched; their names stay out of the reason.
     sign_in_names = {n for it in file_items for sig in it.get("signals", []) if sig["rule"] == "auth_definition" for n in sig.get("names", [])}
     defines_functions = bool(new_names)
-    new_names = [n for n in new_names if n not in sign_in_names]
+    new_names = [n for n in new_names if n.removesuffix("()") not in sign_in_names]
+    # "and 2 more functions" when every new name is a function, else "and 2 more definitions".
+    new_noun = "function" if all(n.endswith("()") for n in new_names) else "definition"
     if file_status == "deleted":
         if not phrases:
             phrases.append("deleted file")
@@ -2799,21 +2994,23 @@ def _file_group_reason(file_items, file_status):
             # The Stop reason already says what matters; the new names are in the file.
             phrases.append("new file")
         elif new_names:
-            phrases.append("new file, new functions")
+            phrases.append(_NamesPhrase("new file with ", new_names, more=True, noun=new_noun))
         elif not phrases and not new_tests:
             phrases.append("new file")
     elif new_names:
         verb = "also adds " if file_pile == "stop" else "adds "
-        phrases.append(_NamesPhrase(verb, [f"{n}()" for n in new_names], more=True, noun="function"))
-    changed = [n for n in changed if n not in new_names]
+        phrases.append(_NamesPhrase(verb, new_names, more=True, noun=new_noun))
+    changed = [n for n in changed if f"{n}()" not in new_names and n not in new_names and n not in removed_names]
     if changed and file_status != "added":
         phrases.append(_NamesPhrase("changes ", changed, noun="definition"))
+    if removed_names and file_status != "deleted":
+        phrases.append(_NamesPhrase("removes ", removed_names, noun="definition"))
     if new_tests and "new tests" not in phrases:
         phrases.append("new tests")
 
     if not phrases and file_pile == "look":
         # Nothing more specific to say, so give the general reason the file is in Look.
-        phrases.append(data_change_reason(path) or "changes code; no rule describes the change")
+        phrases.append(data_change_reason(path) or "changes code")
     return file_pile, phrases
 
 
@@ -2953,21 +3150,21 @@ def _drop_detail(phrases, limits):
         changes.names.insert(0, subject)
 
 
-def _fit_reason(phrases, file_items):
-    """The pieces of a row's reason, shortened until the row wraps to at most
-    MAX_ROW_LINES lines. Specific phrases go first, the last first. Then name
+def _fit_reason(phrases, file_items, width, max_lines=MAX_ROW_LINES):
+    """The pieces of a row's reason, shortened until it wraps at width to at
+    most max_lines lines. Specific phrases go first, the last first. Then name
     lists shrink, the last list in the row first, down to one name each;
     then the row gives fewer line numbers; then phrases after the first are
     left out; then name lists give only their count. A row that is still too
-    long is cut at MAX_ROW_LINES lines, ending in "...".
+    long is cut at max_lines lines, ending in "...".
     """
-    phrases = [_NamesPhrase(p.prefix, p.names, p.more, p.noun) if isinstance(p, _NamesPhrase) else p for p in phrases]
+    phrases = [p.copy() if isinstance(p, _NamesPhrase) else p for p in phrases]
     limits = [NAMES_PER_PHRASE if isinstance(p, _NamesPhrase) else None for p in phrases]
     line_limit = LINES_PER_ROW
     while True:
         units = _reason_units(phrases, limits, _lines_clause(file_items, line_limit))
-        wrapped = _wrap_units(units)
-        if len(wrapped) <= MAX_ROW_LINES:
+        wrapped = _wrap_units(units, width)
+        if len(wrapped) <= max_lines:
             return units
         shrinkable = [k for k, p in enumerate(phrases) if limits[k] and min(limits[k], len(p.names)) > 1]
         if any(isinstance(p, _Detail) for p in phrases):
@@ -2983,19 +3180,21 @@ def _fit_reason(phrases, file_items):
         elif limits and limits[0]:
             limits[0] = 0
         else:
-            return wrapped[: MAX_ROW_LINES - 1] + [wrapped[MAX_ROW_LINES - 1] + " ..."]
+            last = textwrap.shorten(wrapped[max_lines - 1], width - 4, placeholder="")
+            return wrapped[: max_lines - 1] + [last + " ..."]
 
 
 def _row_from_file(file_path, file_items):
     file_status = file_items[0].get("status", "modified")
     file_pile, phrases = _file_group_reason(file_items, file_status)
-    units = _fit_reason(phrases, file_items)
 
     return {
         "pile": file_pile,
         "location": file_path,
         "files": [file_path],
-        "reason_lines": units,
+        # Fitted to the row's width by _fit_rows.
+        "reason_lines": None,
+        "_phrases": phrases,
         "sort_key": (file_path, 0),
         "role": file_role(file_path, file_items[0].get("_is_test", False)),
         "size": _changed_line_count(file_items),
@@ -3014,19 +3213,30 @@ def _file_rows(remaining_items):
 MAX_QUOTED_CHARS = 40
 
 
-def _shorten(code):
-    """A line of code short enough to quote in a row: cut at MAX_QUOTED_CHARS, ending in "...".
+def _shorten(code, limit=MAX_QUOTED_CHARS):
+    """A line of code short enough to quote in a row: cut at limit, ending in "...".
 
     Example: a 60-character line -> its first 37 characters and "...".
     """
-    return code if len(code) <= MAX_QUOTED_CHARS else code[: MAX_QUOTED_CHARS - 3] + "..."
+    return code if len(code) <= limit else code[: limit - 3] + "..."
+
+
+def _group_reason(chosen_items, quoted_chars=MAX_QUOTED_CHARS):
+    """A collapsed group's two sentences, quoting lines cut at quoted_chars."""
+    hunk = chosen_items[0]["_hunk"]
+    removed_line = _shorten(_normalized_nonblank(hunk.removed)[0], quoted_chars)
+    added_line = _shorten(_normalized_nonblank(hunk.added)[0], quoted_chars)
+    repr_item, spot_items = chosen_items[0], chosen_items[1:3]
+    line1 = f"Same change in each: {removed_line} removed, {added_line} added."
+    line2 = (
+        f"Read {Path(repr_item['file']).name}:{_single_line_ref(repr_item['lines'])}; "
+        f"spot-check {Path(spot_items[0]['file']).name} and {Path(spot_items[1]['file']).name}."
+    )
+    return [line1, line2]
 
 
 def _row_from_group(chosen_items):
     files = [i["file"] for i in chosen_items]
-    hunks = [i["_hunk"] for i in chosen_items]
-    removed_line = _shorten(_normalized_nonblank(hunks[0].removed)[0])
-    added_line = _shorten(_normalized_nonblank(hunks[0].added)[0])
 
     parents = {str(Path(f).parent) for f in files}
     if len(parents) == 1:
@@ -3035,20 +3245,12 @@ def _row_from_group(chosen_items):
         common_dir = os.path.commonpath([str(Path(f).parent) for f in files])
     label = "(root)" if common_dir in ("", ".") else common_dir.replace(os.sep, "/") + "/"
 
-    repr_item = chosen_items[0]
-    spot_items = chosen_items[1:3]
-
     location = f"{label} ({len(files)} files)"
-    line1 = f"Same change in each: {removed_line} removed, {added_line} added."
-    line2 = (
-        f"Read {Path(repr_item['file']).name}:{_single_line_ref(repr_item['lines'])}; "
-        f"spot-check {Path(spot_items[0]['file']).name} and {Path(spot_items[1]['file']).name}."
-    )
     return {
         "pile": "look",
         "location": location,
         "files": files,
-        "reason_lines": [line1, line2],
+        "reason_lines": _group_reason(chosen_items),
         "sort_key": (label, 0),
         "role": file_role(files[0], chosen_items[0].get("_is_test", False)),
         "size": _changed_line_count(chosen_items),
@@ -3071,9 +3273,57 @@ def build_rows(items):
 
     stop_rows = sorted((r for r in rows if r["pile"] == "stop"), key=order)
     look_rows = sorted((r for r in rows if r["pile"] == "look"), key=order)
+    rows = stop_rows + look_rows
+    _fit_rows(rows)
     for r in rows:
         r.pop("_items", None)
-    return stop_rows + look_rows
+        r.pop("_phrases", None)
+    return rows
+
+
+# No printed line of a row is wider than TEXT_WIDTH. A long path moves the
+# reason column right, but no further than MAX_REASON_COLUMN; a longer path
+# gets a line of its own, with the reason under it, starting where the path
+# starts.
+TEXT_WIDTH = 100
+MAX_REASON_COLUMN = 50
+
+
+def _row_layout(rows):
+    """(prefix width, location width, reason column) for a list of rows.
+
+    The prefix is "  12. LOOK  ". Locations up to the location width share
+    their first line with the reason; longer ones get a line of their own.
+    """
+    num_width = len(str(len(rows))) if rows else 1
+    prefix = 2 + num_width + 1 + 1 + 4 + 2
+    longest = max((len(r["location"]) for r in rows), default=0)
+    column = min(prefix + longest + 3, MAX_REASON_COLUMN)
+    return prefix, column - prefix - 3, column
+
+
+def _reason_column(r, layout):
+    """Where a row's reason starts: the reason column, or under the path
+    when the path has a line of its own."""
+    prefix, loc_width, column = layout
+    return column if len(r["location"]) <= loc_width else prefix
+
+
+def _fit_rows(rows):
+    """Fit every row's reason to the width right of where it starts, in at
+    most MAX_ROW_LINES printed lines, its own path line included.
+    """
+    layout = _row_layout(rows)
+    for r in rows:
+        width = TEXT_WIDTH - _reason_column(r, layout)
+        max_lines = MAX_ROW_LINES - (len(r["location"]) > layout[1])
+        if r.get("_phrases") is not None:
+            r["reason_lines"] = _fit_reason(r["_phrases"], r["_items"], width, max_lines)
+            continue
+        for chars in (MAX_QUOTED_CHARS, 30, 20, 10):
+            r["reason_lines"] = _group_reason(r["_items"], chars)
+            if len(_wrap_units(r["reason_lines"], width)) <= max_lines:
+                break
 
 
 def _mark_used_elsewhere(rows):
@@ -3109,15 +3359,12 @@ def skim_category(item):
     return SKIM_RULE_TO_CATEGORY.get(item.get("rule"), "other")
 
 
-REASON_WRAP_WIDTH = 72
-
-
 # "and 6 more", "and 6 more functions" and "+6 more": a row does not break a line inside them.
-MORE_RE = re.compile(r"(?:\band |\+)\d+ more(?: functions)?")
+MORE_RE = re.compile(r"(?:\band |\+)\d+ more(?: functions?| definitions?)?")
 NO_BREAK = "\u00a0"
 
 
-def _wrap_units(units, width=REASON_WRAP_WIDTH):
+def _wrap_units(units, width):
     """Wrap a row's reason to width. A piece that fits on the current line
     goes there; otherwise it starts a new line, so a clause is not split
     across lines unless it is longer than a line by itself.
@@ -3144,20 +3391,26 @@ def _wrap_units(units, width=REASON_WRAP_WIDTH):
 
 
 def render_rows(rows):
-    n = len(rows)
-    num_width = len(str(n)) if n else 1
-    loc_width = max((len(r["location"]) for r in rows), default=0)
+    """The rows as printed lines, none wider than TEXT_WIDTH (see _row_layout)."""
+    layout = _row_layout(rows)
+    prefix_width, loc_width, _ = layout
+    num_width = prefix_width - 10
     lines = []
     for idx, r in enumerate(rows, start=1):
-        num_field = f"{idx:>{num_width}}."
-        pile_field = r["pile"].upper().ljust(4)
-        loc_field = r["location"].ljust(loc_width)
-        prefix = f"  {num_field} {pile_field}  "
-        wrapped = _wrap_units(r["reason_lines"]) or [""]
-        indent = " " * (len(prefix) + loc_width + 3)
-        lines.append(f"{prefix}{loc_field}   {wrapped[0]}")
-        for extra in wrapped[1:]:
-            lines.append(f"{indent}{extra}")
+        prefix = f"  {idx:>{num_width}}. {r['pile'].upper().ljust(4)}  "
+        column = _reason_column(r, layout)
+        indent = " " * column
+        wrapped = _wrap_units(r["reason_lines"], TEXT_WIDTH - column) or [""]
+        location = r["location"]
+        if len(location) <= loc_width:
+            lines.append(f"{prefix}{location.ljust(loc_width)}   {wrapped[0]}")
+            wrapped = wrapped[1:]
+        else:
+            room = TEXT_WIDTH - prefix_width
+            if len(location) > room:
+                location = "..." + location[len(location) - room + 3 :]
+            lines.append(f"{prefix}{location}")
+        lines.extend(f"{indent}{extra}" for extra in wrapped)
     return lines
 
 
@@ -3281,7 +3534,7 @@ def render_text(items, task=None):
         for letter, (label, count) in zip(_group_letters(len(groups)), groups):
             lines.append(f"  {letter}. {label} ({count} files)")
         if other_files:
-            lines.append(f"  {_others_line(other_files)}")
+            lines.extend(_others_lines(other_files))
 
     if rows:
         lines.append("")

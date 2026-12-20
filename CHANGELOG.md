@@ -20,21 +20,23 @@ All notable changes to Riverbed are listed here. The format follows
   auth headers), which cannot tell a user signing in from code calling an
   API with a key, so the labels no longer say "sign-in". "Sign-in code" is
   now "Authentication logic", "Sign-in module" is "Authentication module"
-  and "Touches sign-in" is "References authentication or credentials".
-  "Test credential values" is unchanged.
+  and "Touches sign-in" is "Uses credential names". "Test credential
+  values" is unchanged.
 - focused-read: reasons now name the matched identifier and its line, for
-  example "References authentication or credentials: matched `accessToken`
-  on line 42." This applies to the authentication rules (`auth_definition`,
-  `auth_module`, `auth_content`), the limits and protections rules
+  example "Uses credential names: matched `accessToken` on line 42." This
+  applies to the authentication rules (`auth_definition`, `auth_module`,
+  `auth_content`), the limits and protections rules
   (`request_limits`, `access_rules`, `transport`) and the content rules
   (`delete_data`, `broad_except`). `auth_definition` and `auth_module` also
   name the new definition or the file name that matched. A row in READ IN
-  THIS ORDER lists up to three matched names, without line numbers.
+  THIS ORDER says it in plain words and gives one or two of the names, with
+  no line numbers: "uses credential names such as AuthConfig", "data
+  deletion statement (DELETE FROM)". Past two names it gives none.
 - focused-read: `delete_data` reads "Data deletion statement" instead of
   "Bulk data deletion". Its pattern does not read a WHERE clause, so it
   cannot tell a bulk delete from a single row.
-- No hunk changes pile. Every hunk in the tests and eval cases lands in the
-  same pile, with the same rule, as before.
+- The label and reason changes above move no hunk to another pile. The
+  path rule changes and the fixes below do, and each says so.
 - Output you may see change:
   - The `reason` of these rules' items, and the `reason` of their rows in
     `read_order`, in JSON, text and HTML reports. Anything that matches on
@@ -73,8 +75,11 @@ All notable changes to Riverbed are listed here. The format follows
   most three functions or matches of one kind, then "and N more", and at
   most five line numbers, then "+N more". A row wraps to at most four
   lines; when it would need more, it lists fewer names, then fewer line
-  numbers. On pull requests #18 to #21 together, the longest row went from
-  14 lines to 4 and the report from 42 lines to 28.
+  numbers. No printed line of a row is wider than 100 characters: a long
+  path moves the reason column right, but no further than column 50, and
+  a longer path gets a line of its own with the reason below it. On pull
+  requests #18 to #21 together, the longest row went from 14 lines to 4
+  and the report from 42 lines to 28.
 - focused-read: when a file has several changes described the same way
   ("render_text now calls _hunk_count instead of len" and the same for two
   more functions), the row names those functions in its "changes ..."
@@ -89,9 +94,12 @@ All notable changes to Riverbed are listed here. The format follows
 - focused-read: the suggested split counts every file. A folder with one
   file joins the group that shares the deepest folder with it, so
   `.github/pull_request_template.md` and two workflows make `.github/ (3
-  files)`. Files in no group are listed by path after the groups, as
-  "plus 4 top-level files: ...", even when they also have a row. Groups
-  are listed in reading order. The HTML report lists those files too.
+  files)`. A folder never joins a group when the folder they share holds
+  another group, so the split does not show `internal/ (3 files)` next to
+  `internal/config/ (5 files)`. Files in no group are listed by path after
+  the groups, as "plus 4 other files: ...", or "top-level files" when all
+  of them are, even when they also have a row. Groups are listed in
+  reading order. The HTML report lists those files too.
 - focused-read: the note under READ IN THIS ORDER ("Stops first. Within
   each pile: ...") is gone from the text report, the pull request comment
   and the HTML report. The rows follow the heading directly, in the same
@@ -109,8 +117,11 @@ All notable changes to Riverbed are listed here. The format follows
   in text, HTML and the pull request comment, and the two errors about a
   malformed diff say "change" and "line" instead. JSON keys are unchanged.
 - focused-read: `deploy_config` is split in two. GitHub Actions workflows,
-  `.circleci/config.yml` and a Jenkinsfile are `ci_config`, "CI
-  configuration"; a Dockerfile and `docker-compose.yml` stay
+  `.circleci/config.yml`, a Jenkinsfile, `.gitlab-ci.yml`,
+  `bitbucket-pipelines.yml` and Azure Pipelines files (`azure-pipelines.yml`
+  and YAML under an `azure-pipelines/` or `pipelines/` folder, including
+  `build/azure-pipelines/`) are `ci_config`, "CI configuration"; a
+  Dockerfile and `docker-compose.yml` stay
   `deploy_config`, "Deployment configuration". Both are Stop. Anything that
   matches on the rule name `deploy_config` for a workflow file needs
   updating.
@@ -134,15 +145,32 @@ All notable changes to Riverbed are listed here. The format follows
   that called `credential_matches()`. Deleted code cannot run, and its
   callers change in hunks of their own. Removing a credential check from a
   function that stays is still a match.
-- focused-read: in a test file, the authentication rule no longer matches
-  credential names that test setup gives placeholder values or sets as
-  environment variables: `os.environ["SQUARE_ACCESS_TOKEN"] = "x"`,
-  `monkeypatch.setenv("MAILGUN_API_KEY", "dummy")`, `"auth_token": ""`.
-  A placeholder is a quoted value that is empty, shorter than the secret
-  rule's `min_value_length` or holds one of its `fake_markers`, and the
-  name stays a placeholder wherever the hunk uses it. A new test file like
-  that reads "new tests". A real-looking key in a test still Stops, through
-  the secret rule.
+- focused-read: the authentication Look no longer fires in test files,
+  where tests that use auth helpers or set dummy credentials
+  (`os.environ["SQUARE_ACCESS_TOKEN"] = "x"`) are just tests. It fires
+  there only when a real-looking secret was added, which the secret rule
+  Stops. On cli/cli #15360 the label went from 7 of 10 files to 5.
+- focused-read: in a test file, a value that reads as words or as an
+  obvious fake is not a credential: `Token: "old-access"`,
+  `RefreshToken: "old-refresh"`, `"fake-token"`, `"dummy"`. Only a known
+  key prefix (`ghp_`, `sk-`, `AKIA`, ...) or a long random-looking value
+  counts there, and it Stops. This removes the false Stop on cli/cli
+  #15360. Made-up keys in test files no longer give a "Test credential
+  values" Look either; outside tests they still do.
+- focused-read: the generated rule no longer matches every `build/`
+  folder. A file there is generated only when it is build output (`.jar`,
+  `.class`, `.o`, `.map` and the like, or anything under `build/outputs/`,
+  `build/intermediates/`, `build/generated/` or `build/tmp/`). On
+  microsoft/vscode #354298 four hand-written Azure Pipelines files are now
+  Stops and a new test there is a Look; they were Skim.
+- focused-read: `.mdx`, `.markdown`, `.adoc` and `.asciidoc` files are
+  docs, like `.md` and `.rst`. A docs page in next.js no longer reads as
+  "changes code".
+- focused-read: `delete_data` no longer matches `DELETE FROM` inside a
+  string in a test file, or quoted inside SQL in a test `.sql` file. A
+  statement a test `.sql` file runs still counts.
+- focused-read: a hunk that deletes a function whole reads "removes
+  has_credential_content" instead of listing it under "changes".
 
 - focused-read: empty or unreadable input exits 1 with a message on
   stderr instead of an empty report.
@@ -160,9 +188,23 @@ All notable changes to Riverbed are listed here. The format follows
 - focused-read: a changed-line range covers the changed lines, not the
   surrounding context. A hunk that only removes lines reports
   `removed lines 11-12`, and JSON items gain a `lines_side` key.
-- focused-read: a Look row with no specific reason reads "changes code; no
-  rule describes the change", or for a data file names its format, such as
-  "changes JSON values".
+- focused-read: a Look row with no specific reason names what the change
+  is about: the functions, classes, Go and Rust types and top-level names
+  it changes ("changes Refresh and isKeyNotFound"), the ones it adds
+  ("adds SmsConsentEvent") and the ones it removes. A new file names up to
+  three of its functions ("new file with a(), b() and c()") instead of
+  "new file, new functions". Only when no name can be found does it say
+  "changes code"; a data file names its format, such as "changes JSON
+  values". The hunk's own reason reads "Changes NAME." or "Changes code."
+  without "no rule describes the change". In Python, git's hunk header is
+  still not used, since it is often a code sample from a docstring.
+- focused-read: a change inside a bracketed import list (Python's
+  `from x import (` and Go's `import (`) is Skim as imports.
+- focused-read: new Go and Rust functions read as new functions ("adds
+  SetErrOut()"), as Python and JavaScript ones do. A test file with no
+  new tests names the helpers it adds instead of saying "changes code".
+- focused-read: a function in a docs file is a code sample, not a new
+  function, so the file stays Skim.
 - focused-read: no more reasons like "x adds x".
 - focused-read: the credential rule takes its pile and reason from
   rules.json.

@@ -1305,9 +1305,24 @@ AUTH_DEFINITION_RES = [
 ]
 
 
-# A line that sets an environment variable: os.environ[...], setenv(...),
-# monkeypatch.setenv, putenv, process.env.X =, ENV["X"], vi.stubEnv, t.Setenv.
-ENV_SETUP_RE = re.compile(r"\benviron\b|\b\w*[sS]etenv\b|\bputenv\b|\bprocess\.env\b|\bENV\[|\bstubEnv\b")
+# Code that sets an environment variable, with the variable's name in "name":
+# os.environ["X"] = ..., os.environ.setdefault("X", ...), setenv("X", ...)
+# (monkeypatch.setenv, os.Setenv, t.Setenv), putenv("X", ...),
+# vi.stubEnv("X", ...), process.env.X = ..., process.env["X"] = ...,
+# ENV["X"] = .... Reading a variable is not setting it.
+ENV_WRITE_RES = [
+    re.compile(r"""\b(?:environ|ENV|process\.env)\[\s*["'`](?P<name>[\w$]+)["'`]\s*\]\s*=(?!=)"""),
+    re.compile(r"""\bprocess\.env\.(?P<name>[\w$]+)\s*=(?!=)"""),
+    re.compile(r"""\b(?:environ\.setdefault|\w*[sS]etenv|putenv|stubEnv)\s*\(\s*["'`](?P<name>[\w$]+)["'`]"""),
+]
+
+
+def _env_written_names(line):
+    """Names of the environment variables a line sets (see ENV_WRITE_RES).
+
+    Example: 'monkeypatch.setenv("API_KEY", key)' -> {"API_KEY"}.
+    """
+    return {m.group("name") for pat in ENV_WRITE_RES for m in pat.finditer(line)}
 
 
 def _placeholder_names(line, cfg):
@@ -1363,7 +1378,7 @@ def credential_matches(hunk, rules, path=""):
     setup = set()
     if in_test:
         for _, line in hunk.changed_code():
-            setup |= set(_line_names(line)) if ENV_SETUP_RE.search(line) else _placeholder_names(line, secret_cfg)
+            setup |= _env_written_names(line) | _placeholder_names(line, secret_cfg)
     found, seen = [], set()
     for i, line in hunk.changed_code():
         if _is_import_line(line) or i in deleted:
@@ -1391,41 +1406,56 @@ def _indent(line):
 
 def _deleted_definition_lines(hunk):
     """Indexes into hunk.body of every definition the hunk deletes whole:
-    the definition line, any decorators right above it, and its body. The
-    body is every line after it that is blank or indented deeper, up to the
-    last such line that is not blank, plus a closing bracket line at the
+    the definition line, any decorators right above it, and its body.
+
+    Reads the old side only (unchanged and removed lines), so added lines
+    never end or split an old definition. The body is every old line after
+    the definition that is blank or indented deeper, up to the last such
+    line that is not blank, plus a closing bracket line at the
     definition's own indent. A definition counts only when all of those
-    lines are removed. The hunk must show where the body ends: a body that
-    runs to the end of the hunk may go on past it.
+    lines are removed, and the hunk shows where the body ends: an old line
+    back at the definition's indent, or the end of the file. The hunk
+    reaches the end of the file when it shows fewer unchanged lines after
+    its last change than before its first, since git shows as many as
+    there are, up to its context size.
 
     Example: "-def f():", "-    return token", " ", " def g():" -> {0, 1}.
     """
     body = hunk.body
+    old = [k for k, (kind, _) in enumerate(body) if kind in (" ", "-")]
+    changed = [k for k, (kind, _) in enumerate(body) if kind != " "]
+    leading = changed[0] if changed else 0
+    trailing = len(body) - 1 - changed[-1] if changed else 0
+    at_end_of_file = trailing < leading
     deleted = set()
-    i = 0
-    while i < len(body):
+    pos = 0
+    while pos < len(old):
+        i = old[pos]
         kind, text = body[i]
         if kind != "-" or i in hunk.prose or not _definition_name(text):
-            i += 1
+            pos += 1
             continue
-        start = i
-        while start > 0 and body[start - 1][0] == "-" and body[start - 1][1].strip().startswith("@") and _indent(body[start - 1][1]) == _indent(text):
+        start = pos
+        while start > 0 and body[old[start - 1]][0] == "-" and body[old[start - 1]][1].strip().startswith("@") and _indent(body[old[start - 1]][1]) == _indent(text):
             start -= 1
         level = _indent(text)
-        # end is one past the definition's last non-blank line; blank lines after it don't count.
-        end = scan = i + 1
-        while scan < len(body):
-            line = body[scan][1]
+        # end is one past the definition's last non-blank old line; blank lines after it don't count.
+        end = scan = pos + 1
+        ended = False
+        while scan < len(old):
+            line = body[old[scan]][1]
             if line.strip() and _indent(line) <= level:
                 if CLOSING_LINE_RE.match(line) and _indent(line) == level:
                     end = scan + 1
+                ended = True
                 break
             if line.strip():
                 end = scan + 1
             scan += 1
-        if scan < len(body) and all(body[k][0] == "-" for k in range(start, end)):
-            deleted.update(range(start, end))
-        i = end
+        lines = [old[k] for k in range(start, end)]
+        if (ended or at_end_of_file) and all(body[k][0] == "-" for k in lines):
+            deleted.update(lines)
+        pos = max(end, pos + 1)
     return deleted
 
 
@@ -1524,8 +1554,9 @@ def detect_drop_column(hunk, path, rules):
     Hunk.code_view, so a comment or docstring is not a Stop. SQL in a string
     counts only when the string or the line starts with it, so a sentence
     that says "drop column" doesn't. Documentation files are skipped. In a
-    test file, SQL is test input, so only a migration call counts there. In
-    a .sql file, DROP COLUMN counts anywhere. The column name comes from the
+    test file, SQL in a string is test input, so it does not count there.
+    In a .sql file, DROP COLUMN counts anywhere outside a string, and
+    inside one too outside test files. The column name comes from the
     statement or call that matched, not from other text in the hunk.
 
     Example: run("ALTER TABLE orders DROP COLUMN legacy_sku") -> "Drops column legacy_sku."
@@ -1545,7 +1576,9 @@ def detect_drop_column(hunk, path, rules):
     # A call quoted inside a string is an example, not a call.
     found += [(m, m.lastgroup) for m in DROP_COLUMN_CALL_RE.finditer(_blank_strings(added_text))]
     if path.lower().endswith(".sql"):
-        found += [(m, "kw") for m in DROP_COLUMN_SQL_FILE_RE.finditer(added_text)]
+        # In a test file, SQL quoted inside SQL is test input too.
+        sql_text = _blank_strings(added_text) if in_test else added_text
+        found += [(m, "kw") for m in DROP_COLUMN_SQL_FILE_RE.finditer(sql_text)]
     hits = [m.start(g) for m, g in found if _touched_lines(hunk, lines, added_text, m, "+")]
     if not hits:
         return None
@@ -2552,18 +2585,36 @@ class _NamesPhrase:
     """A phrase that lists names, such as "changes a, b, c and 4 more". A row
     can list fewer of them to stay within MAX_ROW_LINES.
 
-    Example: _NamesPhrase("adds ", ["a()", "b()"], more=" functions").text(1)
+    With limit 0 it gives only the count: "adds 2 functions".
+
+    Example: _NamesPhrase("adds ", ["a()", "b()"], more=" functions", noun="function").text(1)
     -> "adds a() and 1 more functions".
     """
 
-    def __init__(self, prefix, names, more=""):
+    def __init__(self, prefix, names, more="", noun="name"):
         self.prefix = prefix
         self.names = list(names)
         self.more = more
+        self.noun = noun
 
     def text(self, limit):
+        if limit == 0:
+            n = len(self.names)
+            return f"{self.prefix}{n} {self.noun}{'' if n == 1 else 's'}"
         listed = _join_names(self.names, limit=limit)
         return self.prefix + listed + (self.more if len(self.names) > limit else "")
+
+
+class _Detail(str):
+    """A specific describer phrase ("want_bytes now uses replace instead of
+    strict"). A row can leave it out to fit; its subject then joins the
+    row's "changes ..." list.
+    """
+
+    def __new__(cls, text, subject):
+        obj = super().__new__(cls, text)
+        obj.subject = subject
+        return obj
 
 
 def _matched_phrase(label, names):
@@ -2610,6 +2661,17 @@ def _specific_subject(phrase):
     if phrase.startswith(("the code ", "puts ")):
         return None
     return re.sub(r"'s$", "", phrase.split(" ", 1)[0])
+
+
+def _specific_operation(phrase):
+    """What a specific phrase says, without the name it is about.
+
+    Example: "render_text now calls _hunk_count instead of len" -> "now calls _hunk_count instead of len".
+    """
+    subject = _specific_subject(phrase)
+    if subject is None:
+        return re.sub(r"^(the code|puts existing code) ", "", phrase)
+    return phrase.split(" ", 1)[1] if " " in phrase else ""
 
 
 def _file_group_reason(file_items, file_status):
@@ -2679,13 +2741,19 @@ def _file_group_reason(file_items, file_status):
     if file_pile == "look":
         new_tests = new_tests or any(i["rule"] == "new_test_function" for i in look_items)
 
-    if len(specific) > 1:
-        specific = []
-    else:
-        # A specific phrase about NAME says the same as "changes NAME" at greater
-        # length, so it is dropped when the row will also say "changes NAME".
-        specific = [ph for ph in specific if _specific_subject(ph) not in changes_names]
-        changed = [n for n in changed if n in changes_names]
+    # Phrases that say the same thing about different names ("a now calls x
+    # instead of y", "b now calls x instead of y") fold into the "changes"
+    # list. A phrase about NAME says the same as "changes NAME" at greater
+    # length, so it is dropped when the row will also say "changes NAME".
+    operations = Counter(_specific_operation(ph) for ph in specific)
+    folded = {_specific_subject(ph) for ph in specific if operations[_specific_operation(ph)] > 1}
+    specific = [
+        _Detail(ph, _specific_subject(ph))
+        for ph in specific
+        if operations[_specific_operation(ph)] == 1 and _specific_subject(ph) not in changes_names
+    ]
+    kept_subjects = {ph.subject for ph in specific}
+    changed = [n for n in changed if n in changes_names or (n in folded and n not in kept_subjects)]
     phrases = list(rule_phrases) + specific
     new_names = [] if is_test else _new_function_names(file_items)
     # "authentication logic" already covers the definitions it matched; their names stay out of the reason.
@@ -2705,10 +2773,10 @@ def _file_group_reason(file_items, file_status):
             phrases.append("new file")
     elif new_names:
         verb = "also adds " if file_pile == "stop" else "adds "
-        phrases.append(_NamesPhrase(verb, [f"{n}()" for n in new_names], more=" functions"))
+        phrases.append(_NamesPhrase(verb, [f"{n}()" for n in new_names], more=" functions", noun="function"))
     changed = [n for n in changed if n not in new_names]
     if changed and file_status != "added":
-        phrases.append(_NamesPhrase("changes ", changed))
+        phrases.append(_NamesPhrase("changes ", changed, noun="definition"))
     if new_tests and "new tests" not in phrases:
         phrases.append("new tests")
 
@@ -2838,21 +2906,42 @@ def _reason_units(phrases, limits, lines_text):
     return [t + (";" if i < len(phrases) - 1 else ",") if i < len(texts) - 1 else t for i, t in enumerate(texts)]
 
 
+def _drop_detail(phrases, limits):
+    """Leave out the last _Detail phrase; its subject joins the "changes" list."""
+    k = max(k for k, p in enumerate(phrases) if isinstance(p, _Detail))
+    subject = phrases.pop(k).subject
+    limits.pop(k)
+    if not subject:
+        return
+    changes = next((p for p in phrases if isinstance(p, _NamesPhrase) and p.prefix == "changes "), None)
+    if changes is None:
+        at = next((k for k, p in enumerate(phrases) if p == "new tests"), len(phrases))
+        phrases.insert(at, _NamesPhrase("changes ", [subject], noun="definition"))
+        limits.insert(at, NAMES_PER_PHRASE)
+    elif subject not in changes.names:
+        changes.names.insert(0, subject)
+
+
 def _fit_reason(phrases, file_items):
     """The pieces of a row's reason, shortened until the row wraps to at most
-    MAX_ROW_LINES lines. Name lists shrink first, the last list in the row
-    first, down to one name each; then the row gives fewer line numbers; then
-    phrases after the first are left out.
+    MAX_ROW_LINES lines. Specific phrases go first, the last first. Then name
+    lists shrink, the last list in the row first, down to one name each;
+    then the row gives fewer line numbers; then phrases after the first are
+    left out; then name lists give only their count. A row that is still too
+    long is cut at MAX_ROW_LINES lines, ending in "...".
     """
-    phrases = list(phrases)
+    phrases = [_NamesPhrase(p.prefix, p.names, p.more, p.noun) if isinstance(p, _NamesPhrase) else p for p in phrases]
     limits = [NAMES_PER_PHRASE if isinstance(p, _NamesPhrase) else None for p in phrases]
     line_limit = LINES_PER_ROW
     while True:
         units = _reason_units(phrases, limits, _lines_clause(file_items, line_limit))
-        if len(_wrap_units(units)) <= MAX_ROW_LINES:
+        wrapped = _wrap_units(units)
+        if len(wrapped) <= MAX_ROW_LINES:
             return units
         shrinkable = [k for k, p in enumerate(phrases) if limits[k] and min(limits[k], len(p.names)) > 1]
-        if shrinkable:
+        if any(isinstance(p, _Detail) for p in phrases):
+            _drop_detail(phrases, limits)
+        elif shrinkable:
             k = shrinkable[-1]
             limits[k] = min(limits[k], len(phrases[k].names)) - 1
         elif line_limit > 1:
@@ -2860,8 +2949,10 @@ def _fit_reason(phrases, file_items):
         elif len(phrases) > 1:
             phrases.pop()
             limits.pop()
+        elif limits and limits[0]:
+            limits[0] = 0
         else:
-            return units
+            return wrapped[: MAX_ROW_LINES - 1] + [wrapped[MAX_ROW_LINES - 1] + " ..."]
 
 
 def _row_from_file(file_path, file_items):
@@ -3088,9 +3179,9 @@ def _file_names(paths, all_paths):
 def _skim_line(skims):
     """One sentence that says what can be skimmed, by kind, naming the files:
     "Skim: imports in main.py and db.py, docs in README.md." Up to three
-    files per kind, then "and N more files"; fewer, down to just a count,
-    when the line would wrap past SKIM_MAX_LINES lines. None when nothing
-    is Skim.
+    files per kind, then "and N more files"; fewer, down to just a count
+    ("docs in 1 file"), when the line would wrap past SKIM_MAX_LINES lines.
+    None when nothing is Skim.
 
     Example: imports in 2 files and docs in 20 -> "Skim: imports in a.py
     and b.py, docs in CHANGELOG.md, README.md, about.md and 17 more files."
@@ -3103,8 +3194,8 @@ def _skim_line(skims):
         parts = []
         for words, files in kinds:
             names = _file_names(files, all_files)
-            if limit == 0 and len(names) > 1:
-                listed = f"{len(names)} files"
+            if limit == 0:
+                listed = f"{len(names)} {'file' if len(names) == 1 else 'files'}"
             elif len(names) > max(limit, 1):
                 more = len(names) - max(limit, 1)
                 listed = f"{', '.join(names[:max(limit, 1)])} and {more} more {'file' if more == 1 else 'files'}"

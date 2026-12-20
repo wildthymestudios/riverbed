@@ -3147,9 +3147,80 @@ def test_dummy_credentials_in_a_new_test_file_are_not_flagged():
 
 
 def test_a_real_looking_key_in_a_test_still_flags():
+    # This is fake: not a real token, made up for this test.
     body = ["+def test_client():", '+    token = "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"', "+    assert Client(token).ok"]
     diff = _file("tests/test_client.py", f"@@ -0,0 +1,{len(body)} @@\n" + "".join(f"{l}\n" for l in body), new=True)
     assert _rule_and_pile(diff) == ("secret_value", "stop")
     # A credential name given a real value in a test is still a credential match.
     used = _one_hunk("tests/test_client.py", [" def test_client():", "-    client = Client()", "+    client = Client(access_token=load_token())"])
     assert "auth_content" in all_rules_fired(triage_diff(used))
+
+
+def test_renaming_a_function_while_removing_its_credential_check_still_matches():
+    diff = _one_hunk("src/auth.py", [
+        "-def check(request):",
+        "+def check_request(request):",
+        "-    if not request.session_cookie:",
+        "-        raise Forbidden()",
+        "     return handle(request)",
+        " ",
+        " def other():",
+    ])
+    assert "auth_content" in all_rules_fired(triage_diff(diff)) or "auth_module" in all_rules_fired(triage_diff(diff))
+
+
+def test_deleting_a_whole_definition_at_the_end_of_a_file_is_not_a_credential_change():
+    diff = _raw_diff("src/detect.py", "@@ -10,5 +10,3 @@", [
+        "     return found",
+        " ",
+        " ",
+        "-def has_credential_content(hunk, rules):",
+        "-    return bool(credential_matches(hunk, rules))",
+    ])
+    assert "auth_content" not in all_rules_fired(triage_diff(diff))
+
+
+def test_reading_an_environment_variable_in_a_test_is_still_a_credential_match():
+    diff = _one_hunk("tests/test_client.py", [" def test_client():", "-    client = Client()", '+    client = Client(access_token=os.environ["SERVICE_TOKEN"])'])
+    assert "auth_content" in all_rules_fired(triage_diff(diff))
+
+
+def test_drop_column_in_a_quoted_string_of_a_test_sql_file_is_not_a_stop():
+    quoted = _one_hunk("tests/drop.sql", [" SELECT 1;", "+SELECT 'ALTER TABLE orders DROP COLUMN legacy_sku';"])
+    assert "drop_column" not in all_rules_fired(triage_diff(quoted))
+    run = _one_hunk("tests/drop.sql", [" SELECT 1;", "+ALTER TABLE orders DROP COLUMN legacy_sku;"])
+    assert "drop_column" in all_rules_fired(triage_diff(run))
+
+
+def test_distinct_specific_phrases_stay_when_they_fit():
+    hunks = [
+        _hunk_at(10, [" def a(items):", "-    return len(items)", "+    return count(items)"]),
+        _hunk_at(40, [" def b(text):", "-    return parse(text)", "+    return validate(text)"]),
+    ]
+    row = _row(_file("src/report.py", *hunks))
+    assert row.startswith("a now calls count instead of len; b now calls validate instead of parse,")
+
+
+def test_a_row_of_very_long_names_stays_within_four_lines():
+    long = [f"{c * 80}" for c in "abcdefgh"]
+    hunks = [_hunk_at(10 + 30 * i, [" ", f"+def {long[i]}(x):", "+    return x"]) for i in range(3)]
+    hunks += [_hunk_at(200 + 30 * i, [f" def {long[3 + i]}(items):", f"-    return {long[6]}(items)", f"+    return {long[7]}(items, {i})"]) for i in range(3)]
+    report = focused_read.render_text(triage_diff(_file("src/long.py", *hunks)))
+    (block,) = _row_blocks(report)
+    assert len(block) <= focused_read.MAX_ROW_LINES, "\n".join(block)
+
+
+def test_skim_line_with_long_file_names_stays_within_two_lines():
+    kinds = {
+        "imports": (["-import os", "+import sys"], ".py"),
+        "docs": (["-old", "+new"], ".md"),
+        "lockfile": (['-"a": 1', '+"a": 2'], "package-lock.json"),
+        "comments": (["-# old", "+# new"], ".py"),
+    }
+    diff = ""
+    for i, (kind, (body, ext)) in enumerate(kinds.items()):
+        name = ("x" * 90 + f"_{kind}") + (ext if ext.startswith(".") else "")
+        path = f"d{i}/{name}" if ext.startswith(".") else f"d{i}/{'y' * 90}/{ext}"
+        diff += _file(path, _hunk_at(1, body))
+    skim = focused_read.render_text(triage_diff(diff)).split("\n\n")[-1]
+    assert skim.startswith("Skim:") and len(skim.splitlines()) <= focused_read.SKIM_MAX_LINES, skim

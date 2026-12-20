@@ -2367,6 +2367,25 @@ RULE_TO_PHRASE = {
 }
 
 
+# The first word of a text: letters, digits and the characters names use.
+FIRST_WORD_RE = re.compile(r"[\w.'-]*")
+
+
+def lower_first(text):
+    """Lowercase a reason's first letter so it can follow another in a row.
+
+    A first word that is an acronym or has another capital after its first
+    letter keeps its case.
+
+    Example: "Changes Page" -> "changes Page"; "CI or deployment
+    configuration" and "JSON values" stay as they are.
+    """
+    word = FIRST_WORD_RE.match(text).group(0)
+    if any(c.isupper() for c in word[1:]):
+        return text
+    return text[:1].lower() + text[1:]
+
+
 def _item_start(item):
     return int(item["lines"].split("-")[0]) if item["lines"] else 0
 
@@ -2390,7 +2409,7 @@ def _canonical_phrase(item, file_status):
         return None
     if rule in DESCRIBER_RULES and not reason.startswith(LOWERCASE_OPENINGS):
         return reason
-    return reason[0].lower() + reason[1:]
+    return lower_first(reason)
 
 
 # A reason from matched_reason: the rule's label, then what it matched.
@@ -2417,7 +2436,7 @@ def _matched_phrase(label, names):
     -> "references authentication or credentials, matched `accessToken`".
     """
     listed = _join_names([f"`{n}`" for n in names], limit=NAMES_PER_PHRASE)
-    return f"{label[0].lower()}{label[1:]}, matched {listed}"
+    return f"{lower_first(label)}, matched {listed}"
 
 
 # "Changes NAME; ..." or "Changes NAME." from describe_identifiers / the default.
@@ -2473,7 +2492,7 @@ def _file_group_reason(file_items, file_status):
         elif rule in SPECIFIC_DESCRIBER_RULES:
             phrase = it["reason"].rstrip(".")
             if phrase.startswith(LOWERCASE_OPENINGS):
-                phrase = phrase[0].lower() + phrase[1:]
+                phrase = lower_first(phrase)
             if phrase not in specific:
                 specific.append(phrase)
         elif rule in DESCRIBER_RULES or rule == "default":

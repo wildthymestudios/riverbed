@@ -2929,3 +2929,26 @@ def test_no_output_contains_an_em_dash_or_en_dash():
         text = (REPO_ROOT / ".github" / "workflows" / workflow).read_text()
         for dash in DASHES:
             assert dash not in text, f"{workflow} has U+{ord(dash):04X}"
+
+
+# ---------------------------------------------------------------------------
+# A reason that follows another keeps the case of an acronym.
+# ---------------------------------------------------------------------------
+
+
+def test_lowercasing_a_reason_keeps_acronyms_and_mixed_case_words():
+    # Ordinary first words are lowercased; acronyms and words with a later capital keep their case.
+    assert focused_read.lower_first("Changes Page") == "changes Page"
+    assert focused_read.lower_first("References authentication") == "references authentication"
+    for text in ("CI or deployment configuration", "API key", "SQL statement", "JSON values",
+                 "YAML values", "HTTP client", "IPv6 address", "displayUserSignups changed"):
+        assert focused_read.lower_first(text) == text
+    # In a report: a CI workflow row reads "CI ...", never "cI ...", in text, HTML and JSON.
+    diff = make_file_diff(".github/workflows/ci.yml", "    runs-on: ubuntu-22.04", "    runs-on: ubuntu-24.04")
+    items = triage_diff(diff)
+    text = focused_read.render_text(items, "bump runner")
+    html_out = focused_read.render_html(items, "bump runner")
+    reason = focused_read.to_json_obj(items, "bump runner")["read_order"][0]["reason"]
+    assert "CI or deployment configuration" in text and "cI " not in text, text
+    assert "CI or deployment configuration" in html_out and "cI " not in html_out
+    assert reason.startswith("CI or deployment configuration"), reason

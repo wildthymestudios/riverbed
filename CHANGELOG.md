@@ -69,6 +69,13 @@ All notable changes to Riverbed are listed here. The format follows
   rows in JSON `read_order`. In the HTML report a colon, not a dash,
   follows the file name. Anything that splits a row on the old dash
   separator needs updating.
+- focused-read: a reason keeps the case of a first word that is an acronym
+  or has another capital after its first letter. "CI or deployment
+  configuration" no longer reads "cI or deployment configuration", and
+  the same holds for API, SQL, JSON, YAML, HTTP and names such as
+  `displayUserSignups`. Ordinary first words are still lowercased, as in
+  "changes Page". This applies to rows in text, HTML, the pull request
+  comment and the `reason` of rows in JSON `read_order`.
 
 ### Fixed
 

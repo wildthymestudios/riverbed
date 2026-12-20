@@ -146,7 +146,7 @@ def test_task_line_present_or_placeholder():
     assert with_task.startswith("Task: Fix the typo")
 
     without_task = focused_read.render_text(items, None)
-    assert without_task.startswith("Task: (not provided -- pass --task to include it)")
+    assert without_task.startswith("Task: (not provided; pass --task to include it)")
 
 
 def test_drop_column_reason_captures_column_name():
@@ -3232,22 +3232,105 @@ def test_skim_line_with_long_file_names_stays_within_two_lines():
     assert skim.startswith("Skim:") and len(skim.splitlines()) <= focused_read.SKIM_MAX_LINES, skim
 
 
-def test_deleting_a_whole_definition_in_a_hunk_with_no_context_is_not_a_credential_change():
-    diff = _raw_diff("src/auth.py", "@@ -1,3 +1,1 @@", [
+def test_deleting_a_whole_definition_in_a_hunk_with_no_context_is_not_a_credential_change(tmp_path, monkeypatch):
+    lines = [
         "-VERSION = 1",
         "+VERSION = 2",
         "-def has_credential_content(hunk, rules):",
         "-    return bool(credential_matches(hunk, rules))",
-    ])
+    ]
+    diff = _raw_diff("src/auth.py", "@@ -1,3 +1,1 @@", lines)
+    # The hunk's line counts can't tell the end of the file from a diff made
+    # with -U0, so without the file it keeps the flag.
+    assert {"auth_content", "auth_module"} & all_rules_fired(triage_diff(diff))
+    # The file on disk ends where the hunk's new side ends: the whole definition is gone.
+    monkeypatch.chdir(tmp_path)
+    _write(tmp_path, "src/auth.py", "VERSION = 2\n")
     assert not {"auth_content", "auth_module", "auth_definition"} & all_rules_fired(triage_diff(diff))
     # The same lines in the middle of a file may be only the start of the body.
-    middle = _raw_diff("src/auth.py", "@@ -40,3 +40,1 @@", [
-        "-VERSION = 1",
-        "+VERSION = 2",
-        "-def has_credential_content(hunk, rules):",
-        "-    return bool(credential_matches(hunk, rules))",
-    ])
+    middle = _raw_diff("src/auth.py", "@@ -40,3 +40,1 @@", lines)
     assert {"auth_content", "auth_module"} & all_rules_fired(triage_diff(middle))
+
+
+@needs_git
+@pytest.mark.parametrize("context", ["-U0", "-U1"])
+def test_a_partial_delete_at_the_top_of_a_file_keeps_its_auth_flag_with_little_context(tmp_path, monkeypatch, context):
+    old = (
+        "def has_credential_content(hunk, rules):\n"
+        "    found = credential_matches(hunk, rules)\n"
+        "    if not found:\n"
+        "        return False\n"
+        "    return bool(found)\n"
+    )
+    repo = _new_repo(tmp_path, {"src/auth.py": old})
+    # Only the first two lines go; the rest of the body stays.
+    _write(repo, "src/auth.py", old.split("\n", 2)[2])
+    _git(repo, "add", "-A")
+    diff = _staged_patch(repo, context)
+    assert "@@ -1," in diff
+    assert {"auth_content", "auth_module"} & all_rules_fired(triage_diff(diff))
+    monkeypatch.chdir(repo)
+    assert {"auth_content", "auth_module"} & all_rules_fired(triage_diff(diff))
+    # Deleting the whole definition, run in the repository, is not a credential change.
+    _write(repo, "src/auth.py", "")
+    _git(repo, "add", "-A")
+    whole = _staged_patch(repo, context)
+    assert not {"auth_content", "auth_module", "auth_definition"} & all_rules_fired(triage_diff(whole))
+
+
+@needs_git
+def test_a_python_change_names_the_function_it_is_in_from_the_file_on_disk(tmp_path, monkeypatch):
+    text = (
+        "import os\n\n\n"
+        "def solve(dependant, values):\n"
+        '    """Solve one dependency.\n\n'
+        "    Example:\n\n"
+        "        def read_items():\n"
+        "            return []\n"
+        '    """\n'
+        + "".join(f"    step_{k} = values.get({k!r})\n" for k in range(12))
+        + "    if dependant.call:\n"
+        "        result = dependant.call(\n"
+        "            values,\n"
+        ")\n"
+        "        return result\n"
+        "    return None\n"
+    )
+    repo = _new_repo(tmp_path, {"pkg/utils.py": text})
+    _write(repo, "pkg/utils.py", text.replace("        return result\n", "        return result or values\n"))
+    _git(repo, "add", "-A")
+    diff = _staged_patch(repo)
+    # The def line is above the hunk; only git's @@ header names it, and that header isn't used in Python.
+    assert "def solve" not in diff.split("@@", 2)[2].split("\n", 1)[1]
+    # Outside the repository the file can't be read, and the row names no function.
+    assert "solve" not in _row(diff)
+    monkeypatch.chdir(repo)
+    assert "solve" in _row(diff) and "the code" not in _row(diff).lower(), _row(diff)
+    # A diff whose lines don't match the file on disk is not read from it.
+    other = diff.replace("result or values", "result or nothing")
+    assert "solve" not in _row(other)
+    # With no rule for the change, the row says "changes solve" rather than "changes code".
+    _write(repo, "pkg/utils.py", text.replace("            values,\n", "            values, strict=True,\n"))
+    _git(repo, "add", "-A")
+    assert _row(_staged_patch(repo)).startswith("changes solve,"), _row(_staged_patch(repo))
+
+
+def test_html_prints_nothing_but_the_report_file(tmp_path, capsys):
+    diff_path = tmp_path / "change.diff"
+    diff_path.write_text(_one_hunk("src/a.py", [" def f():", "-    return 1", "+    return 2"]), encoding="utf-8")
+    out = tmp_path / "out.html"
+    assert focused_read.main([str(diff_path), "--html", str(out)]) == 0
+    assert capsys.readouterr().out == ""
+    assert out.read_text(encoding="utf-8").lstrip().lower().startswith("<!doctype html")
+    # With --text as well, the text report is printed.
+    assert focused_read.main([str(diff_path), "--html", str(out), "--text"]) == 0
+    assert capsys.readouterr().out.startswith("Task:")
+
+
+def test_the_missing_task_line_has_no_double_hyphen():
+    line = focused_read.render_text(triage_diff(_one_hunk("src/a.py", [" def f():", "-    return 1", "+    return 2"]))).splitlines()[0]
+    assert line == "Task: (not provided; pass --task to include it)"
+    assert "--" not in line.replace("--task", "")
 
 
 def test_specific_phrases_count_toward_the_three_name_cap():

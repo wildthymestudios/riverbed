@@ -204,3 +204,14 @@ def test_workflow_bounds_output_and_reports_comment_failures(tmp_path):
     assert not [l for l in log if "-X " in l]
     warnings = [l for l in out.splitlines() if l.startswith(WARNING)]
     assert len(warnings) == 1 and "Couldn't list" in warnings[0]
+
+
+def test_the_comment_says_the_sort_is_rules_only_and_how_to_get_a_full_read(tmp_path):
+    summary, comment, _, _, codes = run_steps(tmp_path, b"x\n")
+    assert codes == [0, 0, 0]
+    expected = (
+        "Sorted by rules only, which can miss risky changes. For a full read, have your agent run "
+        "the focused-read skill on this change. In Claude Code, run `/riverbed:focused-read`."
+    )
+    for report in (summary, comment):
+        assert expected in report.decode()

@@ -89,6 +89,9 @@ class Hunk:
     prose: set = field(default_factory=set)
     # A Python file: # starts a comment and // is an operator.
     python: bool = False
+    # The new file's lines, read from disk, when the file there matches every
+    # new-side line of this hunk (see attach_new_files); else None.
+    new_file: list = field(default=None, repr=False, compare=False)
     _views: dict = field(default_factory=dict, repr=False, compare=False)
 
     def code_view(self, side):
@@ -1082,15 +1085,75 @@ def enclosing_definition(hunk):
             continue
         if not text.strip() or _is_comment_line(text) or i in hunk.prose:
             continue
-        return name or last or _header_definition(hunk)
+        return name or last or _header_definition(hunk, i)
     return None
 
 
-def _header_definition(hunk):
-    """The definition named after the hunk's @@ header, or None (see enclosing_definition)."""
+def _header_definition(hunk, index=None):
+    """The definition named after the hunk's @@ header, or None (see enclosing_definition).
+
+    In Python the header is not used. The enclosing def or class is read
+    from the new file on disk instead, when the hunk matches it (see
+    _file_definition); otherwise None.
+    """
     if hunk.python:
-        return None
+        return _file_definition(hunk, index)
     return _definition_name(hunk.header.split("@@", 2)[-1].strip())
+
+
+PY_STRING_RE = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"")
+
+
+def _file_definition(hunk, index):
+    """Python only: the innermost def or class that holds body[index], read
+    from hunk.new_file, or None when the file was not read or no definition
+    holds the line.
+
+    Reads the file from the top down to the line, skipping triple-quoted
+    strings (so a def in a docstring sample is not taken) and lines inside
+    open brackets, and keeps a stack of the definitions whose indented body
+    is still open.
+
+    Example: "    return token" at line 40, with "def refresh(self):" at
+    line 31 above it in the file -> refresh.
+    """
+    lines = hunk.new_file
+    if lines is None or index is None:
+        return None
+    m = HUNK_HEADER_RE.match(hunk.header)
+    if not m:
+        return None
+    # Where body[index] sits in the new file: the lines above it are the new file's.
+    line_no = int(m.group(3)) + sum(1 for k, _ in hunk.body[:index] if k in (" ", "+"))
+    target = hunk.body[index][1]
+    level = _indent(target)
+    stack = []
+    quote = None
+    depth = 0
+    for text in lines[: max(line_no - 1, 0)]:
+        if quote:
+            if quote in text:
+                quote = None
+            continue
+        stripped = text.strip()
+        has_triple = '"""' in text or "'''" in text
+        code = text if has_triple else PY_STRING_RE.sub("''", text).split("#", 1)[0]
+        if depth == 0 and stripped and not stripped.startswith("#"):
+            indent = _indent(text)
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+            name = _definition_name(text)
+            if name and re.match(r"^\s*(?:async\s+)?(?:def|class)\s", text):
+                stack.append((indent, name))
+        for q in ('"""', "'''"):
+            if code.count(q) % 2 == 1:
+                quote = q
+                break
+        if not quote:
+            depth = max(depth + sum(code.count(c) for c in "([{") - sum(code.count(c) for c in ")]}"), 0)
+    while stack and stack[-1][0] >= level:
+        stack.pop()
+    return stack[-1][1] if stack else None
 
 
 # Definitions other than functions, classes and types that a change can
@@ -1452,7 +1515,11 @@ def _indent(line):
     return len(line) - len(line.lstrip())
 
 
-GIT_DEFAULT_CONTEXT = 3
+def _new_side_end(hunk):
+    """The last new-file line the hunk covers: "+N,0" (nothing on the new side) covers up to line N."""
+    m = HUNK_HEADER_RE.match(hunk.header)
+    start, count = int(m.group(3)), int(m.group(4) if m.group(4) is not None else 1)
+    return start + count - 1 if count else start
 
 
 def _deleted_definition_lines(hunk):
@@ -1467,9 +1534,12 @@ def _deleted_definition_lines(hunk):
     lines are removed, and the hunk shows where the body ends: an old line
     back at the definition's indent, or the end of the file. The hunk
     reaches the end of the file when it shows fewer unchanged lines after
-    its last change than before its first (or than 3, for a hunk that
-    starts at the top of the file), since git shows as many as there are,
-    up to its context size.
+    its last change than before its first, since git shows as many as
+    there are, up to its context size. A hunk that starts at the top of the
+    file says nothing of the context size, so there its own line counts
+    decide: it reaches the end only when the new file on disk ends where
+    the hunk's new side ends. Without the file it does not, so a partial
+    delete made with -U0 is never read as a whole one.
 
     Example: "-def f():", "-    return token", " ", " def g():" -> {0, 1}.
     """
@@ -1479,11 +1549,12 @@ def _deleted_definition_lines(hunk):
     leading = changed[0] if changed else 0
     trailing = len(body) - 1 - changed[-1] if changed else 0
     m = HUNK_HEADER_RE.match(hunk.header)
-    # A hunk that starts at the top of the file shows every line above its
-    # first change, so its leading context says nothing of git's context
-    # size; take git's default of 3 then.
-    context = GIT_DEFAULT_CONTEXT if m and int(m.group(1)) <= 1 else leading
-    at_end_of_file = trailing < context
+    if m and int(m.group(1)) <= 1:
+        # The hunk shows every line above its first change, so its leading
+        # context says nothing of git's context size.
+        at_end_of_file = hunk.new_file is not None and len(hunk.new_file) == _new_side_end(hunk)
+    else:
+        at_end_of_file = trailing < leading
     deleted = set()
     pos = 0
     while pos < len(old):
@@ -2373,12 +2444,63 @@ def classify_hunk(file_diff, hunk, rules):
     return best, signals
 
 
+# Files larger than this are not read from disk.
+NEW_FILE_MAX_BYTES = 2_000_000
+
+
+def _repo_root():
+    """The nearest folder at or above the current one that holds .git, else the current folder."""
+    here = Path.cwd()
+    for folder in (here, *here.parents):
+        if (folder / ".git").exists():
+            return folder
+    return here
+
+
+def attach_new_files(files):
+    """Read each changed Python file from disk and give it to every hunk of
+    the file whose new-side lines (unchanged and added) are the file's lines
+    at those line numbers. The script runs in the repository under review,
+    so for a diff of the working tree or the checked-out branch the file on
+    disk is the new side. A diff of anything else won't match, and its
+    hunks get nothing.
+    """
+    root = None
+    for f in files:
+        if f.status == "deleted" or not f.hunks or not f.hunks[0].python:
+            continue
+        root = root or _repo_root()
+        try:
+            disk = root / f.new_path
+            if disk.stat().st_size > NEW_FILE_MAX_BYTES:
+                continue
+            lines = disk.read_bytes().decode("utf-8", "replace").splitlines()
+        except (OSError, ValueError):
+            continue
+        for h in f.hunks:
+            m = HUNK_HEADER_RE.match(h.header)
+            if not m:
+                continue
+            n = int(m.group(3))
+            ok = _new_side_end(h) <= len(lines)
+            for kind, text in h.body:
+                if not ok:
+                    break
+                if kind in (" ", "+"):
+                    ok = n - 1 < len(lines) and lines[n - 1].rstrip("\r") == text.rstrip("\r")
+                    n += 1
+            if ok:
+                h.new_file = lines
+
+
 def triage(diff_text, rules):
     """Sort every hunk of a diff: one item per hunk with its pile, reason, rule
     and every signal that fired.
     """
     results = []
-    for f in parse_diff(diff_text):
+    files = parse_diff(diff_text)
+    attach_new_files(files)
+    for f in files:
         is_test = _is_test_path(f.path, rules)
         rename_signal = detect_pure_rename(f)
         if rename_signal:
@@ -3545,7 +3667,7 @@ def _skim_line(skims):
 
 
 def _task_line(task):
-    return f"Task: {task}" if task else "Task: (not provided -- pass --task to include it)"
+    return f"Task: {task}" if task else "Task: (not provided; pass --task to include it)"
 
 
 def _hunk_count(items):
@@ -3702,7 +3824,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("diff_path", nargs="?", default=None, help="path to a diff file; omit to read from stdin")
     parser.add_argument("--text", action="store_true", help="print a plain-text summary instead of JSON")
-    parser.add_argument("--html", metavar="OUT.html", help="write a static, self-contained HTML report")
+    parser.add_argument("--html", metavar="OUT.html", help="write a static, self-contained HTML report to OUT.html; prints nothing else unless --text is given")
     parser.add_argument("--rules", default=None, help="path to rules.json (defaults to the one next to this script)")
     parser.add_argument("--task", default=None, help="one-line description of the task this diff is for")
     args = parser.parse_args(argv)
@@ -3731,7 +3853,7 @@ def main(argv=None):
 
     if args.text:
         _write_stdout(render_text(items, args.task))
-    else:
+    elif not args.html:
         _write_stdout(json.dumps(to_json_obj(items, args.task), indent=2))
     return 0
 

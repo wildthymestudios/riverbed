@@ -1,0 +1,1 @@
+Speed and CI, silent failures, wrong piles, docs and cleanup (PRs #18 to #21)

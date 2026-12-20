@@ -69,8 +69,52 @@ All notable changes to Riverbed are listed here. The format follows
   rows in JSON `read_order`. In the HTML report a colon, not a dash,
   follows the file name. Anything that splits a row on the old dash
   separator needs updating.
+- focused-read: rows in READ IN THIS ORDER are short again. A row names at
+  most three functions or matches of one kind, then "and N more", and at
+  most five line numbers, then "+N more". A row wraps to at most four
+  lines; when it would need more, it lists fewer names, then fewer line
+  numbers. On pull requests #18 to #21 together, the longest row went from
+  14 lines to 4 and the report from 42 lines to 32.
+- focused-read: when a file has several changes described the same way
+  ("render_text now calls _hunk_count instead of len" and the same for two
+  more functions), the row names those functions in its "changes ..."
+  list instead of repeating the phrase. A file with one such change keeps
+  its phrase.
+- focused-read: a row says "adds a(), b() and c()" for new functions,
+  and "adds a(), b(), c() and 20 more functions" past three, instead of
+  "new functions ... added". A Stop row still says "also adds".
+- focused-read: on a side of the diff with one change, a row gives its
+  range ("line 26; removed lines 981-1053"); with several, the line each
+  starts on ("removed lines 621, 828").
+- focused-read: the suggested split counts every file. A folder with one
+  file joins the group that shares the deepest folder with it, so
+  `.github/pull_request_template.md` and two workflows make `.github/ (3
+  files)`. Files in no group are listed by path after the groups, as
+  "plus 4 top-level files: ...", even when they also have a row. Groups
+  are listed in reading order. The HTML report lists those files too.
+- focused-read: the note under READ IN THIS ORDER is one line: "Stops
+  first. Within each pile: code, then config, docs and tests."
+- focused-read: `deploy_config` is split in two. GitHub Actions workflows,
+  `.circleci/config.yml` and a Jenkinsfile are `ci_config`, "CI
+  configuration"; a Dockerfile and `docker-compose.yml` stay
+  `deploy_config`, "Deployment configuration". Both are Stop. Anything that
+  matches on the rule name `deploy_config` for a workflow file needs
+  updating.
 
 ### Fixed
+
+- focused-read: a reason that starts with an acronym keeps its case in a
+  row: "CI configuration", not "cI configuration".
+- focused-read: `broad_except` no longer matches prose in Markdown and
+  other docs files, such as a changelog line that quotes `except
+  Exception:`.
+- focused-read: `drop_column` no longer matches SQL in a test file, where
+  it is test input. A migration call that drops a column still counts.
+- focused-read: the authentication rule no longer matches a definition
+  that a hunk deletes whole, such as a removed `has_credential_content()`
+  that called `credential_matches()`. Deleted code cannot run, and its
+  callers change in hunks of their own. Removing a credential check from a
+  function that stays is still a match.
 
 - focused-read: empty or unreadable input exits 1 with a message on
   stderr instead of an empty report.

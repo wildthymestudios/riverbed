@@ -35,7 +35,7 @@ Outside the stated task:
 
 READ IN THIS ORDER
   1. STOP  tests/test_client.py   assertions removed or changed, removed line 6
-  2. LOOK  src/notify/client.py   new function send_batch() added, lines 11-18
+  2. LOOK  src/notify/client.py   adds send_batch(), lines 11-18
 
 SKIM: 3 hunks
   imports  2
@@ -44,16 +44,21 @@ SKIM: 3 hunks
 
 Line ranges cover the lines that changed. `lines 11-18` counts in the new
 file; `removed line 6` is a change that only removes lines, counted in
-the old file. A change to one line reads `line 12`.
+the old file. A change to one line reads `line 12`. A file with several
+changes gives the line each one starts on. A row names at most three
+functions or matches of one kind and five line numbers, then says how
+many more there are (`and 6 more`, `+46 more`), and wraps to at most four
+lines.
 
 ## What makes a Stop
 
-Most Stops come from what the changed code does. Four kinds of path also
+Most Stops come from what the changed code does. Five kinds of path also
 Stop on their own, whatever the change in them is:
 
 - environment files such as `.env` and `.env.production`.
-- deployment and CI config: GitHub Actions workflows, a Dockerfile,
-  `docker-compose.yml`, `.circleci/config.yml` and a Jenkinsfile.
+- CI config: GitHub Actions workflows, `.circleci/config.yml` and a
+  Jenkinsfile.
+- deployment config: a Dockerfile and `docker-compose.yml`.
 - migrations: code and SQL files under `migration/`, `migrations/` or
   `db/migrate/`.
 - payment or checkout modules: code files whose names start with
@@ -70,7 +75,8 @@ The rest come from the changed lines:
   they cannot tell a user signing in from code calling an API with a key;
   each reason says what it matched and on which line, for example
   "matched `accessToken` on line 42".
-- a committed credential, or a dropped column.
+- a committed credential, or a dropped column. SQL in a test file is
+  test input, so only a migration call that drops a column counts there.
 - an added data-deletion statement: `DELETE FROM`, `TRUNCATE TABLE`, `.destroy_all(`
   or `.objects.all().delete(`. The rule does not read a WHERE clause, so it
   cannot tell a bulk delete from a single row.

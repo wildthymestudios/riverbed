@@ -1,0 +1,3763 @@
+diff --git a/.claude-plugin/marketplace.json b/.claude-plugin/marketplace.json
+index 43aa6fe..d3b76ba 100644
+--- a/.claude-plugin/marketplace.json
++++ b/.claude-plugin/marketplace.json
+@@ -9,7 +9,7 @@
+     {
+       "name": "riverbed",
+       "source": "./",
+-      "description": "Agent skills for owning the work your agents do. First skill: focused-read sorts a change into Stop, Look and Skim and flags anything outside the task. It never approves; the call stays yours."
++      "description": "Agent skills for owning the work your agents do. First skill: focused-read sorts a change into Stop, Look and Skim and flags anything outside the task. It never approves a change."
+     }
+   ]
+ }
+diff --git a/.claude-plugin/plugin.json b/.claude-plugin/plugin.json
+index 98795eb..2a187c1 100644
+--- a/.claude-plugin/plugin.json
++++ b/.claude-plugin/plugin.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "riverbed",
+-  "description": "Agent skills for owning the work your agents do. First skill: focused-read sorts a change into Stop, Look and Skim and flags anything outside the task. It never approves; the call stays yours.",
++  "description": "Agent skills for owning the work your agents do. First skill: focused-read sorts a change into Stop, Look and Skim and flags anything outside the task. It never approves a change.",
+   "version": "0.9.0",
+   "author": {
+     "name": "Paul Kist",
+diff --git a/.github/pull_request_template.md b/.github/pull_request_template.md
+index c2ce13b..6cb123f 100644
+--- a/.github/pull_request_template.md
++++ b/.github/pull_request_template.md
+@@ -2,7 +2,7 @@
+ 
+ 
+ 
+-Linked issue: <!-- e.g. #12. Required for anything beyond a rule fix or a test case. -->
++Linked issue: <!-- e.g. See #12. Required for anything beyond a rule fix or a test case. -->
+ 
+ ## Checklist
+ 
+diff --git a/.github/workflows/focused-read.yml b/.github/workflows/focused-read.yml
+index aefe0a9..d4d2cf7 100644
+--- a/.github/workflows/focused-read.yml
++++ b/.github/workflows/focused-read.yml
+@@ -38,6 +38,8 @@ jobs:
+   sort:
+     runs-on: ubuntu-latest
+     continue-on-error: true
++    # An advisory check should never hold up a pull request for long.
++    timeout-minutes: 5
+     env:
+       GH_TOKEN: ${{ github.token }}
+       REPO: ${{ github.repository }}
+@@ -79,9 +81,19 @@ jobs:
+             if [ "${{ steps.diff.outputs.ok }}" = "true" ]; then
+               # --task= keeps a title that starts with "-" from reading as an option.
+               if python skills/focused-read/focused_read.py --text --task="$PR_TITLE" "$RUNNER_TEMP/pr.diff" > "$RUNNER_TEMP/sort.txt" 2> "$RUNNER_TEMP/sort.err"; then
++                # Keep up to 60,000 bytes, whole lines only. awk counts bytes under LC_ALL=C.
++                size=$(wc -c < "$RUNNER_TEMP/sort.txt" | tr -d ' ')
+                 echo '```'
+-                head -c 60000 "$RUNNER_TEMP/sort.txt"
++                if [ "$size" -le 60000 ]; then
++                  LC_ALL=C awk '{print}' "$RUNNER_TEMP/sort.txt"
++                else
++                  LC_ALL=C awk -v cap=60000 '{n += length($0) + 1; if (n > cap) exit; print}' "$RUNNER_TEMP/sort.txt"
++                fi
+                 echo '```'
++                if [ "$size" -gt 60000 ]; then
++                  echo
++                  echo "The sort was cut at 60,000 bytes. Run focused-read on this change to see all of it."
++                fi
+               else
+                 echo "focused-read failed on this diff, so there is no sort. The error:"
+                 echo
+@@ -111,7 +123,11 @@ jobs:
+           fi
+           id=$(head -n 1 "$RUNNER_TEMP/ids.txt")
+           if [ -n "$id" ]; then
+-            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null
++            if ! gh api -X PATCH "repos/$REPO/issues/comments/$id" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null; then
++              echo "::warning title=focused-read::Couldn't update the pull request comment. The sort is in the job summary."
++            fi
+           else
+-            gh api -X POST "repos/$REPO/issues/$PR/comments" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null
++            if ! gh api -X POST "repos/$REPO/issues/$PR/comments" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null; then
++              echo "::warning title=focused-read::Couldn't post the pull request comment. The sort is in the job summary."
++            fi
+           fi
+diff --git a/.github/workflows/size-check.yml b/.github/workflows/size-check.yml
+index 1e6f020..22a38b1 100644
+--- a/.github/workflows/size-check.yml
++++ b/.github/workflows/size-check.yml
+@@ -70,8 +70,10 @@ jobs:
+       - name: Look for a linked issue in the body
+         id: issue
+         run: |
+-          # Template comments (which contain an example like #12) don't count.
+-          if printf '%s' "$PR_BODY" | perl -0pe 's/<!--.*?-->//gs' | grep -Eiq '(^|[^&[:alnum:]])([[:alnum:]_.-]+/[[:alnum:]_.-]+)?#[0-9]+|github\.com/[^/[:space:]]+/[^/[:space:]]+/issues/[0-9]+'; then
++          # A linked issue needs a keyword (close, fix, resolve, ref or see) before its number,
++          # or a github.com issue URL. Template comments (which contain an example
++          # like "See #12") don't count.
++          if printf '%s' "$PR_BODY" | perl -0pe 's/<!--.*?-->//gs' | grep -Eiq '(^|[^[:alnum:]_])(close[sd]?|fix(e[sd])?|resolve[sd]?|refs?|see):?[[:space:]]+([[:alnum:]_.-]+/[[:alnum:]_.-]+)?#[0-9]+([^[:alnum:]_]|$)|https?://github\.com/[^/[:space:]]+/[^/[:space:]]+/issues/[0-9]+([?#][^[:space:]]*)?[.,;:!?)]*([[:space:]]|$)'; then
+             echo "linked=true" >> "$GITHUB_OUTPUT"
+           else
+             echo "linked=false" >> "$GITHUB_OUTPUT"
+@@ -89,7 +91,7 @@ jobs:
+           <!-- riverbed:size-check -->
+           Thanks for this. It changes $LINES lines outside \`evals/cases/\`, and the description doesn't link an issue yet.
+ 
+-          For changes this size, please open an issue first (or link an existing one in the description, for example \`#12\`), so we can agree it fits before you or the reviewer spend more time on it. Smaller pull requests and new test cases don't need one. See [CONTRIBUTING.md]($GITHUB_SERVER_URL/$REPO/blob/master/CONTRIBUTING.md).
++          For changes this size, please open an issue first (or link an existing one in the description, for example \`See #12\`), so we can agree it fits before you or the reviewer spend more time on it. Smaller pull requests and new test cases don't need one. See [CONTRIBUTING.md]($GITHUB_SERVER_URL/$REPO/blob/master/CONTRIBUTING.md).
+ 
+           _This note is advice, not a required check. It goes away once an issue is linked._
+           NOTE
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index bcde6c2..e4d579a 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -55,17 +55,62 @@ All notable changes to Riverbed are listed here. The format follows
+ 
+ ### Fixed
+ 
++- focused-read: empty or unreadable input exits 1 with a message on
++  stderr instead of an empty report.
++- focused-read: unsupported diffs (no a/ b/ prefixes, color, combined
++  merge diffs, broken hunks) exit 1 instead of dropping files.
++- focused-read: quoted paths and paths with " b/" keep their own hunks.
++- focused-read: changed lines that start with `--` or `++` are kept.
++- focused-read: mode-only changes and empty files get a Look row.
++- focused-read: invalid UTF-8 is replaced with a warning, not a crash.
++- README and SKILL.md: diff with `git add -N .` and
++  `--no-color --src-prefix=a/ --dst-prefix=b/` so new, staged and
++  committed changes are included.
++- README: clone to `~/riverbed`, run the script with `python3`, and run
++  the manual Claude Code setup from your project.
++- focused-read: a changed-line range covers the changed lines, not the
++  surrounding context. A hunk that only removes lines reports
++  `removed lines 11-12`, and JSON items gain a `lines_side` key.
++- focused-read: a Look row with no specific reason reads "changes code; no
++  rule describes the change" or "data changed".
++- focused-read: no more reasons like "x adds x".
++- focused-read: the credential rule takes its pile and reason from
++  rules.json.
++- focused-read: the test-file pattern comes from `tests.path` in the rules in
++  use, including a file passed with `--rules`.
++- focused-read: `docs` no longer matches every `.txt` file.
++- The size check accepts a close, fix, resolve, ref or see keyword followed
++  by an issue number, or a github.com issue URL. A bare `#12` no longer
++  counts.
++- Documentation: the guide lists the path rules that Stop on their own, and
++  the about page describes Skim as low risk by these rules.
++- focused-read: swapping two lines is no longer Skim as "formatting only".
++- focused-read: `spec-parser.ts` and `test-mode.ts` are product code, not
++  tests.
++- focused-read: `broad_except` matches `except Exception as e:`,
++  `except BaseException:`, Java `catch (Exception e)` and JavaScript or
++  TypeScript `catch (e)`.
++- focused-read: `delete_data` and `drop_column` skip prose in strings and
++  docs files. SQL that starts a string or sits in a `.sql` file still Stops.
++- focused-read: a new file in tests reads "new tests", "new assertions" or
++  "new file in tests", by what it holds.
+ - focused-read: SKILL.md says to run focused_read.py by its absolute path
+   from the repository under review. Running it from the skill's folder
+   made `git diff` read the wrong directory.
++- focused-read: a large replaced hunk no longer takes minutes. A
++  2,500-line hunk went from 98 s to 0.1 s.
++- The pull request check stops after five minutes, says when it cuts
++  the sort at 60,000 bytes, and warns when its comment fails to post.
+ 
+ ## [0.9.0] - 2026-12-14
+ 
+-This release makes focused-read hold up on large codebases it hasn't seen. Trial runs on six merged
+-pull requests from microsoft/vscode, fastapi/fastapi and vercel/next.js
+-turned up false Stops, missed Stops and an unhelpful reading order. All six
+-are now eval cases. The fixes follow a few rules of thumb rather than one
+-rule per finding: what the code does decides, a name is only a hint;
++This release makes focused-read hold up on large codebases it hasn't seen.
++Trial runs on six merged pull requests from microsoft/vscode,
++fastapi/fastapi and vercel/next.js turned up false Stops, missed Stops and
++an unhelpful reading order. All six are now eval cases. The fixes follow a
++few rules of thumb rather than one rule per finding: what the code does
++decides, except for four kinds of path that Stop on their own (see the
++focused-read guide), and a name alone is only a hint for authentication;
+ comments, docstrings and prose in strings are never code; a file a tool
+ wrote is Skim. rules.json has 16 rules, down from 18, each with a one-line
+ `why`, in the same sections as focused_read.py.
+@@ -174,12 +219,7 @@ wrote is Skim. rules.json has 16 rules, down from 18, each with a one-line
+   such as "sign-in module" and "touches sign-in", and a new Stop file says
+   "new file" without listing its functions.
+ 
+-### Removed
+-
+-- The `.wts/` folder of pipeline review notes. It is now ignored, so those
+-  notes stay local.
+-
+-## [0.7.1] - 2026-12-13
++## 0.7.1 - 2026-12-13
+ 
+ ### Changed
+ 
+@@ -192,11 +232,10 @@ wrote is Skim. rules.json has 16 rules, down from 18, each with a one-line
+ 
+ - focused-read: "and N more" undercounted new functions.
+ 
+-## [0.7.0] - 2026-12-12
++## 0.7.0 - 2026-12-12
+ 
+ ### Added
+ 
+-- The wildthymestudios marketplace also lists the wts plugin.
+ - focused-read: hunks that no rule matched now say what changed, for
+   example a swapped identifier, code wrapped in a condition, or a changed
+   return value.
+@@ -209,28 +248,28 @@ wrote is Skim. rules.json has 16 rules, down from 18, each with a one-line
+ - focused-read: SKIM prints one line per category.
+ - README: new banner and tagline, and essay links under References.
+ 
+-## [0.6.0] - 2026-12-07
++## 0.6.0 - 2026-12-07
+ 
+ ### Changed
+ 
+ - focused-read: the READ list is grouped by file, repeats collapse, and
+   line numbers stay.
+ 
+-## [0.5.0] - 2026-12-02
++## 0.5.0 - 2026-12-02
+ 
+ ### Changed
+ 
+ - focused-read: files that fit no group become a "plus N other files"
+   footnote.
+ 
+-## [0.4.0] - 2026-12-02
++## 0.4.0 - 2026-12-02
+ 
+ ### Changed
+ 
+ - focused-read: coarser grouping when a change should be split.
+ - A guard for Python 3.8 and a `requirements-dev.txt` for the tests.
+ 
+-## [0.3.0] - 2026-12-02
++## 0.3.0 - 2026-12-02
+ 
+ ### Changed
+ 
+@@ -241,14 +280,14 @@ wrote is Skim. rules.json has 16 rules, down from 18, each with a one-line
+ 
+ - An eval stub that was not wired up.
+ 
+-## [0.2.0] - 2026-11-30
++## 0.2.0 - 2026-11-30
+ 
+ ### Changed
+ 
+ - diff-triage gives a read-in-order report plus a short summary of the
+   change from the agent, in place of a checklist.
+ 
+-## [0.1.0] - 2026-11-29
++## 0.1.0 - 2026-11-29
+ 
+ ### Added
+ 
+diff --git a/CONTRIBUTING.md b/CONTRIBUTING.md
+index f994085..ed6ec18 100644
+--- a/CONTRIBUTING.md
++++ b/CONTRIBUTING.md
+@@ -13,7 +13,7 @@ Thanks for helping. Riverbed gets better from real code it hasn't seen yet, so y
+ 
+ - **Sign off every commit.** Add a `Signed-off-by:` line with `git commit -s`. It states that you have the right to submit the code under this project's license (the [Developer Certificate of Origin](https://developercertificate.org/)). Pull requests without it can't merge.
+ - **Tests must pass.** Run `pytest` before you open a pull request. The same tests run on every pull request.
+-- **Keep pull requests small.** One rule, one fix, one case. A large pull request without a linked issue will be asked to split. The `size-check` check asks for a linked issue: on a branch in this repository it leaves a comment; on a fork it fails, with the note on the check's Summary page. `focused-read` posts its sort of your change the same way: as a comment on a branch here, and on the Summary page for every pull request.
++- **Keep pull requests small.** One rule, one fix, one case. A large pull request without a linked issue will be asked to split. The size check asks for a linked issue: on a branch in this repository it leaves a comment; on a fork it fails, with the note on the check's Summary page. `focused-read` posts its sort of your change the same way: as a comment on a branch here, and on the Summary page for every pull request.
+ 
+ ## What to expect
+ 
+diff --git a/README.md b/README.md
+index df710a9..d7ed4bc 100644
+--- a/README.md
++++ b/README.md
+@@ -26,9 +26,9 @@ agents. They cover three areas:
+ - **Verification:** is it right, and is it ready?
+ - **Orchestration:** am I on top of it all?
+ 
+-Riverbed grows alongside
++Riverbed goes with
+ [The Wild Thyme Dispatch](https://wildthymes.substack.com/?utm_source=github&utm_medium=readme&utm_campaign=riverbed)
+-series on owning agent output: each essay covers a skill, and Riverbed adds
++series on owning agent output. Each essay covers a skill, and Riverbed adds
+ a tool for practising it.
+ 
+ | Area | Tool | Status |
+@@ -45,19 +45,33 @@ short summary of what the change does and lists anything outside the task.
+ 
+ ## Install
+ 
+-1. Clone Riverbed:
++1. Clone Riverbed into your home folder, outside the project you want to
++   review:
+    ```
+-   git clone https://github.com/wildthymestudios/riverbed
++   git clone https://github.com/wildthymestudios/riverbed ~/riverbed
+    ```
+-2. In the repository you want to review, pipe the diff into the script.
+-   The path assumes Riverbed was cloned inside that repository; change it
+-   if you cloned it somewhere else:
++2. In the root of the project you want to review, pipe the diff into the
++   script. To review everything you have changed since `HEAD`, including
++   staged changes and new files:
+    ```
+-   git diff | python3 riverbed/skills/focused-read/focused_read.py --text
++   git add -N . && git diff --no-color --src-prefix=a/ --dst-prefix=b/ HEAD | python3 ~/riverbed/skills/focused-read/focused_read.py --text
+    ```
+-3. Optional: add `--task "what the change was for"` to print the task at
++   `git add -N .` records an intent-to-add entry in the index for each new
++   file that is not ignored, so the diff can show it. It does not stage
++   the file's contents.
++3. To review the commits on a branch instead, diff against the base ref
++   the branch started from. Replace `origin/main` with your base ref:
++   ```
++   git diff --no-color --src-prefix=a/ --dst-prefix=b/ origin/main...HEAD | python3 ~/riverbed/skills/focused-read/focused_read.py --text
++   ```
++4. Optional: add `--task "what the change was for"` to print the task at
+    the top.
+ 
++The flags give the script the patch format it reads, also when
++`diff.noprefix`, `diff.mnemonicPrefix` or `color.ui=always` is set. If
++it gets another format, or no diff at all, it prints the reason on
++stderr and exits with status 1.
++
+ focused_read.py uses only the standard library, so there is nothing else
+ to install.
+ 
+@@ -65,9 +79,8 @@ to install.
+ 
+ Give your agent this sentence:
+ 
+-> Before you summarise this change, run
+-> `riverbed/skills/focused-read/focused_read.py --text` on the diff and
+-> follow its reading order.
++> Before you summarise this change, run `git add -N . && git diff --no-color --src-prefix=a/ --dst-prefix=b/ HEAD | python3 ~/riverbed/skills/focused-read/focused_read.py --text`
++> from the project root and follow its reading order.
+ 
+ Change the path if Riverbed is somewhere else.
+ 
+@@ -79,7 +92,7 @@ Codex:
+    repo, or from `~/.agents/skills/` for every project:
+    ```
+    mkdir -p ~/.agents/skills
+-   cp -r riverbed/skills/focused-read ~/.agents/skills/
++   cp -r ~/riverbed/skills/focused-read ~/.agents/skills/
+    ```
+ 2. Ask the agent to review a change. Codex picks up the skill on its own.
+ 
+@@ -93,8 +106,18 @@ Codex:
+    ```
+ 2. In a Claude Code session, run `/riverbed:focused-read`.
+ 
+-To use it without the plugin, copy `skills/focused-read` into
+-`~/.claude/skills/`.
++To use it without the plugin:
++
++1. Clone Riverbed to `~/riverbed` as in Install, then copy the whole skill
++   folder:
++   ```
++   mkdir -p ~/.claude/skills
++   cp -r ~/riverbed/skills/focused-read ~/.claude/skills/
++   ```
++2. In the root of your project, run the installed script:
++   ```
++   git add -N . && git diff --no-color --src-prefix=a/ --dst-prefix=b/ HEAD | python3 ~/.claude/skills/focused-read/focused_read.py --text
++   ```
+ 
+ ## Skills
+ 
+diff --git a/docs/about.md b/docs/about.md
+index f0ce12b..bb76b04 100644
+--- a/docs/about.md
++++ b/docs/about.md
+@@ -2,25 +2,15 @@
+ 
+ # About riverbed
+ 
+-## Why this exists
+-
+-Agents write a lot of code now. Someone still has to own it: read it,
+-understand it, and decide what's safe to ship. That job doesn't get easier
+-just because the code got faster to produce. riverbed is a growing set of
+-agent skills built to make that job possible without burning out the human
+-doing it.
+-
+-Shape the riverbed once, and the water finds its way without you steering
+-every drop. Each skill sorts, points, or sets something up once, so effort
+-moves out of the reviewer's head and into the setup. That's subtraction:
+-less for the human to carry, not less for the human to decide. The tools
+-never make the call. You still own it.
+-
+-Some of that setup is a rule you write once and the machine enforces
+-forever, like a lint check or a guardrail. That's one mode, not the whole
+-idea. Most of what riverbed does is closer to pointing: showing you where
+-to look, in what order, so your own judgment goes where it's needed instead
+-of everywhere at once.
++## What riverbed is
++
++riverbed is a set of agent skills for reviewing code that an agent wrote or
++that you didn't write. Each skill does one mechanical step, such as sorting
++a change into what to read and what to skim. The human makes every decision.
++The tools never approve anything.
++
++Most skills point at where to look and in what order. Others set up a rule
++that you write once and a machine enforces, like a lint check.
+ 
+ ## The three areas
+ 
+@@ -37,7 +27,8 @@ There are two layers.
+ The script (`focused_read.py`) does everything it can state as fact from
+ the diff alone: counting files and hunks, grouping them into a split
+ suggestion when a diff spans several coherent areas, sorting every hunk
+-into Stop (read this), Look (probably read this), or Skim (safe to skip)
++into Stop (read this), Look (probably read this), or Skim (low risk by
++these rules)
+ and printing that as a read-in-order list, collapsing the same change
+ repeated across many files into a single row instead of listing it N
+ times, and summarizing what got skimmed and why. Nothing here guesses at
+@@ -50,12 +41,12 @@ refers to, and flagging anything that looks outside the stated task. See
+ `skills/focused-read/SKILL.md` for the exact steps.
+ 
+ The script never approves anything and never judges code quality. Neither
+-does the agent. Both only point at where to look -- the human still
+-decides.
++does the agent. Both only point at where to look. The human decides.
+ 
+ ## Status and what's next
+ 
+ Early. One skill so far, with more to come as the articles come out.
+-Scoring the agent's half of the report -- did the summary actually catch
+-what was outside the task, is it grounded in the real diff -- with
+-something like a Braintrust eval is future work; it isn't wired up yet.
++Scoring the agent's half of the report is future work, and it isn't wired
++up yet. That means checking whether the summary caught what was outside the
++task and whether it is grounded in the real diff, with something like a
++Braintrust eval.
+diff --git a/evals/test_docs.py b/evals/test_docs.py
+new file mode 100644
+index 0000000..921c06e
+--- /dev/null
++++ b/evals/test_docs.py
+@@ -0,0 +1,112 @@
++"""Check that the docs say only what the tools do.
++
++Each test reads a doc as text and checks one claim or one style rule.
++"""
++import json
++import re
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++GUIDE = ROOT / "skills" / "focused-read" / "README.md"
++RULES = ROOT / "skills" / "focused-read" / "rules.json"
++PROSE = [
++    ROOT / "README.md",
++    ROOT / "CONTRIBUTING.md",
++    ROOT / "docs" / "about.md",
++    ROOT / "skills" / "focused-read" / "SKILL.md",
++    GUIDE,
++]
++
++
++def read(path):
++    return path.read_text(encoding="utf-8")
++
++
++def prose(path):
++    """Return a doc's text without its fenced code blocks, which hold real output."""
++    return re.sub(r"^```.*?^```", "", read(path), flags=re.S | re.M)
++
++
++def rules_with_path(node):
++    """Yield every rule in rules.json that matches on the file path."""
++    if isinstance(node, dict):
++        if "name" in node and "path" in node:
++            yield node
++        for value in node.values():
++            yield from rules_with_path(value)
++    elif isinstance(node, list):
++        for value in node:
++            yield from rules_with_path(value)
++
++
++# Claims
++
++
++def test_guide_lists_every_path_rule_that_stops():
++    """The guide names one bullet per path rule whose pile is Stop."""
++    path_stops = [r for r in rules_with_path(json.loads(read(RULES))) if r.get("pile") == "stop"]
++    text = prose(GUIDE)
++    assert "Stop on their own" in text, "the guide does not say some Stops come from the path"
++    section = text.split("Stop on their own", 1)[1].split("The rest come from", 1)[0]
++    bullets = [ln for ln in section.splitlines() if ln.startswith("- ")]
++    assert len(bullets) == len(path_stops), (bullets, [r["name"] for r in path_stops])
++
++
++def test_no_doc_calls_a_pile_safe():
++    """The rules cannot know a hunk is safe, so no doc says Skim is safe."""
++    for path in PROSE:
++        text = prose(path).lower()
++        for phrase in ("safe to skip", "safe to ship"):
++            assert phrase not in text, f"{path.name}: {phrase}"
++
++
++def test_contributing_names_the_size_check_as_github_lists_it():
++    """GitHub lists the job as `size`, so CONTRIBUTING does not call it `size-check`."""
++    assert "`size-check` check" not in read(ROOT / "CONTRIBUTING.md")
++
++
++# Style
++
++
++def test_prose_has_no_em_or_en_dashes():
++    """Docs use a colon, comma or new sentence instead of a dash."""
++    for path in PROSE:
++        for n, line in enumerate(prose(path).splitlines(), 1):
++            assert not re.search("[–—]| -- ", line), f"{path.name}:{n}: {line}"
++
++
++def test_docs_state_what_the_tools_do_without_flourish():
++    """Narrative lines that were rewritten stay out of the docs and manifests."""
++    flourish = [
++        "finds its way without you steering",
++        "That's subtraction",
++        "That's one mode, not the whole idea",
++        "Riverbed grows alongside",
++        "shouldn't burn you out",
++        "the call stays yours",
++    ]
++    files = PROSE + [ROOT / ".claude-plugin" / "plugin.json", ROOT / ".claude-plugin" / "marketplace.json"]
++    for path in files:
++        text = read(path)
++        for phrase in flourish:
++            assert phrase not in text, f"{path.name}: {phrase}"
++
++
++def test_public_tests_name_no_private_documents():
++    """Test docstrings describe the check, not a planning document outside the repo."""
++    assert "from the brief" not in read(ROOT / "evals" / "test_focused_read.py")
++
++
++def test_changelog_version_headings_resolve():
++    """A bracketed version heading has a link definition, so the brackets do not render as text."""
++    text = read(ROOT / "CHANGELOG.md")
++    defined = set(re.findall(r"^\[([^\]]+)\]: ", text, re.M))
++    for version in re.findall(r"^## \[([^\]]+)\]", text, re.M):
++        assert version in defined, f"## [{version}] has no link definition"
++
++
++def test_changelog_lines_are_wrapped():
++    """CHANGELOG prose lines wrap at 80 characters, apart from link definitions."""
++    for n, line in enumerate(read(ROOT / "CHANGELOG.md").splitlines(), 1):
++        if not line.startswith("["):
++            assert len(line) <= 80, f"CHANGELOG.md:{n} is {len(line)} characters"
+diff --git a/evals/test_focused_read.py b/evals/test_focused_read.py
+index 28a0688..e5f76f5 100644
+--- a/evals/test_focused_read.py
++++ b/evals/test_focused_read.py
+@@ -1,8 +1,11 @@
+ """Tests for the deterministic focused-read script against evals/cases/."""
+ import importlib.util
+ import json
++import os
+ import re
++import shutil
+ import subprocess
++import sys
+ from pathlib import Path
+ 
+ import pytest
+@@ -99,7 +102,7 @@ def test_read_order_keeps_code_before_config_docs_and_tests(case_dir):
+ 
+ 
+ def test_never_misses_a_stop():
+-    """The key metric from the brief: every case that should be a Stop must come back a Stop."""
++    """Every Stop case must come back a Stop."""
+     missed = []
+     for case_dir in discover_cases():
+         expected = json.loads((case_dir / "expected.json").read_text())
+@@ -156,7 +159,7 @@ def test_new_function_reason_captures_function_name():
+     diff_text = (CASES_DIR / "03-look-new-discount-function" / "change.diff").read_text()
+     items = triage_diff(diff_text)
+     out = focused_read.render_text(items, "add discount helper")
+-    assert "new function apply_percentage_discount() added — lines 15-23" in out
++    assert "new function apply_percentage_discount() added — lines 15-21" in out
+ 
+ 
+ def test_new_test_function_reason():
+@@ -212,8 +215,8 @@ def test_dependency_and_broad_except_phrases():
+     )
+     items = triage_diff(diff_text)
+     out = focused_read.render_text(items, "add dependency and catch-all")
+-    assert "new dependency — lines 5-6" in out
+-    assert "broad exception handler added — lines 10-13" in out
++    assert "new dependency — lines 6-6" in out
++    assert "broad exception handler added — lines 13-14" in out
+ 
+ 
+ def test_stop_file_also_notes_new_function():
+@@ -628,7 +631,7 @@ def test_stop_file_multiple_hunks_same_reason_collapses_to_one_row():
+     assert rows[0]["pile"] == "stop"
+     collapsed = " ".join(rows[0]["reason_lines"])
+     assert "assertions removed or changed" in collapsed
+-    for line in ("158", "178", "455", "479", "506"):
++    for line in ("159", "179", "456", "480", "507"):
+         assert line in collapsed, f"line {line} must still be listed"
+ 
+ 
+@@ -657,7 +660,7 @@ def test_mixed_file_with_one_stop_hunk_renders_as_stop():
+     assert len(rows) == 1
+     assert rows[0]["pile"] == "stop"
+     collapsed = " ".join(rows[0]["reason_lines"])
+-    assert "10" in collapsed and "40" in collapsed
++    assert "11" in collapsed and "41" in collapsed
+ 
+ 
+ def test_unclassified_files_show_name_and_lines_never_filler():
+@@ -692,8 +695,8 @@ def test_unclassified_files_show_name_and_lines_never_filler():
+         assert "read to be safe" not in text.lower()
+ 
+     assert "src/one_hunk.py" in out
+-    assert "lines 5-6" in out
+-    assert "src/two_hunks.py   2 hunks — lines 8, 30" in out
++    assert "lines 6-6" in out
++    assert "src/two_hunks.py   changes code; no rule describes the change — lines 9, 31" in out
+ 
+ 
+ def test_read_order_byte_identical_for_mixed_fixture():
+@@ -767,7 +770,7 @@ def test_skim_category_counts():
+     items = triage_diff(diff_text)
+     out = focused_read.render_text(items, "cleanup")
+     assert out.endswith(
+-        "SKIM: 4 hunks\n"
++        "SKIM: 3 hunks\n"
+         "  imports   1\n"
+         "  lockfile  1\n"
+         "  docs      1\n"
+@@ -920,6 +923,48 @@ def test_fallback_lists_names_started_and_stopped():
+     assert item["reason"] == "Changes total; starts using s, i and price; stops using sum."
+ 
+ 
++def _hunk_sides(body):
++    hunk = focused_read.parse_diff(_one_hunk("src/price.py", body))[0].hunks[0]
++    return hunk.removed_code, hunk.added_code
++
++
++def test_large_replacement_hunk_scans_each_side_once(monkeypatch):
++    real = focused_read._identifiers
++    calls = []
++
++    def spy(lines):
++        calls.append(list(lines))
++        if len(calls) > 2:
++            raise AssertionError("rescanned")
++        return real(lines)
++
++    monkeypatch.setattr(focused_read, "_identifiers", spy)
++
++    def check(describer, name, removed, added, expected):
++        calls.clear()
++        assert describer(name, removed, added) == expected
++        assert calls == [added, removed]
++
++    # The audit's replacement hunk: 2,500 lines, each with its own name.
++    removed, added = _hunk_sides([f"-v_{k} = 1" for k in range(2500)] + [f"+v_{k} = 2" for k in range(2500)])
++    check(focused_read.describe_identifiers, "price", removed, added, None)
++
++    removed, added = _hunk_sides(
++        [" def price(items):"] + [f"-    return old_{k}" for k in range(2500)] + [f"+    return new_{k} + 1" for k in range(2500)]
++    )
++    check(
++        focused_read.describe_return_changed,
++        "price",
++        removed,
++        added,
++        "price's return value changes; now uses new_0, new_1, new_2, new_3 and 2496 more;"
++        " no longer uses old_0, old_1, old_2, old_3 and 2496 more.",
++    )
++
++    removed, added = _hunk_sides(["-    log(a, b)", "-    log(a, b)", "+    log(a, c, d)", "+    log(a, c, d)"])
++    check(focused_read.describe_identifiers, "price", removed, added, "Changes price; starts using c and d; stops using b.")
++
++
+ def test_every_new_function_in_a_hunk_is_named():
+     diff = _one_hunk("src/a.ts", [" ", "+function a() {}", "+export function b() {}", "+export const c = () => 1;"])
+     assert triage_diff(diff)[0]["reason"] == "New functions a(), b() and c() added."
+@@ -947,7 +992,7 @@ def test_grouped_row_merges_changed_names_across_hunks():
+         _hunk_at(80, [" function alpha2() {", "-  z(c);", "+  z(c, again);"]),
+         _hunk_at(120, [" function gamma() {", "-  w(d);", "+  w(d, still);"]),
+     )
+-    assert _row(diff) == "changes alpha, beta, alpha2 and 1 more — lines 10, 40, 80, 120"
++    assert _row(diff) == "changes alpha, beta, alpha2 and 1 more — lines 11, 41, 81, 121"
+ 
+ 
+ def test_grouped_row_caps_new_function_names():
+@@ -961,7 +1006,7 @@ def test_test_file_helpers_are_not_listed():
+         "src/a.test.ts",
+         _hunk_at(10, [" ", "+function helper() {}", "+it('works', () => {", "+  expect(helper()).toBe(1);", "+});"]),
+     )
+-    assert _row(diff) == "new tests — lines 10-14"
++    assert _row(diff) == "new tests — lines 11-14"
+ 
+ 
+ def test_prose_is_not_listed_as_names():
+@@ -969,14 +1014,14 @@ def test_prose_is_not_listed_as_names():
+     diff = _file("src/page.tsx", _hunk_at(10, [" export function Page() {", "-  <p>Old</p>", f"+  <p>{words}</p>"]))
+     item = triage_diff(diff)[0]
+     assert item["reason"] == "Changes Page."
+-    assert _row(diff) == "changes Page — lines 10-14"
++    assert _row(diff) == "changes Page — lines 11-11"
+ 
+ 
+ def test_data_file_gets_no_description():
+     diff = _file("cases/x.json", _hunk_at(1, ["+{", '+  "name": "Red Star Cafe",', '+  "text": "A customer searching"', "+}"]), new=True)
+     item = triage_diff(diff)[0]
+     assert "starts using" not in item["reason"]
+-    assert _row(diff) == "new file — lines 1-5"
++    assert _row(diff) == "new file — lines 1-4"
+ 
+ 
+ # --- credentials, authentication and the task (0.8.0) ---------------------------------
+@@ -1200,16 +1245,16 @@ def test_pr47_read_list_has_one_short_reason_per_row():
+         (
+             "stop",
+             "lib/ai-check/anthropic-session.ts",
+-            "authentication module, matched `identityToken` and `IdentityTokenSource` — lines 97, 121",
++            "authentication module, matched `identityToken` and `IdentityTokenSource` — lines 100, 126",
+         ),
+         # Code before tests; the bigger change first.
+         # Both pass a workload identity token along: a credential name, but no authentication definition here.
+         (
+             "look",
+             "lib/ai-check/output-judge.ts",
+-            "references authentication or credentials, matched `identityToken` and `IdentityTokenSource` — lines 479-498",
++            "references authentication or credentials, matched `identityToken` and `IdentityTokenSource` — lines 482-495",
+         ),
+-        ("look", "app/api/ai-check/route.ts", "references authentication or credentials, matched `identityToken` — lines 164-171"),
++        ("look", "app/api/ai-check/route.ts", "references authentication or credentials, matched `identityToken` — lines 167-168"),
+         ("look", "lib/ai-check/anthropic-client.test.ts", "test credential values — lines 1-7"),
+     ]
+ 
+@@ -1220,14 +1265,14 @@ def test_specific_phrase_is_dropped_when_the_row_also_says_changes_that_name():
+         _hunk_at(10, [" export function POST() {", "+  const id = readId();"]),
+         _hunk_at(30, [" export function POST() {", "-  total = a + b;", "+  total = a - b;"]),
+     )
+-    assert _row(diff) == "changes POST — lines 10, 30"
++    assert _row(diff) == "changes POST — lines 11, 31"
+ 
+ 
+ def test_authentication_definition_names_stay_out_of_the_row():
+     diff = _file("src/users.ts", _hunk_at(10, [" ", "+export function loginUser(u) {", "+  return u.password;", "+}"]))
+-    assert _row(diff) == "authentication logic, matched `password` — lines 10-14"
++    assert _row(diff) == "authentication logic, matched `password` — lines 11-13"
+     diff = _file("src/users.ts", _hunk_at(10, [" ", "+export function loginUser(u) {", "+}", "+export function listUsers() {", "+  check(u.password) }"]))
+-    assert _row(diff) == "authentication logic, matched `password`; also adds listUsers() — lines 10-14"
++    assert _row(diff) == "authentication logic, matched `password`; also adds listUsers() — lines 11-14"
+ 
+ 
+ def test_pr47_short_rows_render_on_one_line():
+@@ -1239,12 +1284,12 @@ def test_pr47_short_rows_render_on_one_line():
+     diff_text = (CASES_DIR / "05-stop-login-loosened" / "change.diff").read_text()
+     out = focused_read.render_text(triage_diff(diff_text), None)
+     line = next(l for l in out.splitlines() if " src/login.py " in l)
+-    assert line.rstrip().endswith("authentication module, matched `is_authorized` — lines 5-6"), line
++    assert line.rstrip().endswith("authentication module, matched `is_authorized` — lines 6-6"), line
+ 
+ 
+ def test_new_file_with_only_authentication_definitions_says_new_file():
+     diff = _file("src/users.ts", _hunk_at(1, ["+export function loginUser(u) {", "+  return u.password;", "+}"]), new=True)
+-    assert _row(diff) == "authentication logic, matched `password`; new file — lines 1-5"
++    assert _row(diff) == "authentication logic, matched `password`; new file — lines 1-3"
+ 
+ 
+ # --- reasons say what was matched, not what the code does ---------------------------------
+@@ -1303,21 +1348,21 @@ def test_boundary_and_content_reasons_name_the_match_and_its_line():
+ # --- other people's codebases (0.9.0) --------------------------------------------------
+ 
+ 
+-def test_test_path_rule_matches_the_script():
++def test_loaded_rules_carry_the_compiled_test_path():
+     rules = focused_read.load_rules(RULES_PATH)
+-    pattern = focused_read.rule(rules, "tests")["path"]
+-    assert pattern == focused_read.TEST_PATH_RE.pattern
++    assert rules["test_path_re"].pattern == focused_read.rule(rules, "tests")["path"]
+ 
+ 
+ def test_test_paths_in_any_language():
++    rules = focused_read.load_rules(RULES_PATH)
+     for path in (
+         "tests/test_app.py", "src/a.test.ts", "src/a.spec.tsx", "pkg/a_test.go", "src/__tests__/a.ts",
+         "src/vs/platform/test/node/mock.ts", "src/x/copilotNextActionPrediction.live.integrationTest.ts",
+         "app/src/test/java/FooTest.java", "crates/x/src/pool/tests.rs", "spec/models/user_spec.rb",
+     ):
+-        assert focused_read._is_test_path(path), path
++        assert focused_read._is_test_path(path, rules), path
+     for path in ("src/latest.py", "src/attestation.ts", "src/contest.go", "src/testimonials.tsx"):
+-        assert not focused_read._is_test_path(path), path
++        assert not focused_read._is_test_path(path, rules), path
+ 
+ 
+ def test_assert_in_product_code_is_not_a_test_assertion():
+@@ -1593,7 +1638,7 @@ def test_generated_files_are_skim_whatever_their_lines_say():
+     assert item["pile"] == "skim" and item["rule"] == "generated", item
+ 
+ 
+-def test_a_hunk_that_leaves_no_lines_has_no_line_range():
++def test_a_hunk_that_leaves_no_lines_points_at_its_removed_lines():
+     diff = (
+         "diff --git a/src/old.ts b/src/new.ts\n"
+         "similarity index 90%\n"
+@@ -1605,8 +1650,9 @@ def test_a_hunk_that_leaves_no_lines_has_no_line_range():
+         "-export const unused = 1;\n"
+     )
+     obj = focused_read.to_json_obj(triage_diff(diff), None)
+-    assert obj["items"][0]["lines"] is None
+-    assert "0-0" not in focused_read.render_text(triage_diff(diff), None)
++    assert (obj["items"][0]["lines"], obj["items"][0]["lines_side"]) == ("1-1", "old")
++    out = focused_read.render_text(triage_diff(diff), None)
++    assert "0-0" not in out and "removed lines 1-1" in out
+ 
+ 
+ def test_a_name_in_a_string_does_not_put_a_file_first():
+@@ -1758,9 +1804,1034 @@ def test_no_unlabelled_token_shaped_strings_in_repo():
+             # In code, the label sits on the line or the line above. (An eval case's
+             # change.diff keeps it in expected.json, so the detector reads a bare key.)
+             staged = subprocess.run(["git", "show", f":{name}"], cwd=str(REPO_ROOT), stdout=subprocess.PIPE, check=True)
+-            lines = staged.stdout.decode("utf-8", errors="replace").splitlines()
++            # Split on "\n" only, as git grep counts lines. splitlines() also splits on
++            # characters such as \x0c and \u0085, and the line numbers would drift.
++            lines = staged.stdout.decode("utf-8", errors="replace").split("\n")
+             n = int(line) - 1
+             if not any(FAKE_LABEL in l for l in lines[max(n - 1, 0):n + 1]):
+                 unlabelled.append(f"{name}:{line}")
+     assert not found, "token-shaped strings that are not known fakes: " + ", ".join(found)
+     assert not unlabelled, "known fake tokens without the fake label: " + ", ".join(unlabelled)
++
++
++# --- silent failures ---------------------------------------------------------------------
++
++DOC_FLAGS = "--no-color --src-prefix=a/ --dst-prefix=b/"
++SCRIPT_HOME_PATH = "~/riverbed/skills/focused-read/focused_read.py"
++WORKTREE_ROUTE = f"git add -N . && git diff {DOC_FLAGS} HEAD | python3 {SCRIPT_HOME_PATH} --text"
++BRANCH_ROUTE = f"git diff {DOC_FLAGS} origin/main...HEAD | python3 {SCRIPT_HOME_PATH} --text"
++CLONE_COMMAND = "git clone https://github.com/wildthymestudios/riverbed ~/riverbed"
++README_TEXT = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
++SKILL_TEXT = (REPO_ROOT / "skills" / "focused-read" / "SKILL.md").read_text(encoding="utf-8")
++CHANGELOG_TEXT = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
++
++needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
++
++
++def _git_env(tmp_path):
++    """Build the environment for running git in a test, with no git config but the test's own."""
++    home = tmp_path / "home"
++    home.mkdir(exist_ok=True)
++    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
++    env.update(HOME=str(home), XDG_CONFIG_HOME=str(home), GIT_CONFIG_NOSYSTEM="1")
++    return env
++
++
++def _git(repo, *args, config=()):
++    """Run git in a test repository, with its own home folder and a test-only user name.
++
++    Example: _git(repo, "commit", "-m", "base") -> the command's stdout as text.
++    """
++    cmd = ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false"]
++    for item in config:
++        cmd += ["-c", item]
++    result = subprocess.run(
++        cmd + list(args), cwd=str(repo), env=_git_env(repo.parent), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++    )
++    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
++    return result.stdout.decode("utf-8")
++
++
++def _write(repo, name, text):
++    path = repo / name
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(text, encoding="utf-8")
++
++
++def _new_repo(tmp_path, files):
++    """Make a repository with one commit holding files ({name: text}), and tag it base."""
++    repo = tmp_path / "project"
++    repo.mkdir()
++    _git(repo, "init", "-q")
++    for name, text in files.items():
++        _write(repo, name, text)
++    _git(repo, "add", "-A")
++    _git(repo, "commit", "-q", "-m", "base")
++    _git(repo, "tag", "base")
++    return repo
++
++
++def _staged_patch(repo, *extra, config=()):
++    return _git(repo, "diff", "--staged", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", *extra, config=config)
++
++
++def _metadata_repo(tmp_path):
++    """Make a repository with these changes staged: edits to two paths with spaces or accents,
++    a rename, a mode change and an empty new file."""
++    repo = _new_repo(tmp_path, {
++        "caf\u00e9.py": "x = 1\n",
++        "a b/b c.py": "y = 1\n",
++        "old caf\u00e9.py": "z = 1\nz2 = 2\n",
++        "a b/run it.sh": "echo hi\n",
++    })
++    _write(repo, "caf\u00e9.py", "x = 1\ncafe_line = 2\n")
++    _write(repo, "a b/b c.py", "y = 1\nspaced_line = 2\n")
++    _git(repo, "mv", "old caf\u00e9.py", "new caf\u00e9.py")
++    _write(repo, "a b/empty file.py", "")
++    _git(repo, "add", "-A")
++    _git(repo, "update-index", "--chmod=+x", "a b/run it.sh")
++    return repo
++
++
++def _run_script(args, data=b"", cwd=None):
++    return subprocess.run(
++        [sys.executable, str(FOCUSED_READ_PATH)] + list(args), input=data, cwd=str(cwd) if cwd else None,
++        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++    )
++
++
++def _shell(command, repo, tmp_path, config_text=None):
++    """Run a command from the docs in a shell, with ~/riverbed pointing at this checkout."""
++    env = _git_env(tmp_path)
++    home = Path(env["HOME"])
++    if not (home / "riverbed").exists():
++        (home / "riverbed").symlink_to(REPO_ROOT, target_is_directory=True)
++    if config_text is not None:
++        (home / ".gitconfig").write_text(config_text, encoding="utf-8")
++    result = subprocess.run(
++        command, shell=True, cwd=str(repo), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++    )
++    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
++    return result.stdout.decode("utf-8")
++
++
++def _plain(text):
++    """Join Markdown into one line: each line break, and any > quote marker after it, becomes one space."""
++    return re.sub(r"\s*\n\s*(?:>\s*)?", " ", text)
++
++
++def _simple_patch(path="app.py"):
++    return make_file_diff(path, "a = 1", "a = 2")
++
++
++def test_unquote_git_path_decodes_octal_utf8():
++    assert focused_read._unquote_git_path('"a/caf\\303\\251.py"') == "a/caf\u00e9.py"
++    assert focused_read._unquote_git_path('"tab\\there \\"q\\" back\\\\slash"') == 'tab\there "q" back\\slash'
++    assert focused_read._unquote_git_path("plain name.py") == "plain name.py"
++
++
++@needs_git
++def test_quoted_and_spaced_paths_keep_their_hunks(tmp_path):
++    repo = _metadata_repo(tmp_path)
++    files = {f.path: f for f in focused_read.parse_diff(_staged_patch(repo))}
++    assert set(files) == {
++        "caf\u00e9.py", "a b/b c.py", "new caf\u00e9.py", "a b/run it.sh", "a b/empty file.py",
++    }
++    assert [h.added for h in files["caf\u00e9.py"].hunks] == [["cafe_line = 2"]]
++    assert [h.added for h in files["a b/b c.py"].hunks] == [["spaced_line = 2"]]
++    # Files with no --- and +++ lines still get their own paths.
++    renamed = files["new caf\u00e9.py"]
++    assert (renamed.status, renamed.old_path, renamed.hunks) == ("renamed", "old caf\u00e9.py", [])
++    assert files["a b/run it.sh"].hunks == [] and files["a b/empty file.py"].status == "added"
++    items = {i["file"]: i for i in triage_diff(_staged_patch(repo))}
++    # Line 1 is context; only line 2 changed.
++    assert items["caf\u00e9.py"]["lines"] == "2-2" and items["a b/b c.py"]["lines"] == "2-2"
++
++
++def test_pure_rename_of_a_quoted_path_is_unquoted():
++    patch = (
++        'diff --git "a/caf\\303\\251.py" "b/caf\\303\\2512.py"\n'
++        "similarity index 100%\n"
++        'rename from "caf\\303\\251.py"\n'
++        'rename to "caf\\303\\2512.py"\n'
++    )
++    (f,) = focused_read.parse_diff(patch)
++    assert (f.old_path, f.new_path, f.status) == ("caf\u00e9.py", "caf\u00e92.py", "renamed")
++
++
++def test_markers_inside_a_hunk_are_body_lines():
++    patch = (
++        "diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ b/q.sql\n@@ -1,4 +1,4 @@\n"
++        " keep\n--- keep: users must have email\n----\n+++j;\n"
++    )
++    (f,) = focused_read.parse_diff(patch)
++    (h,) = f.hunks
++    assert h.removed == ["-- keep: users must have email", "---"]
++    assert h.added == ["++j;"]
++    assert h.body[0] == (" ", "keep")
++
++
++def test_no_newline_marker_is_not_a_hunk_line_and_does_not_end_the_hunk():
++    patch = (
++        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n"
++        " one\n-two\n\\ No newline at end of file\n+three\n\\ No newline at end of file\n"
++    )
++    (f,) = focused_read.parse_diff(patch)
++    (h,) = f.hunks
++    assert h.body == [(" ", "one"), ("-", "two"), ("+", "three")]
++
++
++def test_text_before_the_first_section_is_ignored():
++    patch = (
++        "commit 1234567\nAuthor: A <a@example.invalid>\n\n    Fix a\n    --- a/not-a-file\n\n"
++        "---\n 1 file changed, 1 insertion(+)\n\n" + _simple_patch()
++    )
++    (f,) = focused_read.parse_diff(patch)
++    assert f.path == "app.py" and len(f.hunks) == 1
++
++
++@pytest.mark.parametrize("marker", ["diff --cc", "diff --combined"])
++def test_combined_diff_is_rejected_even_with_an_ordinary_section(marker):
++    combined = f"{marker} app.py\nindex 1,2..3\n--- a/app.py\n+++ b/app.py\n@@@ -1,2 -1,2 +1,3 @@@\n"
++    for patch in (combined, _simple_patch() + combined, combined + _simple_patch()):
++        with pytest.raises(focused_read.DiffError) as err:
++            focused_read.parse_diff(patch)
++        assert "combined" in str(err.value).lower() and "one parent" in str(err.value) and "HEAD" in str(err.value)
++
++
++@needs_git
++@pytest.mark.parametrize("config", [["diff.noprefix=true"], ["diff.mnemonicPrefix=true"], ["color.ui=always"]])
++def test_unsupported_prefixes_and_color_are_rejected(tmp_path, config):
++    repo = _new_repo(tmp_path, {"app.py": "a = 1\n", "other.py": "b = 1\n"})
++    _write(repo, "app.py", "a = 2\n")
++    _git(repo, "add", "-A")
++    real = _git(repo, "diff", "--staged", config=config)
++    with pytest.raises(focused_read.DiffError) as err:
++        focused_read.parse_diff(real)
++    assert "--src-prefix=a/" in str(err.value)
++    # One file that can't be read fails the whole input, even next to a good one.
++    with pytest.raises(focused_read.DiffError):
++        focused_read.parse_diff(_simple_patch("other.py") + real)
++
++
++def test_a_path_line_without_the_expected_prefix_is_rejected():
++    patch = "diff --git a/app.py b/app.py\n--- app.py\n+++ app.py\n@@ -1 +1 @@\n-a\n+b\n"
++    with pytest.raises(focused_read.DiffError) as err:
++        focused_read.parse_diff(patch)
++    assert "--src-prefix=a/" in str(err.value)
++
++
++@pytest.mark.parametrize("header", ["@@ weird @@", "@@@ -1,2 -1,2 +1,3 @@@", "@@ -1 +1"])
++def test_unrecognized_hunk_header_is_rejected_not_reported_as_empty(header):
++    good = _simple_patch("good.py")
++    bad = f"diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n{header}\n-a\n+b\n"
++    for patch in (bad, good + bad):
++        with pytest.raises(focused_read.DiffError) as err:
++            focused_read.parse_diff(patch)
++        assert header in str(err.value)
++
++
++def _mode_patch():
++    return "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n"
++
++
++def test_mode_only_change_is_a_look_row():
++    (item,) = triage_diff(_mode_patch())
++    assert (item["pile"], item["rule"], item["lines"]) == ("look", "mode_change", None)
++    assert "100644" in item["reason"] and "100755" in item["reason"]
++    assert "run.sh" in focused_read.render_text([item])
++
++
++def test_empty_new_file_is_a_look_row():
++    (item,) = triage_diff("diff --git a/empty.txt b/empty.txt\nnew file mode 100644\nindex 0000000..e69de29\n")
++    assert (item["pile"], item["rule"], item["lines"], item["reason"]) == ("look", "empty_file", None, "New empty file.")
++
++
++def test_empty_deleted_file_is_a_look_row():
++    (item,) = triage_diff("diff --git a/empty.txt b/empty.txt\ndeleted file mode 100644\nindex e69de29..0000000\n")
++    assert (item["pile"], item["rule"], item["lines"], item["reason"]) == ("look", "empty_file", None, "Empty file deleted.")
++
++
++def test_unexplained_section_without_hunks_is_still_a_row():
++    (item,) = triage_diff("diff --git a/x.txt b/y.txt\nsimilarity index 100%\ncopy from x.txt\ncopy to y.txt\n")
++    assert (item["file"], item["pile"], item["rule"]) == ("y.txt", "look", "no_hunks")
++
++
++@needs_git
++def test_reports_count_files_and_actual_hunks(tmp_path):
++    repo = _metadata_repo(tmp_path)
++    patch = _staged_patch(repo) + "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\nindex e69de29..0000000\n"
++    items = triage_diff(patch)
++    # 6 files, one of them an empty deleted file. Only the two text edits are hunks.
++    assert len(items) == 6 and sum(1 for i in items if i["_hunk"] is not None) == 2
++    header = "6 files, 2 hunks."
++    assert header in focused_read.render_text(items)
++    assert header in focused_read.render_html(items)
++    obj = focused_read.to_json_obj(items)
++    assert len({i["file"] for i in obj["items"]}) == 6 and sum(1 for i in obj["items"] if i["lines"]) == 2
++    rows = {r["location"]: r for r in obj["read_order"]}
++    assert "100755" in rows["a b/run it.sh"]["reason"] and "empty file" in rows["a b/empty file.py"]["reason"].lower()
++    # A file with no hunks counts as a file but not as a hunk.
++    assert "1 file, 0 hunks." in focused_read.render_text(triage_diff(_mode_patch()))
++
++
++@pytest.mark.parametrize("extra", [[], ["--text"], ["--text", "--html", "out.html"]])
++@pytest.mark.parametrize("name,data,expected", [
++    ("empty", b"", "No diff found in the input."),
++    ("not a diff", b"hello\n", "No diff found in the input."),
++    ("no git header", b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n", "No diff found in the input."),
++    ("noprefix", b"diff --git app.py app.py\n--- app.py\n+++ app.py\n@@ -1 +1 @@\n-a\n+b\n", "--src-prefix=a/"),
++    ("combined", b"diff --cc app.py\n@@@ -1 -1 +1 @@@\n", "one parent"),
++    ("bad hunk", b"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ nope @@\n-a\n+b\n", "@@ nope @@"),
++    ("truncated hunk", b"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-a\n+b\n"
++     b"diff --git a/c b/c\n--- a/c\n+++ b/c\n@@ -1 +1 @@\n", "no added or removed lines"),
++])
++def test_empty_unrecognized_and_rejected_input_fail_visibly(tmp_path, extra, name, data, expected):
++    diff_file = tmp_path / "in.diff"
++    diff_file.write_bytes(data)
++    for args, stdin in (([], data), ([str(diff_file)], b"")):
++        result = _run_script(args + extra, stdin, cwd=tmp_path)
++        assert result.returncode == 1, name
++        assert result.stdout == b"", name
++        assert expected in result.stderr.decode("utf-8"), name
++        assert not (tmp_path / "out.html").exists(), name
++        assert b"Traceback" not in result.stderr
++
++
++@pytest.mark.parametrize("extra", [[], ["--text", "--html", "out.html"]])
++def test_unreadable_input_file_fails_visibly(tmp_path, extra):
++    for target in (tmp_path / "missing.diff", tmp_path):
++        result = _run_script([str(target)] + extra, cwd=tmp_path)
++        assert result.returncode == 1 and result.stdout == b""
++        assert str(target) in result.stderr.decode("utf-8") and b"Traceback" not in result.stderr
++        assert not (tmp_path / "out.html").exists()
++
++
++def test_invalid_utf8_byte_keeps_the_review(tmp_path):
++    patch = (
++        b'diff --git a/c.py b/c.py\n--- a/c.py\n+++ b/c.py\n@@ -1 +1 @@\n-name = "x"\n+name = "caf\xe9"\n'
++        + _simple_patch().encode("utf-8")
++    )
++    diff_file = tmp_path / "in.diff"
++    diff_file.write_bytes(patch)
++    for args, stdin in (([], patch), ([str(diff_file)], b"")):
++        as_json = _run_script(args, stdin, cwd=tmp_path)
++        assert as_json.returncode == 0, as_json.stderr
++        assert "UTF-8" in as_json.stderr.decode("utf-8")
++        assert {i["file"] for i in json.loads(as_json.stdout.decode("utf-8"))["items"]} == {"c.py", "app.py"}
++        as_text = _run_script(args + ["--text", "--html", "out.html"], stdin, cwd=tmp_path)
++        assert as_text.returncode == 0
++        text = as_text.stdout.decode("utf-8")
++        report = (tmp_path / "out.html").read_bytes().decode("utf-8")
++        assert "c.py" in text and "app.py" in text and "c.py" in report and "app.py" in report
++        (tmp_path / "out.html").unlink()
++    clean = _run_script(["--text"], _simple_patch().encode("utf-8"))
++    assert clean.returncode == 0 and clean.stderr == b""
++
++
++def test_docs_say_to_surface_a_failed_run():
++    skill = _plain(SKILL_TEXT)
++    assert "stderr" in skill and "nothing to review" in skill and "review scope" in skill
++
++
++def test_usage_example_matches_the_documented_command():
++    doc = focused_read.__doc__
++    assert DOC_FLAGS in doc and "python3" in doc and "git add -N ." in doc
++
++
++@needs_git
++def test_documented_worktree_route_reviews_staged_and_new_files(tmp_path):
++    assert WORKTREE_ROUTE in README_TEXT
++    assert f"git add -N . && git diff {DOC_FLAGS} HEAD" in SKILL_TEXT
++    assert "intent-to-add" in _plain(README_TEXT)
++    repo = _new_repo(tmp_path, {"staged.py": "a = 1\n", "plain.py": "p = 1\n", ".gitignore": "skip.log\n"})
++    _write(repo, "staged.py", "a = 2\n")
++    _git(repo, "add", "staged.py")
++    _write(repo, "brand_new.py", "def made():\n    return 1\n")
++    _write(repo, "skip.log", "ignored\n")
++    out = _shell(WORKTREE_ROUTE, repo, tmp_path)
++    assert "staged.py" in out and "brand_new.py" in out and "skip.log" not in out and "plain.py" not in out
++    assert "2 files, 2 hunks." in out
++
++
++@needs_git
++def test_documented_branch_route_reviews_committed_changes(tmp_path):
++    assert BRANCH_ROUTE in README_TEXT and "origin/main" in README_TEXT
++    assert f"git diff {DOC_FLAGS} <base>...HEAD" in SKILL_TEXT
++    repo = _new_repo(tmp_path, {"a.py": "a = 1\n"})
++    _git(repo, "switch", "-q", "-c", "feature")
++    _write(repo, "a.py", "a = 2\n")
++    _write(repo, "b.py", "def made():\n    return 1\n")
++    _git(repo, "add", "-A")
++    _git(repo, "commit", "-q", "-m", "change")
++    out = _shell(BRANCH_ROUTE.replace("origin/main", "base"), repo, tmp_path)
++    assert "a.py" in out and "b.py" in out and "2 files, 2 hunks." in out
++
++
++@needs_git
++def test_documented_flags_survive_common_git_settings(tmp_path):
++    for text in (README_TEXT, SKILL_TEXT, focused_read.__doc__):
++        assert text.count(DOC_FLAGS) >= 1 and "git diff | " not in text and "git diff --staged |" not in text
++    repo = _new_repo(tmp_path, {"staged.py": "a = 1\n", "dir/other.py": "o = 1\n"})
++    _write(repo, "staged.py", "a = 2\n")
++    _git(repo, "add", "staged.py")
++    _write(repo, "dir/new file.py", "def made():\n    return 1\n")
++    route = WORKTREE_ROUTE.replace(" --text", "")
++
++    def reviewed(config_text):
++        obj = json.loads(_shell(route, repo, tmp_path, config_text))
++        return [(i["file"], i["lines"]) for i in obj["items"]]
++
++    plain = reviewed("")
++    assert sorted(f for f, _ in plain) == ["dir/new file.py", "staged.py"]
++    for config_text in ("[diff]\n\tnoprefix = true\n", "[diff]\n\tmnemonicPrefix = true\n", "[color]\n\tui = always\n"):
++        assert reviewed(config_text) == plain, config_text
++
++
++def _agent_sentence():
++    m = re.search(r"Give your agent this sentence:\n\n((?:>.*\n)+)", README_TEXT)
++    assert m, "the README has no agent sentence"
++    return _plain(m.group(1)).lstrip("> ").strip()
++
++
++def test_agent_sentence_runs_the_script_with_python3():
++    readme = _plain(README_TEXT)
++    for m in re.finditer(r"\S*focused-read/focused_read\.py", readme):
++        assert readme[:m.start()].endswith("python3 "), readme[max(m.start() - 40, 0):m.end()]
++    sentence = _agent_sentence()
++    commands = re.findall(r"`([^`]+)`", sentence)
++    assert WORKTREE_ROUTE in commands and "project root" in sentence
++
++
++@needs_git
++def test_agent_sentence_command_reports_the_project_under_review(tmp_path):
++    command = re.findall(r"`([^`]+)`", _agent_sentence())[0]
++    repo = _new_repo(tmp_path, {"app.py": "a = 1\n"})
++    _write(repo, "app.py", "a = 2\n")
++    assert "app.py" in _shell(command, repo, tmp_path)
++
++
++def test_readme_installs_outside_the_project():
++    readme = _plain(README_TEXT)
++    assert CLONE_COMMAND in readme
++    assert not re.search(r"(?<!~/)riverbed/skills", readme)
++    assert "cloned inside" not in readme
++
++
++@needs_git
++def test_manual_claude_code_route_runs_from_the_project(tmp_path):
++    steps = ["mkdir -p ~/.claude/skills", "cp -r ~/riverbed/skills/focused-read ~/.claude/skills/"]
++    route = WORKTREE_ROUTE.replace(SCRIPT_HOME_PATH, "~/.claude/skills/focused-read/focused_read.py")
++    codex = ["mkdir -p ~/.agents/skills", "cp -r ~/riverbed/skills/focused-read ~/.agents/skills/"]
++    for command in steps + codex + [route]:
++        assert command in README_TEXT, command
++    repo = _new_repo(tmp_path, {"app.py": "a = 1\n"})
++    _write(repo, "app.py", "a = 2\n")
++    _shell(" && ".join(steps), repo, tmp_path)
++    assert "app.py" in _shell(route, repo, tmp_path)
++    _shell(" && ".join(codex), repo, tmp_path)
++    assert (tmp_path / "home" / ".agents" / "skills" / "focused-read" / "SKILL.md").exists()
++    assert (tmp_path / "home" / ".claude" / "skills" / "focused-read" / "focused_read.py").exists()
++    assert not (repo / "riverbed").exists()
++
++
++def test_changelog_drops_the_two_obsolete_references():
++    assert not re.search(r"marketplace also lists", CHANGELOG_TEXT)
++    assert not re.search(r"pipeline review notes", CHANGELOG_TEXT)
++    assert not re.search(r"so those\s+notes stay local", CHANGELOG_TEXT)
++    removed_after_0_8_0 = CHANGELOG_TEXT.split("## [0.8.0]")[1].split("## 0.7.1")[0]
++    assert "### Removed" not in removed_after_0_8_0
++
++
++def test_unicode_line_separators_stay_in_a_changed_line():
++    patch = "diff --git a/n.txt b/n.txt\n--- a/n.txt\n+++ b/n.txt\n@@ -1 +1 @@\n-old\n+alpha omega\x0cend\u0085x\n"
++    (f,) = focused_read.parse_diff(patch)
++    assert f.hunks[0].added == ["alpha omega\x0cend\u0085x"]
++
++
++def test_a_crlf_patch_file_is_read_line_by_line():
++    patch = "diff --git a/n.txt b/n.txt\r\n--- a/n.txt\r\n+++ b/n.txt\r\n@@ -1 +1 @@\r\n-old\r\n+new\r\n"
++    (f,) = focused_read.parse_diff(patch)
++    assert (f.path, f.hunks[0].removed, f.hunks[0].added) == ("n.txt", ["old"], ["new"])
++
++
++def test_a_copy_section_takes_its_paths_from_copy_from_and_to():
++    patch = (
++        "diff --git a/a b/x.py b/foo.py\nsimilarity index 100%\n"
++        "copy from a b/x.py\ncopy to foo.py\n"
++    )
++    (f,) = focused_read.parse_diff(patch)
++    assert (f.old_path, f.new_path, f.status) == ("a b/x.py", "foo.py", "copied")
++    (item,) = triage_diff(patch)
++    assert item["file"] == "foo.py"
++
++
++@pytest.mark.parametrize("tail", ["", "--- a/app.py\n+++ b/app.py\n"])
++def test_a_text_section_with_no_hunk_is_rejected(tail):
++    patch = "diff --git a/app.py b/app.py\nindex 1111111..2222222 100644\n" + tail
++    for text in (patch, _simple_patch("good.py") + patch):
++        with pytest.raises(focused_read.DiffError) as err:
++            focused_read.parse_diff(text)
++        assert "app.py" in str(err.value)
++
++
++def test_metadata_only_skim_is_not_counted_as_a_hunk():
++    patch = "diff --git a/old.py b/new.py\nsimilarity index 100%\nrename from old.py\nrename to new.py\n"
++    items = triage_diff(patch)
++    text = focused_read.render_text(items)
++    assert "1 file, 0 hunks." in text
++    assert text.splitlines()[-2:] == ["SKIM: 0 hunks", "  renames  1"]
++    page = focused_read.render_html(items)
++    assert "1 file, 0 hunks." in page and "SKIM: 0 hunks" in page and "renames 1" in page
++
++
++# ---------------------------------------------------------------------------
++# Changed-line ranges: a report range points at changed lines, not at the
++# context Git prints around them.
++# ---------------------------------------------------------------------------
++
++
++def _ctx(first, last):
++    return [f" ctx_{n} = 0" for n in range(first, last + 1)]
++
++
++def _raw_diff(path, header, body, head_extra="", old_path=None):
++    old_path = old_path or path
++    return (
++        f"diff --git a/{old_path} b/{path}\n{head_extra}--- a/{old_path}\n+++ b/{path}\n{header}\n"
++        + "".join(f"{line}\n" for line in body)
++    )
++
++
++def test_rename_with_one_changed_line_points_at_that_line():
++    body = _ctx(12, 14) + ["-v_15 = 1", "+v_15 = 2"] + _ctx(16, 18)
++    diff = _raw_diff(
++        "src/new_name.py", "@@ -12,7 +12,7 @@", body,
++        head_extra="similarity index 90%\nrename from src/old_name.py\nrename to src/new_name.py\n",
++        old_path="src/old_name.py",
++    )
++    items = triage_diff(diff)
++    assert [(i["lines"], i["lines_side"]) for i in items] == [("15-15", "new")]
++    assert "lines 15-15" in focused_read.render_text(items)
++
++
++def test_two_separate_edits_in_one_hunk_span_both():
++    body = _ctx(10, 12) + ["-a_13 = 1", "+a_13 = 2"] + _ctx(14, 16) + ["-b_17 = 1", "+b_17 = 2"] + _ctx(18, 20)
++    items = triage_diff(_raw_diff("src/x.py", "@@ -10,11 +10,11 @@", body))
++    assert items[0]["lines"] == "13-17"
++
++
++def test_no_newline_marker_is_not_a_changed_line():
++    body = _ctx(10, 12) + ["-last_13 = 1", "\\ No newline at end of file", "+last_13 = 2", "\\ No newline at end of file"]
++    items = triage_diff(_raw_diff("src/x.py", "@@ -10,4 +10,4 @@", body))
++    assert items[0]["lines"] == "13-13"
++
++
++def test_deletion_only_hunk_reports_removed_old_lines():
++    body = _ctx(10, 10) + ["-gone_11 = 1", "-gone_12 = 2"] + _ctx(13, 14)
++    items = triage_diff(_raw_diff("src/x.py", "@@ -10,5 +10,3 @@", body))
++    assert (items[0]["lines"], items[0]["lines_side"]) == ("11-12", "old")
++    assert _row(_raw_diff("src/x.py", "@@ -10,5 +10,3 @@", body)).endswith("removed lines 11-12")
++
++
++def test_deletion_that_empties_a_surviving_file_keeps_its_old_range():
++    body = ["-one = 1", "-two = 2", "-three = 3"]
++    items = triage_diff(_raw_diff("src/x.py", "@@ -1,3 +0,0 @@", body))
++    assert (items[0]["lines"], items[0]["lines_side"]) == ("1-3", "old")
++
++
++def test_whole_file_deletion_still_has_no_range():
++    diff = _raw_diff("src/x.py", "@@ -1,2 +0,0 @@", ["-one = 1", "-two = 2"], head_extra="deleted file mode 100644\n")
++    item = triage_diff(diff)[0]
++    assert item["lines"] is None and item["lines_side"] is None
++
++
++def test_row_lists_new_starts_then_removed_starts():
++    added = _raw_diff("src/x.py", "@@ -10,1 +10,2 @@", ["+x_10 = 1", " keep = 0"])
++    removed = "@@ -40,3 +41,1 @@\n" + " keep = 0\n-gone_41 = 1\n-gone_42 = 2\n"
++    one_each = _raw_diff("src/x.py", "@@ -10,1 +10,2 @@", ["+x_10 = 1", " keep = 0"]) + removed
++    assert _row(one_each).endswith("lines 10; removed lines 41")
++    assert _row(added).endswith("lines 10-10")
++
++
++# ---------------------------------------------------------------------------
++# A Look row always says why it is in Look.
++# ---------------------------------------------------------------------------
++
++
++def test_plain_code_value_change_row_says_why_it_is_look():
++    diff = _one_hunk("src/crlf.py", [" a = 1", "-b = 2", "+b = 3"])
++    row = _row(diff)
++    assert row.startswith("changes code; no rule describes the change"), row
++    assert "lines 11-11" in row
++    assert "changes code; no rule describes the change" in focused_read.render_text(triage_diff(diff))
++
++
++def test_data_change_row_says_data_changed():
++    diff = _one_hunk("config.yaml", [" name: app", "-retries: 2", "+retries: 3"])
++    row = _row(diff)
++    assert row.startswith("data changed"), row
++    assert "data changed" in focused_read.render_text(triage_diff(diff))
++
++
++# ---------------------------------------------------------------------------
++# Describer wording: no self-reference, and a direct reason without a name.
++# ---------------------------------------------------------------------------
++
++
++def test_a_top_level_local_does_not_add_itself():
++    diff = (
++        "diff --git a/src/checkout.tsx b/src/checkout.tsx\n--- a/src/checkout.tsx\n+++ b/src/checkout.tsx\n"
++        "@@ -3,0 +4 @@\n+const x = 1;\n"
++    )
++    items = triage_diff(diff)
++    reasons = [i["reason"] for i in items] + [s["reason"] for i in items for s in i["signals"]]
++    assert not any("x adds x" in r for r in reasons), reasons
++    assert "x adds x" not in focused_read.render_text(items)
++
++
++def test_unnamed_condition_wrap_reads_as_a_direct_reason():
++    diff = _one_hunk("src/a.ts", ["-  deliver();", "+  if (enabled) {", "+    deliver();", "+  }"])
++    item = triage_diff(diff)[0]
++    assert item["rule"] == "wrapped_in_condition"
++    assert item["reason"] == "Puts existing code behind `enabled`."
++    assert _row(diff).startswith("puts existing code behind `enabled`")
++
++
++def test_a_local_added_inside_a_named_function_is_still_described():
++    diff = _one_hunk("src/a.ts", [" export function POST() {", "+  const id = readId();"])
++    item = triage_diff(diff)[0]
++    assert (item["rule"], item["reason"]) == ("added_locals", "POST adds id, from readId().")
++
++
++# ---------------------------------------------------------------------------
++# Credential labels come from rules.json, so a custom --rules file changes them.
++# ---------------------------------------------------------------------------
++
++
++def _custom_rules(tmp_path, edit, name="rules.json"):
++    """Write a copy of the default rules, changed by edit(), and return the copy's path."""
++    raw = json.loads(RULES_PATH.read_text())
++    edit(raw)
++    path = tmp_path / name
++    path.write_text(json.dumps(raw))
++    return path
++
++
++def _secret_rule(raw):
++    return next(r for r in raw["secrets"]["rules"] if r["name"] == "secret_value")
++
++
++def _relabel_credentials(raw):
++    cfg = _secret_rule(raw)
++    cfg["pile"] = "look"
++    cfg["reason"] = "Custom secret."
++    cfg["outcomes"] = {"test_secret_value": ["skim", "Custom test secret."]}
++
++
++REAL_SECRET_LINE = '+password = "correct horse battery staple"'
++FAKE_SECRET_LINE = '+password = "test-password-123"'
++
++
++def _secret_signals(path, line, rules_path):
++    rules = focused_read.load_rules(rules_path)
++    items = focused_read.triage(_one_hunk(path, [line]), rules)
++    return [(s["pile"], s["reason"], s["rule"]) for i in items for s in i["signals"] if s["rule"] in ("secret_value", "test_secret_value")]
++
++
++def test_custom_rules_set_the_credential_pile_and_reason(tmp_path):
++    rules_path = _custom_rules(tmp_path, _relabel_credentials)
++    assert _secret_signals("src/app.py", REAL_SECRET_LINE, rules_path) == [("look", "Custom secret.", "secret_value")]
++
++
++def test_custom_rules_set_the_test_credential_outcome(tmp_path):
++    rules_path = _custom_rules(tmp_path, _relabel_credentials)
++    assert _secret_signals("src/app.py", FAKE_SECRET_LINE, rules_path) == [("skim", "Custom test secret.", "test_secret_value")]
++
++
++def test_custom_credential_reason_keeps_the_known_prefix_detail(tmp_path):
++    rules_path = _custom_rules(tmp_path, _relabel_credentials)
++    # This is fake: not a real token, made up for this test.
++    line = '+x = "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"'
++    assert _secret_signals("src/app.py", line, rules_path) == [("look", "Custom secret (ghp_ key).", "secret_value")]
++
++
++def test_default_credential_reasons_are_unchanged():
++    assert _secret_signals("src/app.py", REAL_SECRET_LINE, RULES_PATH) == [("stop", "A credential-looking value was added.", "secret_value")]
++    assert _secret_signals("src/app.py", FAKE_SECRET_LINE, RULES_PATH) == [("look", "Test credential values.", "test_secret_value")]
++
++
++def test_an_older_custom_rules_file_without_outcomes_still_classifies_test_values(tmp_path):
++    def old_format(raw):
++        _secret_rule(raw).pop("outcomes", None)
++
++    rules_path = _custom_rules(tmp_path, old_format)
++    assert _secret_signals("src/app.py", FAKE_SECRET_LINE, rules_path) == [("look", "Test credential values.", "test_secret_value")]
++    assert _secret_signals("src/app.py", REAL_SECRET_LINE, rules_path)[0][0] == "stop"
++
++
++def test_rules_option_relabels_credentials_in_the_report(tmp_path):
++    rules_path = _custom_rules(tmp_path, _relabel_credentials)
++    diff_path = tmp_path / "change.diff"
++    diff_path.write_text(_one_hunk("src/app.py", [REAL_SECRET_LINE]))
++    result = subprocess.run(
++        [sys.executable, str(FOCUSED_READ_PATH), "--text", "--rules", str(rules_path), str(diff_path)],
++        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
++    )
++    out = result.stdout.decode()
++    assert "LOOK  src/app.py" in out and "custom secret" in out.lower(), out
++
++
++# ---------------------------------------------------------------------------
++# The test-path pattern is tests.path in the active rules file.
++# ---------------------------------------------------------------------------
++
++CHECKS_PATH = "(^|/)checks/"
++DROPPED_ASSERTION = [" def test_a():", "-    assert x == 1", "+    pass"]
++
++
++def _checks_are_tests(raw):
++    raw["tests"]["rules"][0]["path"] = CHECKS_PATH
++
++
++def _rule_names(diff, rules):
++    return {i["rule"] for i in focused_read.triage(diff, rules)}
++
++
++def test_custom_test_path_decides_which_files_are_tests(tmp_path):
++    custom = focused_read.load_rules(_custom_rules(tmp_path, _checks_are_tests))
++    default = focused_read.load_rules(RULES_PATH)
++    in_checks = _one_hunk("checks/a.py", DROPPED_ASSERTION)
++    in_tests = _one_hunk("tests/a.py", DROPPED_ASSERTION)
++    assert "removed_assertion" in _rule_names(in_checks, custom)
++    assert "removed_assertion" not in _rule_names(in_tests, custom)
++    assert "removed_assertion" not in _rule_names(in_checks, default)
++    assert "removed_assertion" in _rule_names(in_tests, default)
++
++
++def test_rules_option_applies_a_custom_test_path(tmp_path):
++    rules_path = _custom_rules(tmp_path, _checks_are_tests)
++    diff_path = tmp_path / "change.diff"
++    diff_path.write_text(_one_hunk("checks/a.py", DROPPED_ASSERTION))
++    out = subprocess.run(
++        [sys.executable, str(FOCUSED_READ_PATH), "--text", "--rules", str(rules_path), str(diff_path)],
++        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
++    ).stdout.decode()
++    assert "STOP  checks/a.py" in out and "assertions removed or changed" in out, out
++
++
++def test_triage_uses_the_rules_it_is_given_even_after_other_rules_load(tmp_path):
++    custom = focused_read.load_rules(_custom_rules(tmp_path, _checks_are_tests))
++    diff = _one_hunk("checks/a.py", DROPPED_ASSERTION) + _one_hunk("src/app.py", ["+x = 1"])
++    items = focused_read.triage(diff, custom)
++    before = (focused_read.render_text(items), [r["role"] for r in focused_read.build_rows(items)])
++    focused_read.load_rules(RULES_PATH)  # another configuration loads between triage and rendering
++    after = (focused_read.render_text(items), [r["role"] for r in focused_read.build_rows(items)])
++    assert after == before
++    assert "tests" in before[1]
++    # Triage with the default rules afterwards does not see the custom pattern.
++    assert "removed_assertion" not in _rule_names(_one_hunk("checks/a.py", DROPPED_ASSERTION), focused_read.load_rules(RULES_PATH))
++
++
++# ---------------------------------------------------------------------------
++# Only documentation text files count as documentation.
++# ---------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("path", ["CMakeLists.txt", "robots.txt", "requirements.txt", "src/notes.txt"])
++def test_generic_text_files_are_not_documentation(path):
++    fired = all_rules_fired(triage_diff(_one_hunk(path, [" a", "-old line", "+new line"])))
++    assert "docs" not in fired
++
++
++@pytest.mark.parametrize("path", ["docs/guide.txt", "README.txt", "CHANGELOG.txt", "pkg/readme.txt", "notes.md", "guide.rst"])
++def test_documentation_files_are_documentation(path):
++    fired = all_rules_fired(triage_diff(_one_hunk(path, [" a", "-old line", "+new line"])))
++    assert "docs" in fired
++
++
++# ---------------------------------------------------------------------------
++# One direct case for each of these rules: the rule that wins and its pile.
++# ---------------------------------------------------------------------------
++
++
++def _rule_and_pile(diff):
++    (item,) = triage_diff(diff)
++    return item["rule"], item["pile"]
++
++
++def test_secrets_file_is_a_stop():
++    diff = _one_hunk(".env.production", [" LOG_LEVEL=info", "-DEBUG=1", "+DEBUG=0"])
++    assert _rule_and_pile(diff) == ("secrets_file", "stop")
++
++
++def test_payments_module_is_a_stop_even_for_a_comment_edit():
++    diff = _one_hunk("src/billing_utils.py", ["-# old note", "+# new note"])
++    assert _rule_and_pile(diff) == ("payments_module", "stop")
++
++
++def test_deploy_config_is_a_stop():
++    diff = _one_hunk(".github/workflows/x.yml", ["-    runs-on: ubuntu-22.04", "+    runs-on: ubuntu-latest"])
++    assert _rule_and_pile(diff) == ("deploy_config", "stop")
++
++
++def test_removed_test_function_is_a_stop():
++    diff = _one_hunk("tests/test_cart.py", ["-def test_empty_cart():", "-    cart = Cart()", "-    cart.clear()", " "])
++    assert _rule_and_pile(diff) == ("removed_test_function", "stop")
++
++
++def test_binary_file_that_is_not_a_lockfile_is_a_look():
++    diff = (
++        "diff --git a/assets/logo.png b/assets/logo.png\n"
++        "index 1111111..2222222 100644\n"
++        "Binary files a/assets/logo.png and b/assets/logo.png differ\n"
++    )
++    assert _rule_and_pile(diff) == ("binary_file", "look")
++
++
++def test_return_changed_is_a_look():
++    diff = _one_hunk("src/price.py", [" def price(total):", "-    return total", "+    return total - discount"])
++    assert _rule_and_pile(diff) == ("return_changed", "look")
++
++
++def test_added_locals_is_a_look():
++    diff = _one_hunk("src/a.ts", [" function run() {", "+  const id = readId();"])
++    assert _rule_and_pile(diff) == ("added_locals", "look")
++
++
++# --- wrong piles and labels ------------------------------------------------------------
++
++
++def _rules_with_tests_outcomes_removed(*keys):
++    rules = focused_read.load_rules(RULES_PATH)
++    tests = dict(focused_read.rule(rules, "tests"))
++    tests["outcomes"] = {k: v for k, v in tests["outcomes"].items() if k not in keys}
++    rules["by_name"] = dict(rules["by_name"], tests=tests)
++    return rules
++
++
++def _rules_names(diff_text):
++    return [rule for _, rule in _signals(diff_text)]
++
++
++def test_swapped_lines_are_not_formatting_only():
++    # Git shows a swap of two lines as: removed a, unchanged b, added a.
++    swap = _one_hunk("src/views.py", ["-    check_permissions(req)", "     do_work(req)", "+    check_permissions(req)"])
++    assert "formatting_only" not in _rules_names(swap)
++    assert triage_diff(swap)[0]["pile"] != "skim"
++
++    swap_reindented = _one_hunk(
++        "src/views.py", ["-    check_permissions(req)", "     do_work(req)", "+        check_permissions(req)"]
++    )
++    assert "formatting_only" not in _rules_names(swap_reindented)
++    assert triage_diff(swap_reindented)[0]["pile"] != "skim"
++
++    reindent = _one_hunk("src/views.py", ["-  a()", "-  b()", "+    a()", "+    b()"])
++    assert "formatting_only" in _rules_names(reindent)
++    assert triage_diff(reindent)[0]["pile"] == "skim"
++
++
++def test_hyphenated_names_are_not_tests():
++    rules = focused_read.load_rules(RULES_PATH)
++    for path in ("src/spec-parser.ts", "src/test-mode.ts", "src/parser.ts"):
++        assert not focused_read._is_test_path(path, rules), path
++        diff = _one_hunk(path, ["+  if (len > maxBodySize) throw new Error();"])
++        assert ("stop", "request_limits") in _signals(diff), path
++    for path in ("tests/test_x.py", "src/x.test.ts", "spec/x_spec.rb", "pkg/a_test.go", "src/x-test.js", "src/tests.rs"):
++        assert focused_read._is_test_path(path, rules), path
++    assert rules["test_path_re"].pattern == focused_read.rule(rules, "tests")["path"]
++
++
++@pytest.mark.parametrize(
++    "path,line,broad",
++    [
++        ("src/a.py", "except Exception as e:", True),
++        ("src/a.py", "except BaseException:", True),
++        ("src/a.py", "except:", True),
++        ("src/a.py", "except Exception:", True),
++        ("src/a.py", "except ValueError as e:", False),
++        ("src/A.java", "} catch (Exception e) {", True),
++        ("src/A.java", "} catch (Exception) {", True),
++        ("src/A.java", "} catch (Throwable t) {", True),
++        ("src/A.java", "} catch (IOException e) {", False),
++        ("src/A.java", "} catch (e) {", False),
++        ("src/a.js", "} catch (e) {", True),
++        ("src/a.ts", "} catch (err) {", True),
++        ("src/a.js", "} catch (Err) {", True),
++        ("src/a.tsx", "} catch {", True),
++        ("src/A.cs", "} catch (IOException) {", False),
++        ("src/A.cs", "} catch (ex) {", False),
++        ("src/A.cs", "} catch (Exception ex) {", True),
++    ],
++)
++def test_broad_except_forms(path, line, broad):
++    diff = _one_hunk(path, [f"+{line}", "+    handle()"])
++    assert ("look" in [p for p, r in _signals(diff) if r == "broad_except"]) == broad
++
++
++def test_broad_except_reports_matched_text_and_line():
++    diff = _one_hunk("src/a.py", [" x = 1", "+try_it()", "+except Exception as e:", "+    pass"])
++    item = triage_diff(diff)[0]
++    sig = next(s for s in item["signals"] if s["rule"] == "broad_except")
++    assert sig["matched"] == [{"name": "except Exception as e:", "line": 12, "where": "added"}]
++
++
++def test_deletion_words_in_prose_are_not_stops():
++    def fired(path, line):
++        rules = _rules_names(_one_hunk(path, [f"+{line}"]))
++        return {r for r in rules if r in ("delete_data", "drop_column")}
++
++    assert not fired("src/a.py", 'msg = "please delete from your cart"')
++    assert not fired("docs/upgrade.md", "You can delete from the list any time.")
++    assert not fired("docs/upgrade.md", "Run ALTER TABLE users DROP COLUMN email to clean up.")
++    assert not fired("docs/upgrade.md", 'db.run("DELETE FROM users")')
++
++    assert "delete_data" in fired("src/a.py", 'db.run("DELETE  FROM sessions")')
++    assert "delete_data" in fired("src/a.py", "db.execute('DELETE FROM users')")
++    assert "delete_data" in fired("src/a.py", 'q = f"DELETE FROM {table}"')
++    assert "delete_data" in fired("src/a.js", "db.run(`TRUNCATE TABLE sessions`)")
++    assert "delete_data" in fired("db/cleanup.sql", "DELETE FROM users;")
++    assert "delete_data" in fired("db/cleanup.sql", "WITH old AS (SELECT id FROM u) DELETE FROM users;")
++    assert "delete_data" in fired("docs/examples/cleanup.sql", "WITH old AS (SELECT id FROM u) DELETE FROM users;")
++    assert "delete_data" in fired("src/a.py", "Session.objects.all().delete()")
++    assert "delete_data" in fired("src/a.rb", "User.destroy_all()")
++
++    assert "drop_column" in fired("db/drop.sql", "ALTER TABLE orders DROP COLUMN legacy_sku;")
++    assert "drop_column" in fired("docs/examples/drop.sql", "ALTER TABLE orders DROP COLUMN legacy_sku;")
++    assert "drop_column" in fired("db/m.rb", "remove_column :orders, :legacy_sku")
++    assert "drop_column" in fired("db/m.py", "migrations.RemoveField(model_name='order', name='legacy_sku')")
++
++    def reason(path, body):
++        item = triage_diff(_one_hunk(path, body))[0]
++        return next(s["reason"] for s in item["signals"] if s["rule"] == "drop_column")
++
++    assert reason("src/m.py", ["+run('ALTER TABLE orders DROP COLUMN legacy_sku')"]) == "Drops column legacy_sku."
++    mixed = ['+note = "you may drop column email later"', "+run('ALTER TABLE orders DROP COLUMN legacy_sku')"]
++    assert reason("src/m.py", mixed) == "Drops column legacy_sku."
++    prose_then_call = ['+x = "say drop column email"', "+op.remove_column :orders, :legacy_sku"]
++    assert reason("src/m.rb", prose_then_call) == "Drops column legacy_sku."
++
++    # The deletion reason still says what matched and on which line.
++    item = triage_diff(_one_hunk("src/a.py", [" x = 1", '+db.run("DELETE  FROM sessions")']))[0]
++    sig = next(s for s in item["signals"] if s["rule"] == "delete_data")
++    assert sig["matched"] == [{"name": "DELETE FROM", "line": 11, "where": "added"}]
++
++
++def test_new_file_in_tests_is_labelled_by_content():
++    def new_file(path, added):
++        return (
++            f"diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..1111111\n"
++            f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(added)} @@\n" + "".join(f"+{l}\n" for l in added)
++        )
++
++    fixture = new_file("tests/fixtures/user.json", ['{"name": "Ada"}'])
++    item = triage_diff(fixture)[0]
++    assert (item["pile"], item["rule"]) == ("look", "new_test_file")
++    assert "new file in tests" in focused_read.render_text(triage_diff(fixture), "add fixture")
++
++    asserts = new_file("tests/test_math.py", ["assert add(1, 2) == 3"])
++    item = triage_diff(asserts)[0]
++    assert (item["pile"], item["rule"]) == ("look", "new_assertion")
++    assert "function" not in item["reason"]
++    assert "new assertions" in focused_read.render_text(triage_diff(asserts), "add check")
++
++    func = new_file("tests/test_math.py", ["def test_add():", "    assert add(1, 2) == 3"])
++    assert triage_diff(func)[0]["rule"] == "new_test_function"
++
++    # An older rules file without the two new outcomes still gets the right labels.
++    old_rules = _rules_with_tests_outcomes_removed("new_assertion", "new_test_file")
++    assert focused_read.triage(fixture, old_rules)[0]["rule"] == "new_test_file"
++    assert focused_read.triage(asserts, old_rules)[0]["rule"] == "new_assertion"
++    assert focused_read.triage(func, old_rules)[0]["rule"] == "new_test_function"
++
++    # An outcome set in the rules file wins over the default.
++    custom = _rules_with_tests_outcomes_removed("new_test_file")
++    custom["by_name"]["tests"]["outcomes"]["new_test_file"] = ["skim", "Fixture added."]
++    item = focused_read.triage(fixture, custom)[0]
++    assert (item["pile"], item["reason"]) == ("skim", "Fixture added.")
++
++
++def test_embedded_sql_must_start_the_string_literal():
++    def fired(path, line):
++        rules = _rules_names(_one_hunk(path, [f"+{line}"]))
++        return {r for r in rules if r in ("delete_data", "drop_column")}
++
++    # A semicolon or quote in the middle of a sentence does not start SQL.
++    assert not fired("src/a.py", 'msg = "To clean up; delete from your cart"')
++    assert not fired("src/a.py", "msg = 'He said \"stop\" and delete from the cart'")
++    assert not fired("src/a.py", 'note = "later; drop column email"')
++    assert "delete_data" in fired("src/a.py", 'db.run("DELETE FROM carts")')
++
++    # A sentence that mentions a deletion call is not a call.
++    assert not fired("src/a.rb", 'msg = "call .destroy_all() to clean up"')
++    assert not fired("src/a.py", "msg = 'Session.objects.all().delete() is slow'")
++    assert "delete_data" in fired("src/a.rb", 'puts "done"; User.destroy_all()')
++
++    # The reason names the column from the real statement, not from the note.
++    body = ['+note = "later; drop column email"', "+run('ALTER TABLE orders DROP COLUMN legacy_sku')"]
++    item = triage_diff(_one_hunk("src/m.py", body))[0]
++    assert next(s["reason"] for s in item["signals"] if s["rule"] == "drop_column") == "Drops column legacy_sku."
++
++    # In a .sql file, SQL still matches anywhere on a line.
++    assert "delete_data" in fired("db/c.sql", "UPDATE t SET a = 1; DELETE FROM users;")
++    assert "drop_column" in fired("db/c.sql", "BEGIN; ALTER TABLE orders DROP COLUMN legacy_sku;")
++
++
++def test_new_test_function_ignores_block_comments_and_keeps_rust_attributes():
++    def new_file(path, added):
++        return (
++            f"diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..1111111\n"
++            f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(added)} @@\n" + "".join(f"+{l}\n" for l in added)
++        )
++
++    helper = new_file("tests/helpers.ts", ["/*", "test('old', () => {});", "*/", "export const x = 1;"])
++    assert triage_diff(helper)[0]["rule"] == "new_test_file"
++    one_line = new_file("tests/helpers.ts", ["/* test('old', () => {}); */", "export const x = 1;"])
++    assert triage_diff(one_line)[0]["rule"] == "new_test_file"
++    real = new_file("tests/helpers.ts", ["/* note */", "test('new', () => {});"])
++    assert triage_diff(real)[0]["rule"] == "new_test_function"
++
++    rust = new_file("crates/x/tests/plain.rs", ["#[tokio::test]", "async fn runs() {}"])
++    assert triage_diff(rust)[0]["rule"] == "new_test_function"
++    rust_commented = new_file("crates/x/tests/plain.rs", ["/*", "#[test]", "*/", "fn helper() {}"])
++    assert triage_diff(rust_commented)[0]["rule"] == "new_test_file"
++
++
++def test_sql_literal_boundaries_span_lines():
++    def signals(path, added):
++        items = triage_diff(_one_hunk(path, [f"+{l}" for l in added]))
++        return {s["rule"]: s["reason"] for i in items for s in i["signals"] if s["rule"] in ("delete_data", "drop_column")}
++
++    # One statement can run over several lines of a string.
++    split = signals("src/a.js", ["db.query(`", "  DELETE", "  FROM users", "`)"])
++    assert split.get("delete_data") == "Data deletion statement: matched `DELETE FROM` on line 11."
++
++    # The second line of a string with a sentence in it does not start SQL.
++    assert not signals("src/a.js", ["const msg = `Thanks for shopping.", "delete from your cart any time`;"])
++
++    # ALTER TABLE must be followed by a table name, then DROP COLUMN.
++    assert not signals("src/m.py", ['msg = "ALTER TABLE examples are fictional; DROP COLUMN email is a command name"'])
++
++    # A call quoted in a string is an example. The column comes from the real statement.
++    body = ['note = ".remove_column(:orders, :email)"', "run('ALTER TABLE orders DROP COLUMN legacy_sku')"]
++    assert signals("src/m.rb", body).get("drop_column") == "Drops column legacy_sku."
++    assert signals("src/m.py", ["run('ALTER TABLE IF EXISTS public.orders DROP COLUMN sku')"]).get("drop_column") == "Drops column sku."
++
++    # Unchanged lines show where strings open and close. The match must touch an added line.
++    def side(path, body):
++        items = triage_diff(_one_hunk(path, body))
++        return {s["rule"]: s["reason"] for i in items for s in i["signals"] if s["rule"] in ("delete_data", "drop_column")}
++
++    assert not side("src/a.js", [" const msg = `Thanks for shopping.", "+delete from your cart any time", " `;"])
++    added_keyword = side("src/a.js", [" db.query(`", "+  DELETE", "   FROM users", " `)"])
++    assert added_keyword.get("delete_data") == "Data deletion statement: matched `DELETE FROM` on line 11."
++    assert not side("src/a.js", [' db.run("DELETE FROM users")', "+x = 1"])
++    assert not side("src/a.py", [" run('ALTER TABLE t DROP COLUMN a')", "+x = 1"])
++
++    # A quoted table name can contain spaces.
++    quoted = side("src/a.js", ["+db.query('ALTER TABLE \"order history\" DROP COLUMN sku')"])
++    assert quoted.get("drop_column") == "Drops column sku."
++    escaped = side("src/a.js", ['+db.query("ALTER TABLE \\"order history\\" DROP COLUMN sku")'])
++    assert escaped.get("drop_column") == "Drops column sku."
++    for line in ['+run(f"ALTER TABLE {table} DROP COLUMN sku")', '+cur.execute("ALTER TABLE %s DROP COLUMN sku" % t)']:
++        assert side("src/a.py", [line]).get("drop_column") == "Drops column sku."
+diff --git a/evals/test_focused_read_workflow.py b/evals/test_focused_read_workflow.py
+new file mode 100644
+index 0000000..13aee6a
+--- /dev/null
++++ b/evals/test_focused_read_workflow.py
+@@ -0,0 +1,206 @@
++"""Tests for .github/workflows/focused-read.yml, run through the workflow's own shell.
++
++The repo has no YAML parser, so the test reads the workflow as text, pulls out
++the `run:` script of each step by name, and runs it under bash with a stub
++`python` and a stub `gh` first on PATH.
++"""
++import os
++import subprocess
++from pathlib import Path
++
++REPO_ROOT = Path(__file__).resolve().parent.parent
++WORKFLOW = REPO_ROOT / ".github" / "workflows" / "focused-read.yml"
++
++SORT_STEP = "Run the base branch's focused_read.py on the diff"
++SUMMARY_STEP = "Write the sort to the job summary"
++COMMENT_STEP = "Create or update the comment (branches in this repository only)"
++
++CAP = 60000
++WARNING = "::warning title=focused-read::"
++
++
++def _indent(line):
++    return len(line) - len(line.lstrip(" "))
++
++
++def step_script(name):
++    """The `run:` script of the step called `name`, as bash would receive it."""
++    lines = WORKFLOW.read_text().splitlines()
++    start = next(i for i, l in enumerate(lines) if l.strip() == f"- name: {name}")
++    step_indent = _indent(lines[start])
++    end = len(lines)
++    for i in range(start + 1, len(lines)):
++        if lines[i].strip() and _indent(lines[i]) <= step_indent:
++            end = i
++            break
++    step = lines[start + 1 : end]
++    for i, line in enumerate(step):
++        if line.strip().startswith("run:"):
++            key_indent = _indent(line)
++            rest = line.strip()[len("run:") :].strip()
++            if rest != "|":
++                script = rest
++                break
++            block = []
++            for body in step[i + 1 :]:
++                if body.strip() and _indent(body) <= key_indent:
++                    break
++                block.append(body)
++            first = next(b for b in block if b.strip())
++            cut = _indent(first)
++            script = "\n".join(b[cut:] for b in block).rstrip("\n") + "\n"
++            break
++    else:
++        raise AssertionError(f"no run: in step {name!r}")
++    script = script.replace("${{ steps.diff.outputs.ok }}", "true")
++    assert "${{" not in script
++    return script
++
++
++def sort_job_header():
++    """The lines of the `sort:` job before its `steps:`."""
++    lines = WORKFLOW.read_text().splitlines()
++    start = next(i for i, l in enumerate(lines) if l == "  sort:")
++    end = next(i for i in range(start, len(lines)) if lines[i] == "    steps:")
++    return lines[start:end]
++
++
++STUB_PYTHON = '#!/bin/bash\ncat "$SORT_FIXTURE"\n'
++STUB_GH = """#!/bin/bash
++echo "$*" >> "$RUNNER_TEMP/gh.log"
++case "$*" in
++  *--paginate*)
++    [ "$GH_FAIL" = list ] && exit 1
++    printf '%s' "$GH_IDS"
++    exit 0 ;;
++  *"-X PATCH"*|*"-X POST"*)
++    [ "$GH_FAIL" = write ] && exit 1
++    exit 0 ;;
++esac
++exit 0
++"""
++
++
++def run_steps(tmp_path, fixture, gh_ids="", gh_fail=""):
++    """Run the sort, summary and comment steps. Returns (summary, comment, gh_log, stdout, exit codes)."""
++    work = tmp_path / "work"
++    stubs = tmp_path / "stubs"
++    runner = tmp_path / "runner"
++    for d in (work, stubs, runner):
++        d.mkdir(parents=True)
++    for name, body in (("python", STUB_PYTHON), ("gh", STUB_GH)):
++        (stubs / name).write_text(body)
++        (stubs / name).chmod(0o755)
++    (tmp_path / "fixture.txt").write_bytes(fixture)
++    summary = tmp_path / "summary.md"
++    summary.write_bytes(b"")
++    env = {
++        **os.environ,
++        "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
++        "RUNNER_TEMP": str(runner),
++        "GITHUB_STEP_SUMMARY": str(summary),
++        "GITHUB_OUTPUT": str(tmp_path / "output.txt"),
++        "REPO": "o/r",
++        "PR": "7",
++        "PR_TITLE": "t",
++        "SORT_FIXTURE": str(tmp_path / "fixture.txt"),
++        "GH_IDS": gh_ids,
++        "GH_FAIL": gh_fail,
++    }
++    stdout = b""
++    codes = []
++    for step in (SORT_STEP, SUMMARY_STEP, COMMENT_STEP):
++        done = subprocess.run(
++            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step_script(step)],
++            cwd=work,
++            env=env,
++            capture_output=True,
++        )
++        stdout += done.stdout
++        codes.append(done.returncode)
++    log = runner / "gh.log"
++    gh_log = log.read_text().splitlines() if log.exists() else []
++    return summary.read_bytes(), (runner / "comment.md").read_bytes(), gh_log, stdout.decode(), codes
++
++
++def fenced(report):
++    """(payload between the fences, lines after the closing fence). The payload keeps its exact bytes."""
++    marker = b"\n```\n"
++    start = report.index(marker) + len(marker)
++    close = report.index(b"\n```\n", start - 1)
++    # The closing fence is a line of its own: the payload ends where "\n```\n" begins.
++    # When the payload ends in a newline, that newline is the one before the fence.
++    payload = report[start : close + 1]
++    return payload, report[close + len(marker) :].decode().splitlines()
++
++
++def test_workflow_bounds_output_and_reports_comment_failures(tmp_path):
++    # A. The job stops after five minutes.
++    assert "    timeout-minutes: 5" in sort_job_header()
++
++    # B. Exactly 60,000 bytes: kept in full, no notice, with and without a final newline.
++    line = b"x" * 99 + b"\n"
++    exact = line * 600
++    assert len(exact) == CAP
++    no_newline = exact[:-1] + b"x"  # still exactly 60,000 bytes
++    for n, fixture in enumerate((exact, no_newline)):
++        summary, comment, _, _, codes = run_steps(tmp_path / f"b{n}", fixture)
++        assert codes == [0, 0, 0]
++        for report in (summary, comment):
++            assert b"60,000 bytes" not in report
++            payload, after = fenced(report)
++            if fixture.endswith(b"\n"):
++                assert payload == fixture
++            else:
++                # No final newline: the newline before the closing fence is Markdown framing.
++                assert payload == fixture + b"\n"
++                assert len(fixture) == CAP and len(payload) == CAP + 1
++            assert after[-1].startswith("_Advice only")
++
++    # C. Over the cap, with multibyte text and varied line lengths: whole lines only, counted in bytes.
++    lines = [("é" * (1 + k % 37) + f" line {k}").encode() for k in range(4000)]
++    big = b"\n".join(lines) + b"\n"
++    assert len(big) > CAP and len(big.decode()) < CAP * 2
++    summary, comment, _, _, codes = run_steps(tmp_path / "c", big)
++    assert codes == [0, 0, 0]
++    for report in (summary, comment):
++        payload, after = fenced(report)
++        assert len(payload) <= CAP
++        kept = payload.split(b"\n")[:-1]
++        assert payload.endswith(b"\n") and len(kept) >= 1
++        assert kept == lines[: len(kept)]
++        # One more line would not have fit.
++        assert len(payload) + len(lines[len(kept)]) + 1 > CAP
++        assert any("60,000 bytes" in a for a in after)
++
++    # D. Small, no final newline: the closing fence still starts its own line.
++    summary, comment, _, _, _ = run_steps(tmp_path / "d", b"first\nlast")
++    for report in (summary, comment):
++        assert b"\nlast\n```\n" in report
++        assert b"60,000 bytes" not in report
++
++    # E. Successful writes: one PATCH or one POST, and no warning.
++    _, _, log, out, codes = run_steps(tmp_path / "e1", b"x\n", gh_ids="123\n")
++    writes = [l for l in log if "-X " in l]
++    assert codes == [0, 0, 0] and len(writes) == 1
++    assert writes[0].startswith("api -X PATCH repos/o/r/issues/comments/123 ")
++    assert WARNING not in out
++    _, _, log, out, codes = run_steps(tmp_path / "e2", b"x\n")
++    writes = [l for l in log if "-X " in l]
++    assert codes == [0, 0, 0] and len(writes) == 1
++    assert writes[0].startswith("api -X POST repos/o/r/issues/7/comments ")
++    assert WARNING not in out
++
++    # F. A failed write warns once, points to the job summary, and leaves the step green.
++    for n, ids in enumerate(("123\n", "")):
++        _, _, log, out, codes = run_steps(tmp_path / f"f{n}", b"x\n", gh_ids=ids, gh_fail="write")
++        assert codes == [0, 0, 0]
++        assert len([l for l in log if "-X " in l]) == 1
++        warnings = [l for l in out.splitlines() if l.startswith(WARNING)]
++        assert len(warnings) == 1 and "job summary" in warnings[0]
++    # A failed lookup keeps its warning and writes nothing.
++    _, _, log, out, codes = run_steps(tmp_path / "f2", b"x\n", gh_fail="list")
++    assert codes == [0, 0, 0]
++    assert not [l for l in log if "-X " in l]
++    warnings = [l for l in out.splitlines() if l.startswith(WARNING)]
++    assert len(warnings) == 1 and "Couldn't list" in warnings[0]
+diff --git a/evals/test_size_check.py b/evals/test_size_check.py
+new file mode 100644
+index 0000000..aefc3dc
+--- /dev/null
++++ b/evals/test_size_check.py
+@@ -0,0 +1,71 @@
++"""Run the size check's linked-issue step from the workflow file on sample bodies."""
++import os
++import re
++import subprocess
++import textwrap
++from pathlib import Path
++
++import pytest
++
++WORKFLOW = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "size-check.yml"
++STEP_NAME = "Look for a linked issue in the body"
++
++
++def step_script():
++    """Return the run block of the linked-issue step, read as plain text."""
++    lines = WORKFLOW.read_text().splitlines()
++    start = next(i for i, ln in enumerate(lines) if ln.strip() == "- name: " + STEP_NAME)
++    run = next(i for i in range(start, len(lines)) if lines[i].strip() == "run: |")
++    block = []
++    for ln in lines[run + 1:]:
++        if ln.strip() and not ln.startswith(" " * 10):
++            break
++        block.append(ln)
++    return textwrap.dedent("\n".join(block))
++
++
++def linked(body, tmp_path):
++    out = tmp_path / "github_output"
++    out.write_text("")
++    env = dict(os.environ, PR_BODY=body, GITHUB_OUTPUT=str(out))
++    subprocess.run(["bash", "-e", "-c", step_script()], env=env, check=True)
++    match = re.search(r"^linked=(true|false)$", out.read_text(), re.M)
++    assert match, "step wrote no linked= line"
++    return match.group(1) == "true"
++
++
++@pytest.mark.parametrize("body", [
++    "See #12",
++    "Fixes #12",
++    "closes owner/repo#3",
++    "RESOLVES #4",
++    "refs #7",
++    "Ref: #7",
++    "cLoSeD #9",
++    "Linked issue: See #12",
++    "Fixes #12\r\n",
++    "https://github.com/o/r/issues/5",
++    "Closes https://github.com/o/r/issues/5.",
++    "(see https://github.com/o/r/issues/5), thanks",
++    "https://github.com/o/r/issues/5#issuecomment-1",
++    "<!-- Fixes #1 -->\nSee #12",
++])
++def test_reference_is_linked(body, tmp_path):
++    assert linked(body, tmp_path) is True
++
++
++@pytest.mark.parametrize("body", [
++    "step #2",
++    "prefix #2",
++    "<!-- Fixes #12 -->",
++    "",
++    "https://notgithub.com/o/r/issues/5",
++    "https://github.com/o/r/pull/5",
++    "https://github.com/o/r/issues/abc",
++    "https://example.com/github.com/o/r/issues/5",
++    "https://github.com/o/r/issues/5/foo",
++    "https://github.com/o/r/issues/5.html",
++    "https://github.com/o/r/issues/5%20extra",
++])
++def test_non_reference_is_not_linked(body, tmp_path):
++    assert linked(body, tmp_path) is False
+diff --git a/skills/focused-read/README.md b/skills/focused-read/README.md
+index 729b3ba..5879a9b 100644
+--- a/skills/focused-read/README.md
++++ b/skills/focused-read/README.md
+@@ -2,24 +2,21 @@
+ 
+ Part of [riverbed](../../README.md). Skill area: Comprehension, meaning what changed, where, and where to read first.
+ 
+-Moving through a large change shouldn't burn you out. If you know what
+-changed and where, you can decide what to do next. Experience trains your
+-eye for that, especially on code you built yourself. focused-read is for
+-the other case: going in cold, on an agent's change or someone else's, in
+-code you don't know yet.
++focused-read is for reading an agent's change, or someone else's, in code
++you don't know yet.
+ 
+ ## What it does
+ 
+-focused-read reads a diff and turns it into a read-in-order report: what to
+-stop and read carefully, what to skim, and roughly how big the change is.
+-It never approves anything or judges code quality. It only points at where
+-to look.
++focused-read reads a diff and prints a report in the order to read it: what
++to stop and read carefully, what to look at, what to skim, and roughly how
++big the change is. It never approves anything or judges code quality. It
++only points at where to look.
+ 
+ A Stop means "slow down and read this part yourself." It is never a
+ verdict on the code.
+ 
+ A real run looks like this (the `What this change does:` block is the
+-agent's contribution; everything from `4 files, 4 hunks.` down is the
++agent's contribution; everything from `4 files, 5 hunks.` down is the
+ script's unedited output):
+ 
+ ```
+@@ -34,20 +31,35 @@ Outside the stated task:
+ - Drops the test's check that a sent reminder has a user
+   - tests/test_client.py
+ 
+-4 files, 4 hunks.
++4 files, 5 hunks.
+ 
+ READ IN THIS ORDER
+-  1. STOP  tests/test_client.py   assertions removed or changed — lines 22-23
+-  2. LOOK  src/notify/client.py   new function send_batch() added — lines 10-17
++  1. STOP  tests/test_client.py   assertions removed or changed — removed lines 6-6
++  2. LOOK  src/notify/client.py   new function send_batch() added — lines 11-18
+ 
+-SKIM: 2 hunks
+-  imports  1
++SKIM: 3 hunks
++  imports  2
+   docs     1
+ ```
+ 
++Line ranges cover the lines that changed. `lines 11-18` counts in the new
++file; `removed lines 6-6` is a change that only removes lines, counted in
++the old file.
++
+ ## What makes a Stop
+ 
+-Stops come from what the changed code does, not from file names alone:
++Most Stops come from what the changed code does. Four kinds of path also
++Stop on their own, whatever the change in them is:
++
++- environment files such as `.env` and `.env.production`.
++- deployment and CI config: GitHub Actions workflows, a Dockerfile,
++  `docker-compose.yml`, `.circleci/config.yml` and a Jenkinsfile.
++- migrations: code and SQL files under `migration/`, `migrations/` or
++  `db/migrate/`.
++- payment or checkout modules: code files whose names start with
++  `payment`, `billing`, `checkout` or `invoice`.
++
++The rest come from the changed lines:
+ 
+ - authentication logic or an authentication module: changed code that
+   names passwords, access tokens, cookies, auth headers or API keys, in a
+@@ -58,8 +70,10 @@ Stops come from what the changed code does, not from file names alone:
+   they cannot tell a user signing in from code calling an API with a key;
+   each reason says what it matched and on which line, for example
+   "matched `accessToken` on line 42".
+-- a committed credential, a dropped column or a migration, CI and
+-  deployment config.
++- a committed credential, or a dropped column.
++- an added data-deletion statement: `DELETE FROM`, `TRUNCATE TABLE`, `.destroy_all(`
++  or `.objects.all().delete(`. The rule does not read a WHERE clause, so it
++  cannot tell a bulk delete from a single row.
+ - a test that loses or changes an assertion, or a deleted test file.
+ - code that decides a security boundary: a request size or rate limit, a
+   sandbox or access rule, or how processes and hosts talk to each other.
+diff --git a/skills/focused-read/SKILL.md b/skills/focused-read/SKILL.md
+index 4ef4352..e78c09b 100644
+--- a/skills/focused-read/SKILL.md
++++ b/skills/focused-read/SKILL.md
+@@ -14,20 +14,38 @@ matters.
+ 
+ ## Steps
+ 
+-1. Get the diff (`git diff`, `git diff --staged`, or whatever diff you were
+-   asked to review), and know the task you were given (the issue, the
+-   prompt, the ticket) in one line.
+-2. Run the diff through focused_read.py, the script in the same folder as
+-   this SKILL.md. Run it from the repository you are reviewing, and call
+-   the script by its absolute path:
++1. Pick the scope and know the task you were given (the issue, the
++   prompt, the ticket) in one line. Run these from the root of the
++   repository you are reviewing. Use one of these two commands, unless you
++   were given another diff to review, and keep the flags:
++   - Working tree against `HEAD`, including staged changes and new files
++     that are not ignored. `git add -N .` records intent-to-add index
++     entries for the new files so the diff shows them:
++     ```
++     git add -N . && git diff --no-color --src-prefix=a/ --dst-prefix=b/ HEAD
++     ```
++   - Commits on a branch, against the base ref you were given (for
++     example `origin/main`). Use the same base ref in step 2:
++     ```
++     git diff --no-color --src-prefix=a/ --dst-prefix=b/ <base>...HEAD
++     ```
++2. Pipe the command you chose in step 1 into focused_read.py, the script
++   in the same folder as this SKILL.md. Call the script by its absolute
++   path. For the working tree:
+    ```
+-   git diff | python3 /absolute/path/to/focused_read.py --text --task "<the task you were given, one line>"
++   git add -N . && git diff --no-color --src-prefix=a/ --dst-prefix=b/ HEAD | python3 /absolute/path/to/focused_read.py --text --task "<the task you were given, one line>"
+    ```
++   For a branch, pipe `git diff --no-color --src-prefix=a/ --dst-prefix=b/ <base>...HEAD`
++   into the same script command instead.
+    Do not change into the skill's folder first. `git diff` would then read
+    that folder instead of the change you were asked to review.
+    Add `--html out.html` if a shareable report is useful.
+    If you don't have a one-line task description, omit `--task`. The
+    script then says so instead of guessing one.
++   If the script exits with a nonzero status, show its stderr to the
++   user, then check the repository, the diff command and the review
++   scope. Do not report that there is nothing to review after a failed
++   run, and do not write the report.
+ 3. Write a `What this change does:` block and place it directly under the
+    `Task:` line the script printed, above the `N files, M hunks.` line.
+    This is the only part of the report you produce; everything else is the
+@@ -64,8 +82,8 @@ matters.
+      and refactor mechanics stay out unless they are the change itself.
+    - State only what you can see in the diff. Don't speculate about intent
+      or quality, and don't say anything is safe, correct, or good.
+-4. Show the human reviewer the rest of the script's output — everything
+-   from the `N files, M hunks.` line down — exactly as it printed, inside a
++4. Show the human reviewer the rest of the script's output, everything
++   from the `N files, M hunks.` line down, exactly as it printed, inside a
+    fenced code block. Do not rephrase it, reformat it, summarize it, or add
+    anything to it (no checklist, no disclaimer, no "safe to merge"). The
+    script owns that part of the report; your only contribution is the
+diff --git a/skills/focused-read/focused_read.py b/skills/focused-read/focused_read.py
+index 802c726..8278765 100644
+--- a/skills/focused-read/focused_read.py
++++ b/skills/focused-read/focused_read.py
+@@ -2,9 +2,14 @@
+ """Sort the hunks of a unified diff into Skim, Look, and Stop piles.
+ 
+ Usage:
+-    git diff | python focused_read.py
+-    python focused_read.py path/to.diff --text --task "Migrate reminders to notify"
+-    python focused_read.py path/to.diff --html out.html
++    git add -N . && git diff --no-color --src-prefix=a/ --dst-prefix=b/ HEAD | python3 focused_read.py --text
++    python3 focused_read.py path/to.diff --text --task "Migrate reminders to notify"
++    python3 focused_read.py path/to.diff --html out.html
++
++Make the diff with the git diff flags shown above. If the script can't
++read its input, it says why on stderr and exits with status 1. That
++happens for empty input, a diff made without those flags, and a combined
++merge diff.
+ 
+ Standard library only. See rules.json for the rules this script applies,
+ and SKILL.md for how an agent is expected to use the output. Everything
+@@ -18,6 +23,7 @@ if sys.version_info < (3, 8):
+     sys.exit(1)
+ 
+ import argparse
++import bisect
+ import html
+ import json
+ import os
+@@ -39,7 +45,16 @@ from pathlib import Path
+ PILE_ORDER = {"skim": 0, "look": 1, "stop": 2}
+ 
+ 
+-DIFF_HEADER_RE = re.compile(r"^diff --git a/(.*) b/(.*)$")
++# Terminal color codes. git adds them to a diff when color is on.
++ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
++
++
++# git diff flags that give the diff format this script reads.
++PATCH_FLAGS = "--no-color --src-prefix=a/ --dst-prefix=b/"
++
++
++class DiffError(Exception):
++    """Raised when the diff can't be read. Its message is shown to the user as is."""
+ 
+ 
+ HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+@@ -107,6 +122,37 @@ class Hunk:
+                 new += 1
+         return old if self.body[index][0] == "-" else new
+ 
++    def changed_lines(self):
++        """Return the first and last line this hunk changes, leaving out git's context lines.
++
++        If the hunk adds lines, returns ("new", first, last), counted in the new file.
++        If it only removes lines, returns ("old", first, last), counted in the old file.
++        If it changes no lines, returns None.
++
++        Example: "@@ -10,5 +10,5 @@" with edits on lines 13 and 17 -> ("new", 13, 17).
++        """
++        m = HUNK_HEADER_RE.match(self.header)
++        old, new = (int(m.group(1)), int(m.group(3))) if m else (self.start_line, self.start_line)
++        first_added = last_added = first_removed = last_removed = None
++        for kind, _ in self.body:
++            if kind == "+":
++                if first_added is None:
++                    first_added = new
++                last_added = new
++            elif kind == "-":
++                if first_removed is None:
++                    first_removed = old
++                last_removed = old
++            if kind in (" ", "-"):
++                old += 1
++            if kind in (" ", "+"):
++                new += 1
++        if first_added is not None:
++            return ("new", first_added, last_added)
++        if first_removed is not None:
++            return ("old", first_removed, last_removed)
++        return None
++
+     def changed_code(self):
+         """(index into body, code) for every changed code line: the added lines,
+         then the removed ones (see code_view)."""
+@@ -141,25 +187,192 @@ class FileDiff:
+     status: str = "modified"
+     is_binary: bool = False
+     hunks: list = field(default_factory=list)
++    old_mode: str = None
++    new_mode: str = None
++    # True when the section has a mode, rename, copy, new file, deleted file or binary line.
++    has_metadata: bool = False
++    # True when the section has --- and +++ lines.
++    has_text_header: bool = False
+ 
+     @property
+     def path(self):
+         return self.new_path or self.old_path
+ 
+ 
++# The escape letters git uses inside a quoted path, and the byte each one stands for.
++GIT_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
++
++
++def _unquote_git_path(text):
++    """Turn a path that git put in quotes back into the real path.
++
++    git quotes a path that has unusual characters in it, and writes those
++    characters as backslash escapes. A path without quotes comes back as is.
++
++    Example: '"caf\\303\\251.py"' -> 'café.py'.
++    """
++    if len(text) < 2 or not (text.startswith('"') and text.endswith('"')):
++        return text
++    inner, out, i = text[1:-1], bytearray(), 0
++    while i < len(inner):
++        ch = inner[i]
++        octal = re.match(r"[0-7]{1,3}", inner[i + 1:]) if ch == "\\" else None
++        if octal:
++            out.append(int(octal.group(0), 8) & 0xFF)
++            i += 1 + len(octal.group(0))
++        elif ch == "\\" and i + 1 < len(inner) and inner[i + 1] in GIT_ESCAPES:
++            out.append(GIT_ESCAPES[inner[i + 1]])
++            i += 2
++        else:
++            out.extend(ch.encode("utf-8"))
++            i += 1
++    return out.decode("utf-8", errors="replace")
++
++
++def _strip_prefix(path, prefix):
++    """Remove prefix from the start of path. Returns None if path doesn't start with it."""
++    return path[len(prefix):] if path.startswith(prefix) else None
++
++
++def _parse_git_header(rest):
++    """Get the old and new paths from a "diff --git" line.
++
++    Takes the text after "diff --git " and returns (old, new) without the a/
++    and b/ prefixes. Returns None if either path is missing its prefix.
++
++    A path with " b/" in it is split correctly when both paths are the same.
++    Otherwise the split is a guess, and the rename or ---/+++ lines that come
++    next set the right paths.
++
++    Example: "a/a b/b c.py b/a b/b c.py" -> ("a b/b c.py", "a b/b c.py").
++    """
++    if rest.startswith('"'):
++        i = 1
++        while i < len(rest) and rest[i] != '"':
++            i += 2 if rest[i] == "\\" else 1
++        if i >= len(rest) or rest[i + 1:i + 2] != " ":
++            return None
++        left, right = rest[:i + 1], rest[i + 2:]
++    elif ' "' in rest:
++        left, right = rest.split(' "', 1)
++        right = '"' + right
++    else:
++        n = (len(rest) - 5) // 2
++        if n > 0 and rest[:2] == "a/" and rest[2 + n:5 + n] == " b/" and rest[2:2 + n] == rest[5 + n:]:
++            return rest[2:2 + n], rest[5 + n:]
++        at = rest.find(" b/")
++        if at < 0:
++            return None
++        left, right = rest[:at], rest[at + 1:]
++    old, new = _strip_prefix(_unquote_git_path(left), "a/"), _strip_prefix(_unquote_git_path(right), "b/")
++    return None if old is None or new is None else (old, new)
++
++
++def _unsupported_section(line):
++    """Build the error for a "diff --git" line this script can't read."""
++    shown = line if len(line) <= 80 else line[:77] + "..."
++    return DiffError(
++        f'Can\'t read this diff line: "{shown}". Make the diff again with: git diff {PATCH_FLAGS}'
++    )
++
++
++def _check_sections(lines):
++    """Check the whole input first, and raise DiffError if any file in it can't be read.
++
++    That is the case for a combined merge diff ("diff --cc" or "diff --combined"),
++    and for a "diff --git" line with color codes or without the a/ and b/
++    prefixes. git writes those lines when diff.noprefix, diff.mnemonicPrefix
++    or color is set.
++
++    Example: ["diff --git app.py app.py"] raises DiffError.
++    """
++    for raw in lines:
++        line = ANSI_RE.sub("", raw)
++        if line.startswith("diff --cc ") or line.startswith("diff --combined "):
++            raise DiffError(
++                "Can't read a combined merge diff (diff --cc or diff --combined). "
++                f"Diff against one parent instead, for example: git diff {PATCH_FLAGS} HEAD"
++            )
++        if line.startswith("diff --git ") and (raw != line or _parse_git_header(raw[len("diff --git "):]) is None):
++            raise _unsupported_section(raw)
++
++
++def _path_from_line(rest, prefix, line):
++    """Get the path from a --- or +++ line, without its a/ or b/ prefix.
++
++    Returns None for /dev/null, which git writes for the missing side of a new
++    or deleted file. Raises DiffError if the prefix is missing.
++
++    Example: ("a/a b/b c.py\t", "a/", ...) -> "a b/b c.py".
++    """
++    if rest.endswith("\t"):
++        rest = rest[:-1]
++    if rest == "/dev/null":
++        return None
++    path = _strip_prefix(_unquote_git_path(rest), prefix)
++    if path is None:
++        raise _unsupported_section(line)
++    return path
++
++
++def _split_patch_lines(text):
++    """Split the diff into lines at newline characters only.
++
++    str.splitlines() would also split at characters such as U+2028 and form
++    feed, which can appear inside a changed line. If the diff has Windows line
++    endings (CRLF), the CR is removed from the end of every line.
++
++    Example: "+a\u2028b\n" -> ["+a\u2028b"].
++    """
++    lines = text.split("\n")
++    if lines and lines[-1] == "":
++        lines.pop()
++    first = next((l for l in lines if l.startswith("diff --git ")), "")
++    if first.endswith("\r"):
++        lines = [l[:-1] if l.endswith("\r") else l for l in lines]
++    return lines
++
++
++def _finish_file(f):
++    """Check one file's part of the diff once it is read, and return the file.
++
++    Raises DiffError if that part shows no change: no hunk, not binary, and no
++    mode, rename, copy, new file or deleted file line. Also raises it if there
++    are --- and +++ lines but no hunk after them, which means the diff was cut
++    short.
++    """
++    if f.hunks or f.is_binary:
++        return f
++    if f.has_text_header or not f.has_metadata:
++        raise DiffError(
++            f"The diff for {f.path} shows no change. It may be cut short. "
++            f"Make the diff again with: git diff {PATCH_FLAGS}"
++        )
++    return f
++
++
+ def parse_diff(text):
+-    lines = text.splitlines()
++    """Read a git diff into a list of files, each with its hunks.
++
++    Make the diff with PATCH_FLAGS. Text before the first "diff --git" line is
++    skipped. Raises DiffError for anything it can't read, so no file is
++    dropped without a message.
++
++    Example: "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n" -> one file, one hunk.
++    """
++    lines = _split_patch_lines(text)
++    _check_sections(lines)
+     files = []
+     current = None
+     i = 0
+     n = len(lines)
+     while i < n:
+         line = lines[i]
+-        m = DIFF_HEADER_RE.match(line)
+-        if m:
++        if line.startswith("diff --git "):
+             if current:
+-                files.append(current)
+-            current = FileDiff(old_path=m.group(1), new_path=m.group(2))
++                files.append(_finish_file(current))
++            old, new = _parse_git_header(line[len("diff --git "):])
++            current = FileDiff(old_path=old, new_path=new)
+             i += 1
+             continue
+         if current is None:
+@@ -167,30 +380,66 @@ def parse_diff(text):
+             continue
+         if line.startswith("new file mode"):
+             current.status = "added"
++            current.has_metadata = True
+             i += 1
+             continue
+         if line.startswith("deleted file mode"):
+             current.status = "deleted"
++            current.has_metadata = True
++            i += 1
++            continue
++        if line.startswith("old mode "):
++            current.old_mode = line[len("old mode "):].strip()
++            current.has_metadata = True
++            i += 1
++            continue
++        if line.startswith("new mode "):
++            current.new_mode = line[len("new mode "):].strip()
++            current.has_metadata = True
+             i += 1
+             continue
+         if line.startswith("rename from "):
+-            current.old_path = line[len("rename from "):]
++            current.old_path = _unquote_git_path(line[len("rename from "):])
+             current.status = "renamed"
++            current.has_metadata = True
++            i += 1
++            continue
++        if line.startswith("copy from "):
++            current.old_path = _unquote_git_path(line[len("copy from "):])
++            current.status = "copied"
++            current.has_metadata = True
++            i += 1
++            continue
++        if line.startswith("copy to "):
++            current.new_path = _unquote_git_path(line[len("copy to "):])
++            current.status = "copied"
++            current.has_metadata = True
+             i += 1
+             continue
+         if line.startswith("rename to "):
+-            current.new_path = line[len("rename to "):]
++            current.new_path = _unquote_git_path(line[len("rename to "):])
+             current.status = "renamed"
++            current.has_metadata = True
+             i += 1
+             continue
+         if line.startswith("similarity index") or line.startswith("index "):
+             i += 1
+             continue
+-        if line.startswith("Binary files"):
++        if line.startswith("Binary files") or line.startswith("GIT binary patch"):
+             current.is_binary = True
++            current.has_metadata = True
++            i += 1
++            continue
++        if line.startswith("--- "):
++            old = _path_from_line(line[4:], "a/", line)
++            current.old_path = old if old is not None else current.old_path
++            current.has_text_header = True
+             i += 1
+             continue
+-        if line.startswith("--- ") or line.startswith("+++ "):
++        if line.startswith("+++ "):
++            new = _path_from_line(line[4:], "b/", line)
++            current.new_path = new if new is not None else current.new_path
++            current.has_text_header = True
+             i += 1
+             continue
+         hm = HUNK_HEADER_RE.match(line)
+@@ -199,17 +448,22 @@ def parse_diff(text):
+             new_count = int(hm.group(4)) if hm.group(4) is not None else 1
+             i += 1
+             added, removed, body = [], [], []
+-            while i < n and not lines[i].startswith("@@") and not lines[i].startswith("diff --git"):
++            while i < n and not lines[i].startswith("@@") and not lines[i].startswith("diff "):
+                 bline = lines[i]
+-                if bline.startswith("+") and not bline.startswith("+++"):
++                if bline.startswith("+"):
+                     added.append(bline[1:])
+                     body.append(("+", bline[1:]))
+-                elif bline.startswith("-") and not bline.startswith("---"):
++                elif bline.startswith("-"):
+                     removed.append(bline[1:])
+                     body.append(("-", bline[1:]))
+                 elif bline.startswith(" "):
+                     body.append((" ", bline[1:]))
+                 i += 1
++            if not added and not removed:
++                raise DiffError(
++                    f'The hunk "{line[:80]}" in {current.path} has no added or removed lines. '
++                    f"The diff may be cut short. Make it again with: git diff {PATCH_FLAGS}"
++                )
+             end_line = new_start + max(new_count - 1, 0)
+             python = bool(PYTHON_FILE_RE.search(current.path))
+             current.hunks.append(
+@@ -219,9 +473,14 @@ def parse_diff(text):
+                 )
+             )
+             continue
++        if line.startswith("@@"):
++            raise DiffError(
++                f'Can\'t read the hunk header "{line[:80]}" in {current.path}. '
++                f"Make the diff again with: git diff {PATCH_FLAGS}"
++            )
+         i += 1
+     if current:
+-        files.append(current)
++        files.append(_finish_file(current))
+     return files
+ 
+ 
+@@ -376,8 +635,8 @@ def _prose_lines(body):
+ def load_rules(path=None):
+     """Read rules.json. Its sections each hold a list of named rules.
+ 
+-    Returns {"by_name": every rule by name, "path_rules": the rules that match
+-    a file path, "content_rules": the rules that match changed lines}. Both
++    Returns {"by_name": every rule by name, "test_path_re": the tests.path
++    pattern, compiled, "path_rules": the rules that match a file path, "content_rules": the rules that match changed lines}. Both
+     lists follow the file's precedence list.
+     """
+     if path is None:
+@@ -393,6 +652,8 @@ def load_rules(path=None):
+     ordered = [by_name[name] for name in raw["precedence"]]
+     return {
+         "by_name": by_name,
++        # Compiled once here. Every check for a test file uses this pattern.
++        "test_path_re": re.compile(by_name["tests"]["path"]),
+         "sections": sections,
+         "path_rules": [r for r in ordered if "path" in r],
+         "content_rules": [r for r in ordered if "content" in r],
+@@ -404,10 +665,23 @@ def rule(rules, name):
+     return rules["by_name"][name]
+ 
+ 
++# Outcomes added after people already had their own rules files. A rules
++# file without one of these uses the pile and reason below. A rules file
++# that sets one keeps its own.
++DEFAULT_OUTCOMES = {
++    "tests": {
++        "new_assertion": ("look", "New assertions added."),
++        "new_test_file": ("look", "New file in tests."),
++    },
++}
++
++
+ def outcome(rules, rule_name, result, names=None, matched=None):
+     """A Signal for one of a rule's outcomes in rules.json, with its pile and
+     reason. With matched, the reason says what was matched (see matched_reason)."""
+-    pile, reason = rule(rules, rule_name)["outcomes"][result]
++    outcomes = rule(rules, rule_name)["outcomes"]
++    # An older rules file may not have this outcome. Use the default then.
++    pile, reason = outcomes[result] if result in outcomes else DEFAULT_OUTCOMES[rule_name][result]
+     return Signal(pile, matched_reason(reason, matched), result, list(names or []), list(matched or []))
+ 
+ 
+@@ -542,6 +816,66 @@ def _strip_comments(line, python=False, in_block=False):
+     return line, False
+ 
+ 
++def _string_spans(text):
++    """Find the string literals in text, which is lines of code joined with
++    newlines. Return (start, end) for each: start is just after the opening
++    quote, end is at the closing quote, or at the end of the text if the
++    string never closes. A string in ' or " ends at the end of its line. A
++    string in backticks or triple quotes can run over several lines.
++
++    Example: 'run("DELETE FROM t")' -> [(5, 18)].
++    """
++    spans = []
++    i = 0
++    while i < len(text):
++        c = text[i]
++        if c in "\"'`":
++            quote = c * 3 if text.startswith(c * 3, i) else c
++            multiline = len(quote) == 3 or c == "`"
++            start = i + len(quote)
++            end = start
++            while end < len(text) and not text.startswith(quote, end) and (multiline or text[end] != "\n"):
++                end += 2 if text[end] == "\\" else 1
++            end = min(end, len(text))
++            spans.append((start, end))
++            i = end + (len(quote) if text.startswith(quote, end) else 0)
++        else:
++            i += 1
++    return spans
++
++
++def _blank_strings(text):
++    """Return text with the inside of every string literal replaced by
++    spaces, so a pattern matched against it only sees code. Newlines stay,
++    so positions and line numbers are the same as in text."""
++    out = list(text)
++    for start, end in _string_spans(text):
++        for i in range(start, end):
++            if out[i] != "\n":
++                out[i] = " "
++    return "".join(out)
++
++
++def _statement_starts(text):
++    """List the positions in text where SQL inside code can start: the start
++    of each line that is not inside a string, and just after each string's
++    opening quote. text is lines of code joined with newlines.
++
++    A semicolon or quote in the middle of a sentence is not a start. Neither
++    is the second line of a string that runs over several lines."""
++    spans = _string_spans(text)
++    # The strings come in order and don't overlap, so only the last one that
++    # starts at or before i can contain i.
++    span_starts = [start for start, _ in spans]
++
++    def inside(i):
++        k = bisect.bisect_right(span_starts, i) - 1
++        return k >= 0 and i < spans[k][1]
++
++    lines = [0] + [i + 1 for i, c in enumerate(text) if c == "\n" and not inside(i + 1)]
++    return sorted(set(lines + [start for start, _ in spans]))
++
++
+ def _code_lines(numbered, python=False):
+     """(index, line) pairs that are code, comments stripped (see _strip_comments).
+     Blank lines and plain comment lines are left out; a comment a tool acts on
+@@ -564,16 +898,15 @@ def _code_lines(numbered, python=False):
+ CODE_FILE_RE = re.compile(r"\.(py|js|jsx|mjs|cjs|ts|tsx|go|rb|java|kt|cs|php|rs|swift)$")
+ 
+ 
+-# A test file: in a tests/ (or test/, __tests__/, spec/) directory, or named
+-# test_x, x_test, x.test, x.spec, xTest or xSpec in any language. Kept in step
+-# with the tests rule's path in rules.json.
+-TEST_PATH_RE = re.compile(
+-    r"(^|/)(tests?|__tests__|specs?|testing)/|(^|/|[._-])(?i:tests?|specs?)[._-][^/]*$|[a-z0-9](Tests?|Spec)[._-][^/]*$"
+-)
+-
++def _is_test_path(path, rules):
++    """True when path is a test file, by the tests.path pattern in rules.
+ 
+-def _is_test_path(path):
+-    return bool(TEST_PATH_RE.search(path))
++    With the default rules, a test file is in a tests/, test/, __tests__/ or
++    spec/ folder, or is named like test_x, x_test, x-test, x.test, x.spec, xTest
++    or xSpec. A name that starts with test- or spec-, such as spec-parser.ts or
++    test-mode.ts, is product code.
++    """
++    return bool(rules["test_path_re"].search(path))
+ 
+ 
+ # Documentation and example code: docs/, docs_src/, examples/, samples/.
+@@ -584,9 +917,20 @@ def _is_example_path(path):
+     return bool(EXAMPLE_PATH_RE.search(path))
+ 
+ 
+-def _is_product_code(path):
++def _is_docs_path(path, rules):
++    """Return True for a documentation file: one the docs rule's path
++    matches (.md, .rst, and .txt under docs/ or named like README or
++    CHANGELOG). Return False if there is no docs rule. A file
++    is not docs just because it sits in an examples/ folder, so a .sql file
++    there still counts as SQL.
++    """
++    docs = rules["by_name"].get("docs")
++    return bool(docs and re.search(docs["path"], path))
++
++
++def _is_product_code(path, rules):
+     """Code that ships: a code file that is not a test, a doc or an example."""
+-    return bool(CODE_FILE_RE.search(path)) and not _is_test_path(path) and not _is_example_path(path)
++    return bool(CODE_FILE_RE.search(path)) and not _is_test_path(path, rules) and not _is_example_path(path)
+ 
+ 
+ def _is_code_not_example(path):
+@@ -618,7 +962,6 @@ def _words_match(words, cfg_words, cfg_pairs, adjacent=False):
+ IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
+ 
+ 
+-ANY_IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
+ 
+ 
+ TOKEN_RE = re.compile(r"[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|\S")
+@@ -642,13 +985,27 @@ JSX_ATTR_RE = re.compile(r"(?<=\s)[\w$-]+=(?=[{\"'])")
+ 
+ 
+ def _identifiers(lines):
+-    seen = []
++    seen = {}  # a dict keeps first-seen order and checks membership in constant time
+     for line in lines:
+         # Strings and JSX attribute names (enabled={...}, id="...") are not names the code uses.
+         for ident in IDENT_RE.findall(JSX_ATTR_RE.sub("", STRING_RE.sub('""', line))):
+-            if ident not in KEYWORDS and ident not in seen:
+-                seen.append(ident)
+-    return seen
++            if ident not in KEYWORDS:
++                seen[ident] = None
++    return list(seen)
++
++
++def _identifier_changes(removed, added):
++    """The names the new code starts using and stops using, each side scanned once.
++
++    Example: removed ["x(a, b)"], added ["x(a, c)"] -> (["c"], ["b"]).
++    """
++    added_names = _identifiers(added)
++    removed_names = _identifiers(removed)
++    added_set = set(added_names)
++    removed_set = set(removed_names)
++    starts = [i for i in added_names if i not in removed_set]
++    stops = [i for i in removed_names if i not in added_set]
++    return starts, stops
+ 
+ 
+ # A string literal's text that is one word or key, no spaces: "Authorization", "set-cookie".
+@@ -674,8 +1031,8 @@ def _line_names(line):
+         text = m.group(0)[1:-1].strip()
+         keyed = KEY_BEFORE_RE.search(line[: m.start()]) or KEY_AFTER_RE.match(line[m.end():])
+         if keyed and ONE_WORD_STRING_RE.match(text):
+-            names.extend(ANY_IDENT_RE.findall(text))
+-    names.extend(ANY_IDENT_RE.findall(STRING_RE.sub('""', line)))
++            names.extend(IDENT_RE.findall(text))
++    names.extend(IDENT_RE.findall(STRING_RE.sub('""', line)))
+     return names
+ 
+ 
+@@ -743,31 +1100,90 @@ def classify_file_path(path, rules):
+     return None
+ 
+ 
++def _statements_at_starts(pattern, text):
++    """Find the SQL pattern where a statement can start (see
++    _statement_starts), after any spaces or line breaks. So "DELETE" and
++    "FROM" can be on separate lines of one string. The same words in the
++    middle of a sentence don't match. Each match starts at the first
++    keyword. text is lines of code joined with newlines.
++
++    Example: 'run("DELETE FROM t")' matches; '"clean up; delete from a cart"' does not.
++    """
++    lead = re.compile(r"\s*(?P<stmt>" + pattern + ")", re.IGNORECASE)
++    keyword = re.compile(pattern, re.IGNORECASE)
++    found = []
++    for start in _statement_starts(text):
++        m = lead.match(text, start)
++        if m:
++            found.append(keyword.match(text, m.start("stmt")))
++    return found
++
++
+ def classify_hunk_content(hunk, rules, path=""):
+     """A Signal for every content rule in rules.json whose pattern matches the
+     hunk's changed code (target: added, removed or both; see Hunk.code_view),
+     so a pattern in a comment or docstring does not count. The reason names
+     the text the pattern matched and its line.
+ 
++    A rule can also have these keys. A rule without them works as before.
++    - "skip_docs": true skips the rule in documentation files (.md, .rst,
++      .txt).
++    - "outside_strings": true ignores text inside strings when matching
++      "content", so a sentence in a string doesn't count.
++    - "statement" is an SQL pattern that must start a line or a string
++      (see _statements_at_starts).
++    - "path_content" is a list of {"path", "content"} pairs. For a file
++      whose path matches, that pattern is tried too. The earliest match
++      wins.
++    An "added" rule with "outside_strings" or "statement" reads the unchanged
++    lines too, to see where strings open and close. It still only reports a
++    match that touches an added line.
++
+     Example: an added "except:" on line 9 matches broad_except (Look):
+     "A broad exception handler was added: matched `except:` on line 9."
+     """
+     signals = []
+     changed = hunk.changed_code()
+-    sides = {"added": "+", "removed": "-"}
++    kinds = {"added": "+", "removed": "-", "both": "+-"}
++    in_docs = _is_docs_path(path, rules)
+     for r in rules["content_rules"]:
++        if r.get("skip_docs") and in_docs:
++            continue
+         target = r.get("target", "added")
+-        lines = [(i, code) for i, code in changed if target == "both" or hunk.body[i][0] == sides[target]]
++        if target == "added" and (r.get("statement") or r.get("outside_strings")):
++            # Read the unchanged lines too, in case a string opens on one.
++            # A match must still touch an added line.
++            lines = hunk.code_view("+")
++        else:
++            lines = [(i, code) for i, code in changed if hunk.body[i][0] in kinds[target]]
+         text = "\n".join(code for _, code in lines)
+-        m = re.search(r["content"], text, re.MULTILINE)
+-        if m:
+-            # The line the match starts on: count the joined lines before it.
+-            index = lines[text.count("\n", 0, m.start())][0]
+-            matched = [hunk.match_at(" ".join(m.group(0).split()), index)]
++        # With "outside_strings", match against the code with strings blanked out.
++        code_text = _blank_strings(text) if r.get("outside_strings") else text
++        patterns = [r["content"]] + [e["content"] for e in r.get("path_content", []) if re.search(e["path"], path)]
++        found = [m for pat in patterns for m in re.finditer(pat, code_text, re.MULTILINE)]
++        if r.get("statement"):
++            found += _statements_at_starts(r["statement"], text)
++        hits = [(m, _touched_lines(hunk, lines, text, m, kinds[target])) for m in found]
++        hits = [(m, touched) for m, touched in hits if touched]
++        if hits:
++            m, touched = min(hits, key=lambda h: h[0].start())
++            matched = [hunk.match_at(" ".join(text[m.start():m.end()].split()), touched[0])]
+             signals.append(Signal(r["pile"], matched_reason(r["reason"], matched), r["name"], [], matched))
+     return signals
+ 
+ 
++def _touched_lines(hunk, lines, text, m, kinds):
++    """Return the body index of each line the match covers whose kind ("+"
++    or "-") is in kinds. text is the code of lines, joined with newlines.
++
++    Example: a match across an unchanged "DELETE" and an added "FROM users"
++    -> the index of the added line.
++    """
++    first = text.count("\n", 0, m.start())
++    last = text.count("\n", 0, max(m.end() - 1, m.start()))
++    return [lines[k][0] for k in range(first, last + 1) if hunk.body[lines[k][0]][0] in kinds]
++
++
+ # ============================================================================
+ # SECRETS AND CREDENTIALS -> Stop
+ #
+@@ -809,6 +1225,11 @@ def _is_fake_value(value, cfg):
+     return False
+ 
+ 
++# The pile and reason for a test credential when the rules file has no
++# test_secret_value outcome. Rules files made before that outcome existed don't have one.
++DEFAULT_TEST_SECRET = ("look", "Test credential values.")
++
++
+ def detect_secret(hunk, path, rules):
+     """Stop on a credential value that was added; Look when the value looks like a test value.
+ 
+@@ -825,8 +1246,6 @@ def detect_secret(hunk, path, rules):
+     password = settings.DB_PASSWORD is nothing; "sk-ant-x" is a test value.
+     """
+     cfg = rule(rules, "secret_value")
+-    if not cfg:
+-        return None
+     is_config = bool(re.search(cfg["config_file_pattern"], path))
+     named = [re.compile(cfg["name_pattern"] + SECRET_QUOTED_VALUE)]
+     if is_config:
+@@ -849,12 +1268,14 @@ def detect_secret(hunk, path, rules):
+                 else:
+                     real.append(prefix["label"])
+     if real:
++        reason = cfg["reason"]
+         labels = [l for l in real if l]
+         if labels:
+-            return Signal("stop", f"A credential-looking value was added ({labels[0]} key).", "secret_value")
+-        return Signal("stop", "A credential-looking value was added.", "secret_value")
++            reason = f"{reason.rstrip('.')} ({labels[0]} key)."
++        return Signal(cfg["pile"], reason, "secret_value")
+     if fake:
+-        return Signal("look", "Test credential values.", "test_secret_value")
++        pile, reason = cfg.get("outcomes", {}).get("test_secret_value", DEFAULT_TEST_SECRET)
++        return Signal(pile, reason, "test_secret_value")
+     return None
+ 
+ 
+@@ -920,11 +1341,6 @@ def credential_matches(hunk, rules):
+     return found
+ 
+ 
+-def has_credential_content(hunk, rules):
+-    """True when changed code names a credential (see credential_matches)."""
+-    return bool(credential_matches(hunk, rules))
+-
+-
+ def _sign_in_definitions(hunk, cfg):
+     """Definitions the hunk adds whose names have an authentication word, as
+     (name, index into body) pairs."""
+@@ -963,7 +1379,7 @@ def detect_sign_in(hunk, path, rules):
+     if not matched:
+         return None
+     cfg = rule(rules, "sign_in")
+-    if _is_product_code(path):
++    if _is_product_code(path, rules):
+         definitions = _sign_in_definitions(hunk, cfg)
+         if definitions:
+             names = [n for n, _ in definitions]
+@@ -984,9 +1400,26 @@ def detect_sign_in(hunk, path, rules):
+ # ============================================================================
+ 
+ 
+-# The statement itself, not just its keyword: DROP COLUMN followed by a name,
+-# or a call to removeField, remove_column or removeColumn.
+-DROP_COLUMN_TRIGGER_RE = re.compile(r"(?i)drop\s+column\s+[`\"\[]?\w|removefield\s*\(|remove_column[\s(]|removecolumn\s*\(")
++# DROP COLUMN followed by a column name, optionally after ALTER TABLE and a
++# table name. It is matched only where a statement can start (see
++# _statement_starts), so a sentence about dropping a column doesn't match.
++# The table name can be quoted, with escaped quotes inside a string, or a
++# placeholder such as {table}, ${t} or %s. The column name is read from
++# where the "kw" group starts.
++DROP_COLUMN_TRIGGER_RE = re.compile(
++    r"""(?i)\s*(?:alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(?:[^\s;"'`\[\\]*(?:\\?"[^"\n\\]+\\?"|\\?`[^`\n\\]+\\?`|\[[^\]\n]+\]))*[^\s;"'`\[\\]*\s+)?(?P<kw>drop\s+column)\s+[`"\[]?\w"""
++)
++
++
++# A migration call that removes a column. Matched anywhere in code, but not
++# inside a string.
++DROP_COLUMN_CALL_RE = re.compile(
++    r"(?i)(?P<kw2>removefield\s*\()|(?P<kw3>remove_column)[\s(]|(?P<kw4>removecolumn\s*\()"
++)
++
++
++# In a .sql file every line is SQL, so DROP COLUMN counts anywhere on a line.
++DROP_COLUMN_SQL_FILE_RE = re.compile(r"""(?i)(?P<kw>drop\s+column)\s+[`"\[]?\w""")
+ 
+ 
+ DROP_COLUMN_NAME_RES = [
+@@ -997,21 +1430,40 @@ DROP_COLUMN_NAME_RES = [
+ ]
+ 
+ 
+-def detect_drop_column(hunk):
++def detect_drop_column(hunk, path, rules):
+     """Stop when added code drops a database column: SQL DROP COLUMN, Django
+-    RemoveField, Rails remove_column, Knex/TypeORM removeColumn. Names the
+-    column when it can. Reads Hunk.code_view, so a comment or docstring that
+-    mentions dropping a column is not a Stop; SQL in a string literal is code.
++    RemoveField, Rails remove_column, Knex/TypeORM removeColumn. Reads
++    Hunk.code_view, so a comment or docstring is not a Stop. SQL in a string
++    counts only when the string or the line starts with it, so a sentence
++    that says "drop column" doesn't. Documentation files are skipped. In a
++    .sql file, DROP COLUMN counts anywhere. The column name comes from the
++    statement or call that matched, not from other text in the hunk.
+ 
+     Example: run("ALTER TABLE orders DROP COLUMN legacy_sku") -> "Drops column legacy_sku."
+     """
+-    added_text = "\n".join(hunk.added_code)
+-    if not DROP_COLUMN_TRIGGER_RE.search(added_text):
++    if _is_docs_path(path, rules):
+         return None
+-    for pat in DROP_COLUMN_NAME_RES:
+-        m = pat.search(added_text)
++    # Read the unchanged lines too, in case a string opens on one. A
++    # statement or call must still touch an added line.
++    lines = hunk.code_view("+")
++    added_text = "\n".join(code for _, code in lines)
++    found = []
++    for st in _statement_starts(added_text):
++        m = DROP_COLUMN_TRIGGER_RE.match(added_text, st)
+         if m:
+-            return Signal("stop", f"Drops column {m.group(1)}.", "drop_column")
++            found.append((m, "kw"))
++    # A call quoted inside a string is an example, not a call.
++    found += [(m, m.lastgroup) for m in DROP_COLUMN_CALL_RE.finditer(_blank_strings(added_text))]
++    if path.lower().endswith(".sql"):
++        found += [(m, "kw") for m in DROP_COLUMN_SQL_FILE_RE.finditer(added_text)]
++    hits = [m.start(g) for m, g in found if _touched_lines(hunk, lines, added_text, m, "+")]
++    if not hits:
++        return None
++    start = min(hits)
++    for pat in DROP_COLUMN_NAME_RES:
++        n = pat.match(added_text, start)
++        if n:
++            return Signal("stop", f"Drops column {n.group(1)}.", "drop_column")
+     return Signal("stop", "Drops a column.", "drop_column")
+ 
+ 
+@@ -1047,7 +1499,7 @@ def detect_boundary(hunk, path, rules):
+     Example: line 12, "+    if len(body) > max_body_size:"
+     -> Stop, "Request limits: matched `max_body_size` on line 12."
+     """
+-    if not _is_product_code(path):
++    if not _is_product_code(path, rules):
+         return None
+     section = rules["sections"]["limits_and_protections"]
+     needs = {"decision": re.compile(section["decision_pattern"]), "call": re.compile(section["call_pattern"])}
+@@ -1137,7 +1589,7 @@ def detect_removed_assertion(hunk, rules, path=""):
+ 
+     Example: in tests/test_cart.py, "-    assert total == 80" "+    assert total" -> Stop.
+     """
+-    if not _is_test_path(path):
++    if not _is_test_path(path, rules):
+         return None
+     pattern = rule(rules, "tests")["assert_pattern"]
+     new = Counter(_assertion_statements(hunk.side_code("+"), pattern))
+@@ -1154,7 +1606,7 @@ def detect_removed_test_function(hunk, rules, path=""):
+ 
+     Example: a removed "def test_refund():" with no new test in its place.
+     """
+-    if not _is_test_path(path):
++    if not _is_test_path(path, rules):
+         return None
+     pattern = rule(rules, "tests")["function_pattern"]
+     removed_defs = [l for l in hunk.removed_code if re.search(pattern, l)]
+@@ -1175,6 +1627,47 @@ def detect_new_test_function(hunk, rules, path=""):
+     return None
+ 
+ 
++def _rust_test_attributes(hunk, path, pattern):
++    """Return the added Rust test attributes, such as #[test] or
++    #[tokio::test]. Return [] for a file that is not Rust. The code view
++    drops these lines, because # starts a comment in other languages, so
++    this reads the raw lines. It skips docstrings and /* ... */ comments.
++
++    Example: "+#[tokio::test]" in a .rs file -> that line.
++    """
++    if not path.endswith(".rs"):
++        return []
++    found = []
++    in_block = False
++    for i, (kind, text) in enumerate(hunk.body):
++        if kind == "-" or i in hunk.prose:
++            continue
++        if kind == "+" and not in_block and text.lstrip().startswith("#[") and re.search(pattern, text):
++            found.append(text)
++        in_block = _strip_comments(text, False, in_block)[1]
++    return found
++
++
++def detect_new_test_file(hunk, rules, path=""):
++    """Label a hunk of a new file in tests by what it adds, as a Look:
++    - new_test_function if a line matches the tests rule's function pattern,
++      or is a Rust test attribute;
++    - otherwise new_assertion if it adds an assertion;
++    - otherwise new_test_file, for a fixture, helper or test data.
++    Docstrings and comments don't count.
++
++    Example: a new tests/fixtures/user.json -> "New file in tests."; a new
++    file whose only change is "assert add(1, 2) == 3" -> "New assertions added."
++    """
++    r = rule(rules, "tests")
++    pattern = r["function_pattern"]
++    if any(re.search(pattern, l) for l in hunk.added_code) or _rust_test_attributes(hunk, path, pattern):
++        return outcome(rules, "tests", "new_test_function")
++    if _assertion_statements(hunk.added_code, r["assert_pattern"]):
++        return outcome(rules, "tests", "new_assertion")
++    return outcome(rules, "tests", "new_test_file")
++
++
+ def detect_deleted_test_file(file_diff, hunk, rules):
+     """Stop when a test file with tests or assertions in it is deleted.
+ 
+@@ -1183,7 +1676,7 @@ def detect_deleted_test_file(file_diff, hunk, rules):
+ 
+     Example: deleting test/e2e/connect/index.test.ts, which held it(...) blocks.
+     """
+-    if file_diff.status != "deleted" or not _is_test_path(file_diff.path):
++    if file_diff.status != "deleted" or not _is_test_path(file_diff.path, rules):
+         return None
+     r = rule(rules, "tests")
+     if any(re.search(r["function_pattern"], l) or re.search(r["assert_pattern"], l) for l in hunk.removed_code):
+@@ -1304,7 +1797,7 @@ def describe_wrapped_in_condition(name, removed, added):
+     """Every removed line comes back unchanged, but inside a new condition.
+ 
+     Example: "-  send(msg);" "+  if (enabled) {" "+  send(msg);" "+  }" ->
+-    "The code puts existing code behind enabled."
++    "Puts existing code behind `enabled`."
+     """
+     if not removed:
+         return None
+@@ -1335,7 +1828,9 @@ def describe_wrapped_in_condition(name, removed, added):
+     for c in conditions:
+         if c not in unique:
+             unique.append(c)
+-    return f"{_subject(name)} puts existing code behind {_join_names(unique)}."
++    if not name:
++        return f"Puts existing code behind {_join_names([f'`{c}`' for c in unique])}."
++    return f"{name} puts existing code behind {_join_names(unique)}."
+ 
+ 
+ def describe_return_changed(name, removed, added):
+@@ -1349,8 +1844,7 @@ def describe_return_changed(name, removed, added):
+     if not all(re.match(r"^return\b", l) for l in removed + added):
+         return None
+     reason = f"{_subject(name)}'s return value changes"
+-    starts = [i for i in _identifiers(added) if i not in _identifiers(removed)]
+-    stops = [i for i in _identifiers(removed) if i not in _identifiers(added)]
++    starts, stops = _identifier_changes(removed, added)
+     if starts:
+         reason += f"; now uses {_join_names(starts)}"
+     if stops:
+@@ -1370,6 +1864,9 @@ def describe_added_locals(name, removed, added):
+         m = LOCAL_DECL_RE.match(line.rstrip(";"))
+         if not m:
+             return None
++        if name in IDENT_RE.findall(m.group(1)):
++            # The added name is also the enclosing name, which would read "x adds x". Skip it.
++            return None
+         call = CALL_RE.match(m.group(2))
+         parts.append(f"{m.group(1)}, from {call.group(1)}()" if call else m.group(1))
+     return f"{_subject(name)} adds {'; '.join(parts)}."
+@@ -1379,9 +1876,11 @@ def describe_identifiers(name, removed, added):
+     """Fallback: which names the changed code starts and stops using.
+ 
+     Example: "-  x(a);" "+  x(a, extra);" in alpha -> "Changes alpha; starts using extra."
++    The enclosing name is left out of both lists.
+     """
+-    starts = [i for i in _identifiers(added) if i not in _identifiers(removed)]
+-    stops = [i for i in _identifiers(removed) if i not in _identifiers(added)]
++    starts, stops = _identifier_changes(removed, added)
++    starts = [i for i in starts if i != name]
++    stops = [i for i in stops if i != name]
+     if not starts and not stops:
+         return None
+     where = f"Changes {name}" if name else "Changes code"
+@@ -1472,16 +1971,19 @@ def detect_comment_only(hunk):
+ 
+ 
+ def detect_formatting_only(hunk):
+-    """Skim when the changed lines are the same once whitespace is stripped.
+-    Reads raw lines: a comment change is not a formatting change.
++    """Skim when the old and new versions of the hunk have the same lines in
++    the same order once whitespace is stripped, unchanged lines included.
++    Order matters: git shows two swapped lines as "-a / b / +a", and that is
++    not formatting. The hunk must add and remove lines. Comments count as
++    text here, so changing a comment is not formatting.
+ 
+     Example: a block re-indented from 2 spaces to 4.
+     """
+     if not hunk.added or not hunk.removed:
+         return None
+-    added_stripped = sorted(l.strip() for l in hunk.added)
+-    removed_stripped = sorted(l.strip() for l in hunk.removed)
+-    if added_stripped == removed_stripped:
++    old = [t.strip() for k, t in hunk.body if k in (" ", "-")]
++    new = [t.strip() for k, t in hunk.body if k in (" ", "+")]
++    if old == new:
+         return Signal("skim", "Formatting only; lines are identical once whitespace is stripped.", "formatting_only")
+     return None
+ 
+@@ -1496,6 +1998,24 @@ def detect_pure_rename(file_diff):
+     return None
+ 
+ 
++def detect_no_hunks(file_diff):
++    """Make a Look row for a file that changed but has no hunks, saying what changed.
++
++    Returns None if the file has hunks.
++
++    Example: "old mode 100644" and "new mode 100755" with no hunks -> mode_change.
++    """
++    if file_diff.hunks:
++        return None
++    if file_diff.old_mode and file_diff.new_mode and file_diff.old_mode != file_diff.new_mode:
++        return Signal("look", f"File mode changed from {file_diff.old_mode} to {file_diff.new_mode}.", "mode_change")
++    if file_diff.status == "added":
++        return Signal("look", "New empty file.", "empty_file")
++    if file_diff.status == "deleted":
++        return Signal("look", "Empty file deleted.", "empty_file")
++    return Signal("look", "File changed, but the diff shows no changed lines.", "no_hunks")
++
++
+ # A file a tool wrote is Skim whatever its lines say. Only a committed credential outranks that.
+ GENERATED_RULES = frozenset({"lockfile", "generated"})
+ 
+@@ -1535,7 +2055,7 @@ def classify_hunk(file_diff, hunk, rules):
+     """
+     signals = []
+     path = file_diff.path
+-    drop = detect_drop_column(hunk)
++    drop = detect_drop_column(hunk, path, rules)
+     if drop:
+         signals.append(drop)
+     # Before the content rules, so a test-value Look outranks a content-word Look.
+@@ -1550,9 +2070,8 @@ def classify_hunk(file_diff, hunk, rules):
+     deleted_test = detect_deleted_test_file(file_diff, hunk, rules)
+     if deleted_test:
+         signals.append(deleted_test)
+-    elif file_diff.status == "added" and _is_test_path(path):
+-        # A new file among the tests is new tests, whatever framework it uses.
+-        signals.append(outcome(rules, "tests", "new_test_function"))
++    elif file_diff.status == "added" and _is_test_path(path, rules):
++        signals.append(detect_new_test_file(hunk, rules, path))
+     else:
+         for detector in (detect_removed_assertion, detect_removed_test_function, detect_new_test_function):
+             s = detector(hunk, rules, path)
+@@ -1588,17 +2107,20 @@ def triage(diff_text, rules):
+     """
+     results = []
+     for f in parse_diff(diff_text):
++        is_test = _is_test_path(f.path, rules)
+         rename_signal = detect_pure_rename(f)
+         if rename_signal:
+             results.append(
+                 {
+                     "file": f.path,
+                     "lines": None,
++                    "lines_side": None,
+                     "pile": rename_signal.pile,
+                     "reason": rename_signal.reason,
+                     "rule": rename_signal.rule,
+                     "signals": [vars(rename_signal)],
+                     "status": f.status,
++                    "_is_test": is_test,
+                     "_hunk": None,
+                 }
+             )
+@@ -1612,27 +2134,47 @@ def triage(diff_text, rules):
+                 {
+                     "file": f.path,
+                     "lines": None,
++                    "lines_side": None,
+                     "pile": binary_signal.pile,
+                     "reason": binary_signal.reason,
+                     "rule": binary_signal.rule,
+                     "signals": [vars(binary_signal)],
+                     "status": f.status,
++                    "_is_test": is_test,
++                    "_hunk": None,
++                }
++            )
++            continue
++        no_hunks_signal = detect_no_hunks(f)
++        if no_hunks_signal:
++            results.append(
++                {
++                    "file": f.path,
++                    "lines": None,
++                    "pile": no_hunks_signal.pile,
++                    "reason": no_hunks_signal.reason,
++                    "rule": no_hunks_signal.rule,
++                    "signals": [vars(no_hunks_signal)],
++                    "status": f.status,
+                     "_hunk": None,
+                 }
+             )
+             continue
+         for h in f.hunks:
+             best, signals = classify_hunk(f, h, rules)
++            # A deleted file has no lines left to point at.
++            changed = None if f.status == "deleted" else h.changed_lines()
+             results.append(
+                 {
+                     "file": f.path,
+-                    # A deleted file, or a hunk that leaves no lines (+0,0), has no lines left to point at.
+-                    "lines": None if f.status == "deleted" or h.start_line == 0 else f"{h.start_line}-{h.end_line}",
++                    "lines": f"{changed[1]}-{changed[2]}" if changed else None,
++                    "lines_side": changed[0] if changed else None,
+                     "pile": best.pile,
+                     "reason": best.reason,
+                     "rule": best.rule,
+                     "signals": [vars(s) for s in signals],
+                     "status": f.status,
++                    "_is_test": is_test,
+                     "_hunk": h,
+                 }
+             )
+@@ -1714,7 +2256,7 @@ def _coarsen_groups(file_paths):
+ 
+ def _split_groups(items):
+     """Coherent, multi-file areas (never the repo root) plus the leftover
+-    files that only ever coarsen down to the root -- those aren't a real
++    files that only ever coarsen down to the root. Those aren't a real
+     area, so they're reported separately rather than as a "(root)" group.
+     """
+     files = {i["file"] for i in items}
+@@ -1731,7 +2273,7 @@ def _file_groups(items):
+ 
+ def _files_in_read_order(items):
+     """Every file that has at least one Stop or Look hunk ends up shown
+-    somewhere in READ IN THIS ORDER -- either its own row, or folded into a
++    somewhere in READ IN THIS ORDER, either as its own row or folded into a
+     cross-file identical-change row. Only Skim-only files are absent.
+     """
+     return {i["file"] for i in items if i["pile"] in ("stop", "look")}
+@@ -1785,12 +2327,14 @@ NEW_FUNCTION_REASON_RE = re.compile(r"^New (functions?) (.+\)(?: and \d+ more)?)
+ 
+ # Describer reasons start with the name of the code they describe, which keeps
+ # its case. Only these English openings are lowercased mid-sentence.
+-LOWERCASE_OPENINGS = ("The code ", "Changes ")
++LOWERCASE_OPENINGS = ("The code ", "Changes ", "Puts ")
+ 
+ 
+ RULE_TO_PHRASE = {
+     "removed_assertion": "assertions removed or changed",
+     "new_test_function": "new tests",
++    "new_assertion": "new assertions",
++    "new_test_file": "new file in tests",
+     "dependency_manifest": "new dependency",
+     "broad_except": "broad exception handler added",
+ }
+@@ -1880,14 +2424,15 @@ def _file_group_reason(file_items, file_status):
+     condition, ...), new functions, the functions or constants changed, new
+     tests. Names are merged across hunks and capped. A test file's helper
+     functions are not listed; "new tests" covers them. A file with nothing to
+-    say falls back to a hunk count, or to nothing for a single hunk.
++    say falls back to "changes code; no rule describes the change" (or "data
++    changed" for a data file).
+     """
+     stop_items = [i for i in file_items if i["pile"] == "stop"]
+     look_items = [i for i in file_items if i["pile"] == "look"]
+     file_pile = "stop" if stop_items else "look"
+     primary_items = stop_items if file_pile == "stop" else look_items
+     path = file_items[0]["file"]
+-    is_test = _is_test_path(path)
++    is_test = file_items[0].get("_is_test", False)
+ 
+     rule_phrases, specific, changed, new_tests = [], [], [], False
+     # Rules whose reasons name what they matched: one phrase per label, names merged.
+@@ -1900,6 +2445,8 @@ def _file_group_reason(file_items, file_status):
+             continue
+         elif rule in SPECIFIC_DESCRIBER_RULES:
+             phrase = it["reason"].rstrip(".")
++            if phrase.startswith(LOWERCASE_OPENINGS):
++                phrase = phrase[0].lower() + phrase[1:]
+             if phrase not in specific:
+                 specific.append(phrase)
+         elif rule in DESCRIBER_RULES or rule == "default":
+@@ -1953,21 +2500,33 @@ def _file_group_reason(file_items, file_status):
+ 
+     if phrases:
+         reason_text = "; ".join(phrases)
+-    elif file_pile == "look" and len(file_items) > 1:
+-        reason_text = f"{len(file_items)} hunks"
++    elif file_pile == "look":
++        # Nothing more specific to say, so give the general reason the file is in Look.
++        reason_text = "data changed" if DATA_FILE_RE.search(path) else "changes code; no rule describes the change"
+     else:
+         reason_text = None
+     return file_pile, reason_text
+ 
+ 
+ def _lines_clause(file_items):
++    """Say where a file's changes are, for its row in the report.
++
++    One hunk gives its range: "lines 10-14", or "removed lines 11-12" when the
++    hunk only removes lines. Several hunks give the line each one starts on:
++    new-file lines first, then removed lines. Example: "lines 8, 30; removed lines 41".
++    """
+     lined = [i for i in file_items if i["lines"]]
+     if not lined:
+         return ""
+     if len(lined) == 1:
+-        return f"lines {lined[0]['lines']}"
+-    starts = sorted(_item_start(i) for i in lined)
+-    return "lines " + ", ".join(str(s) for s in starts)
++        label = "removed lines" if lined[0].get("lines_side") == "old" else "lines"
++        return f"{label} {lined[0]['lines']}"
++    parts = []
++    for side, label in (("new", "lines"), ("old", "removed lines")):
++        starts = sorted(_item_start(i) for i in lined if (i.get("lines_side") or "new") == side)
++        if starts:
++            parts.append(label + " " + ", ".join(str(s) for s in starts))
++    return "; ".join(parts)
+ 
+ 
+ # Where a file sits in the reading order, within its pile: the code that
+@@ -1975,8 +2534,12 @@ def _lines_clause(file_items):
+ ROLE_ORDER = ("code", "config", "docs", "tests")
+ 
+ 
+-def file_role(path):
+-    if _is_test_path(path):
++def file_role(path, is_test=False):
++    """Return where a file goes in the reading order: code, config, docs or tests.
++
++    is_test comes from triage, which checks the path against the rules in use.
++    """
++    if is_test:
+         return "tests"
+     if _is_example_path(path) or re.search(r"\.(md|rst|txt)$", path):
+         return "docs"
+@@ -2037,7 +2600,7 @@ def _row_from_file(file_path, file_items):
+         "location": file_path,
+         "reason_lines": [composed] if composed else [],
+         "sort_key": (file_path, 0),
+-        "role": file_role(file_path),
++        "role": file_role(file_path, file_items[0].get("_is_test", False)),
+         "size": _changed_line_count(file_items),
+         "_items": file_items,
+     }
+@@ -2077,7 +2640,7 @@ def _row_from_group(chosen_items):
+         "location": location,
+         "reason_lines": [line1, line2],
+         "sort_key": (label, 0),
+-        "role": file_role(files[0]),
++        "role": file_role(files[0], chosen_items[0].get("_is_test", False)),
+         "size": _changed_line_count(chosen_items),
+         "_items": chosen_items,
+     }
+@@ -2169,7 +2732,7 @@ def render_rows(rows):
+ 
+ 
+ def _skim_header(skims):
+-    n = len(skims)
++    n = _hunk_count(skims)
+     return f"SKIM: {n} {'hunk' if n == 1 else 'hunks'}"
+ 
+ 
+@@ -2190,6 +2753,17 @@ def _task_line(task):
+     return f"Task: {task}" if task else "Task: (not provided -- pass --task to include it)"
+ 
+ 
++def _hunk_count(items):
++    """Count the rows that are hunks.
++
++    A row for a file with no hunks (a rename, a mode change, a binary file)
++    doesn't count.
++
++    Example: one text hunk and one binary row -> 1.
++    """
++    return sum(1 for i in items if i.get("_hunk") is not None)
++
++
+ def _files_hunks_header(n_files, n_hunks, show_groups):
+     file_word = "file" if n_files == 1 else "files"
+     hunk_word = "hunk" if n_hunks == 1 else "hunks"
+@@ -2205,7 +2779,7 @@ def _should_show_groups(n_files, n_hunks, groups_counts):
+ 
+ def render_text(items, task=None):
+     n_files = len({i["file"] for i in items})
+-    n_hunks = len(items)
++    n_hunks = _hunk_count(items)
+     groups_counts, stray_files = _split_groups(items)
+     show_groups = _should_show_groups(n_files, n_hunks, groups_counts)
+ 
+@@ -2236,7 +2810,7 @@ def render_text(items, task=None):
+ 
+ def render_html(items, task=None):
+     n_files = len({i["file"] for i in items})
+-    n_hunks = len(items)
++    n_hunks = _hunk_count(items)
+     groups_counts = _file_groups(items)
+     show_groups = _should_show_groups(n_files, n_hunks, groups_counts)
+     header = _files_hunks_header(n_files, n_hunks, show_groups)
+@@ -2283,12 +2857,12 @@ def render_html(items, task=None):
+ 
+ 
+ def _json_items(items):
+-    return [{k: v for k, v in i.items() if k != "_hunk"} for i in items]
++    return [{k: v for k, v in i.items() if not k.startswith("_")} for i in items]
+ 
+ 
+ def to_json_obj(items, task=None):
+     n_files = len({i["file"] for i in items})
+-    n_hunks = len(items)
++    n_hunks = _hunk_count(items)
+     groups_counts = _file_groups(items)
+     show_groups = _should_show_groups(n_files, n_hunks, groups_counts)
+     groups = [{"label": label, "files": count} for label, count in sorted(groups_counts.items())] if show_groups else []
+@@ -2314,6 +2888,32 @@ def to_json_obj(items, task=None):
+     }
+ 
+ 
++NO_DIFF_MESSAGE = "No diff found in the input."
++
++
++def decode_input(data):
++    """Turn the input bytes into text, and say whether any bytes were bad.
++
++    Bytes that aren't valid UTF-8 become U+FFFD. Returns (text, replaced).
++
++    Example: b"caf\\xe9" -> ("caf\\ufffd", True).
++    """
++    try:
++        return data.decode("utf-8"), False
++    except UnicodeDecodeError:
++        return data.decode("utf-8", errors="replace"), True
++
++
++def _write_stdout(text):
++    """Print text as UTF-8, whatever encoding the terminal uses."""
++    out = getattr(sys.stdout, "buffer", None)
++    if out is None:
++        print(text)
++        return
++    out.write((text + "\n").encode("utf-8"))
++    out.flush()
++
++
+ def main(argv=None):
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("diff_path", nargs="?", default=None, help="path to a diff file; omit to read from stdin")
+@@ -2323,17 +2923,32 @@ def main(argv=None):
+     parser.add_argument("--task", default=None, help="one-line description of the task this diff is for")
+     args = parser.parse_args(argv)
+ 
+-    diff_text = Path(args.diff_path).read_text() if args.diff_path else sys.stdin.read()
++    try:
++        data = Path(args.diff_path).read_bytes() if args.diff_path else getattr(sys.stdin, "buffer", sys.stdin).read()
++    except OSError as e:
++        print(f"Cannot read {args.diff_path}: {e.strerror or e}", file=sys.stderr)
++        return 1
++    diff_text, replaced = decode_input(data if isinstance(data, bytes) else data.encode("utf-8"))
++    if replaced:
++        print("Warning: some bytes in the input aren't valid UTF-8. They were replaced, and the review goes on.", file=sys.stderr)
++
+     rules = load_rules(args.rules)
+-    items = triage(diff_text, rules)
++    try:
++        items = triage(diff_text, rules)
++    except DiffError as e:
++        print(str(e), file=sys.stderr)
++        return 1
++    if not items:
++        print(NO_DIFF_MESSAGE, file=sys.stderr)
++        return 1
+ 
+     if args.html:
+-        Path(args.html).write_text(render_html(items, args.task))
++        Path(args.html).write_text(render_html(items, args.task), encoding="utf-8")
+ 
+     if args.text:
+-        print(render_text(items, args.task))
++        _write_stdout(render_text(items, args.task))
+     else:
+-        print(json.dumps(to_json_obj(items, args.task), indent=2))
++        _write_stdout(json.dumps(to_json_obj(items, args.task), indent=2))
+     return 0
+ 
+ 
+diff --git a/skills/focused-read/rules.json b/skills/focused-read/rules.json
+index 354cbf5..4d65fc9 100644
+--- a/skills/focused-read/rules.json
++++ b/skills/focused-read/rules.json
+@@ -44,6 +44,9 @@
+           {"label": "private key", "pattern": "-----BEGIN [A-Z ]*PRIVATE KEY-----", "real_min_length": 0}
+         ],
+         "fake_markers": ["test", "fake", "dummy", "example", "placeholder", "minted", "xxx"],
++        "outcomes": {
++          "test_secret_value": ["look", "Test credential values."]
++        },
+         "_comment": "A named value is a credential only when it is a quoted string literal, or unquoted in a config/data file. Known key prefixes count anywhere. Values with a fake marker, or far shorter than a real key of their prefix, go to Look."
+       }
+     ]
+@@ -103,7 +106,13 @@
+         "pile": "stop",
+         "reason": "Data deletion statement.",
+         "why": "Delete and truncate statements remove data that may not come back. The pattern does not read a WHERE clause, so it cannot tell a bulk delete from a single row.",
+-        "content": "(?i)(delete\\s+from|truncate\\s+table|\\.destroy_all\\(|\\.objects\\.all\\(\\)\\.delete\\()",
++        "content": "\\.destroy_all\\(|\\.objects\\.all\\(\\)\\.delete\\(",
++        "outside_strings": true,
++        "statement": "delete\\s+from|truncate\\s+table",
++        "path_content": [
++          {"path": "(?i)\\.sql$", "content": "(?i)(delete\\s+from|truncate\\s+table)"}
++        ],
++        "skip_docs": true,
+         "target": "added"
+       },
+       {
+@@ -181,14 +190,16 @@
+         "pile": "skim",
+         "reason": "Test file.",
+         "why": "A test that asserts less or is deleted can pass while the code is wrong; a new one shows what the change claims; other test edits follow the code.",
+-        "path": "(^|/)(tests?|__tests__|specs?|testing)/|(^|/|[._-])(?i:tests?|specs?)[._-][^/]*$|[a-z0-9](Tests?|Spec)[._-][^/]*$",
++        "path": "(^|/)(tests?|__tests__|specs?|testing)/|(^|/|[._-])(?i:tests?|specs?)[._][^/]*$|[a-z0-9](Tests?|Spec)[._-][^/]*$",
+         "outcomes": {
+           "removed_assertion": ["stop", "An assertion was removed or changed."],
+           "removed_test_function": ["stop", "A test function was deleted."],
+           "deleted_test_file": ["stop", "Test file deleted."],
+-          "new_test_function": ["look", "New test functions added."]
++          "new_test_function": ["look", "New test functions added."],
++          "new_assertion": ["look", "New assertions added."],
++          "new_test_file": ["look", "New file in tests."]
+         },
+-        "function_pattern": "^\\s*(def test_\\w+|(async\\s+)?fn test_\\w+|#\\[([\\w:]+::)?test\\]|it\\(|test\\(|describe\\(|func Test\\w+|@Test\\b)",
++        "function_pattern": "^\\s*(def test_\\w+|(async\\s+)?fn test_\\w+|#\\[([\\w:]+::)?test(\\([^)]*\\))?\\]|it\\(|test\\(|describe\\(|func Test\\w+|@Test\\b)",
+         "assert_pattern": "^\\s*assert\\b|assert\\s*\\(|assert\\.\\w|self\\.assert\\w+\\(|expect\\s*\\(|\\.toBe\\b|\\.toEqual\\b|\\.toThrow\\b|\\.toHaveLength\\b|\\.toHaveBeen\\w*|\\.not\\.|\\.toMatch\\b|\\.toContain\\b|\\.resolves\\b|\\.rejects\\b"
+       }
+     ]
+@@ -220,7 +231,10 @@
+         "pile": "look",
+         "reason": "A broad exception handler was added.",
+         "why": "A catch-all handler can swallow errors it was never meant to.",
+-        "content": "(except\\s*(Exception)?\\s*:|catch\\s*\\(\\s*(Exception|Error|\\w*Throwable)\\s*\\)|catch\\s*\\{)",
++        "content": "\\bexcept\\s*(?:(?:Base)?Exception(?:\\s+as\\s+\\w+)?)?\\s*:|\\bcatch\\s*\\(\\s*(?:Exception|Error|\\w*Throwable)(?:\\s+[A-Za-z_$][\\w$]*)?\\s*\\)|\\bcatch\\s*\\{",
++        "path_content": [
++          {"path": "\\.(js|jsx|mjs|cjs|ts|tsx)$", "content": "\\bcatch\\s*\\(\\s*[A-Za-z_$][\\w$]*\\s*\\)"}
++        ],
+         "target": "added"
+       }
+     ]
+@@ -248,7 +262,7 @@
+         "pile": "skim",
+         "reason": "Documentation file.",
+         "why": "Documentation does not run.",
+-        "path": "\\.(md|rst|txt)$"
++        "path": "\\.(md|rst)$|(^|/)docs/.*\\.txt$|(^|/)(?i:readme|changelog)[^/]*\\.txt$"
+       }
+     ]
+   }

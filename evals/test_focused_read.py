@@ -160,7 +160,7 @@ def test_new_function_reason_captures_function_name():
     diff_text = (CASES_DIR / "03-look-new-discount-function" / "change.diff").read_text()
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "add discount helper")
-    assert "new function apply_percentage_discount() added, lines 15-21" in out
+    assert "adds apply_percentage_discount(), lines 15-21" in out
 
 
 def test_new_test_function_reason():
@@ -264,7 +264,7 @@ THING_DIFF = (
 
 def test_grouped_row_keeps_every_new_function_name():
     out = " ".join(focused_read.render_text(triage_diff(THING_DIFF), "add alpha and beta").split())
-    assert "new functions alpha() and beta() added" in out
+    assert "adds alpha() and beta()" in out
 
 
 def test_grouped_row_keeps_describer_reason_case():
@@ -325,12 +325,10 @@ def test_split_suggestion_fires_on_large_multi_area_diff():
     assert "(root)" not in out
     assert all(g["files"] >= 2 for g in obj["groups"])
     assert len(obj["groups"]) == 2
-    # the only stray, db/migrations/0142_reminders.py, is itself a Stop
-    # hunk, so it already has its own row in READ IN THIS ORDER -- it must
-    # not also be repeated in a "plus N other files" footnote, and since
-    # it was the only stray, the footnote must be omitted entirely.
+    # Every file is counted once: the lone migration is in no group, so the
+    # split names it, even though it also has its own row.
     assert "STOP  db/migrations/0142_reminders.py" in out
-    assert "plus" not in out
+    assert "plus 1 top-level file: db/migrations/0142_reminders.py" in out
 
 
 def test_split_grouping_matches_real_project_shape():
@@ -402,11 +400,10 @@ def test_split_grouping_matches_real_project_shape():
 def test_strays_become_footnote_not_root_group():
     """engine/src (many files), engine/src/prompts (2 files), and two
     unrelated strays (a cli test and a changelog) must produce two coherent
-    lettered groups -- never a "(root)" group, and never a stray shown as
-    its own single-file group. The cli test is itself a Look hunk (a new
-    test function), so it earns its own row in READ IN THIS ORDER and must
-    not be repeated in the footnote; only the changelog, which is Skim and
-    so never appears in the read list, remains in the footnote.
+    lettered groups, never a "(root)" group, and never a stray shown as
+    its own single-file group. Both strays are named in the footnote, the
+    cli test too although it also has its own row: the split counts every
+    file once.
     """
     parts = []
     for i in range(1, 12):
@@ -462,24 +459,22 @@ def test_strays_become_footnote_not_root_group():
     assert "CHANGELOG.md (1 file)" not in out
     assert "test_cli.py (1 file)" not in out
     assert "(root)" not in out
-    # the cli test already has its own row, so it must not also be named in
-    # the footnote -- only the changelog (Skim, never in the read list) is
-    # left, so "other files" drops to singular and names only CHANGELOG.md.
+    # Every file is counted once: the two files in no group are both named,
+    # by their paths, even though the cli test also has its own row.
     assert "LOOK  cli/test_cli.py" in out
-    assert "plus 1 other file: CHANGELOG.md" in out
+    assert "plus 2 top-level files: CHANGELOG.md, cli/test_cli.py" in out
 
     first = focused_read.render_text(items, "ship the cli")
     second = focused_read.render_text(items, "ship the cli")
     assert first == second, "the footnote must render byte-identical text every time"
 
 
-def test_footnote_excludes_a_file_already_in_the_read_list():
+def test_footnote_names_every_file_in_no_group():
     """engine/src (coherent group), engine/src/prompts (coherent group),
     apps/cli/src/stages.test.ts (a Stop hunk, and a stray since it has no
-    sibling in its directory), and CHANGELOG.md (a genuine stray, Skim, no
-    sibling either). stages.test.ts must show up as its own STOP row and
-    must NOT also be named in the footnote; CHANGELOG.md, which never
-    appears in the read list, is the only file left in the footnote.
+    sibling in its directory), and CHANGELOG.md (a stray, Skim, no sibling
+    either). stages.test.ts shows up as its own STOP row and is also named
+    in the footnote, so the split counts all 14 files.
     """
     parts = []
     for i in range(1, 11):
@@ -530,9 +525,7 @@ def test_footnote_excludes_a_file_already_in_the_read_list():
     assert "engine/src/ (10 files)" in out
     assert "engine/src/prompts/ (2 files)" in out
     assert "STOP  apps/cli/src/stages.test.ts" in out
-    # the footnote names only CHANGELOG.md -- if stages.test.ts had leaked
-    # back in, this line would instead read "plus 2 other files: ...".
-    assert "plus 1 other file: CHANGELOG.md" in out
+    assert "plus 2 top-level files: CHANGELOG.md, apps/cli/src/stages.test.ts" in out
 
     # the never-miss-a-stop invariant holds even though the file is also a
     # stray that got excluded from the footnote.
@@ -999,7 +992,7 @@ def test_grouped_row_merges_changed_names_across_hunks():
 def test_grouped_row_caps_new_function_names():
     body = [" "] + [f"+function f{i}() {{}}" for i in range(6)]
     diff = _file("src/a.ts", _hunk_at(10, body))
-    assert _row(diff).startswith("new functions f0(), f1(), f2() and 3 more added")
+    assert _row(diff).startswith("adds f0(), f1(), f2() and 3 more functions")
 
 
 def test_test_file_helpers_are_not_listed():
@@ -2351,7 +2344,7 @@ def test_row_lists_new_starts_then_removed_starts():
     added = _raw_diff("src/x.py", "@@ -10,1 +10,2 @@", ["+x_10 = 1", " keep = 0"])
     removed = "@@ -40,3 +41,1 @@\n" + " keep = 0\n-gone_41 = 1\n-gone_42 = 2\n"
     one_each = _raw_diff("src/x.py", "@@ -10,1 +10,2 @@", ["+x_10 = 1", " keep = 0"]) + removed
-    assert _row(one_each).endswith("lines 10; removed lines 41")
+    assert _row(one_each).endswith("line 10; removed lines 41-42")
     assert _row(added).endswith("line 10")
 
 
@@ -2629,8 +2622,13 @@ def test_payments_module_is_a_stop_even_for_a_comment_edit():
     assert _rule_and_pile(diff) == ("payments_module", "stop")
 
 
-def test_deploy_config_is_a_stop():
+def test_ci_config_is_a_stop():
     diff = _one_hunk(".github/workflows/x.yml", ["-    runs-on: ubuntu-22.04", "+    runs-on: ubuntu-latest"])
+    assert _rule_and_pile(diff) == ("ci_config", "stop")
+
+
+def test_deploy_config_is_a_stop():
+    diff = _one_hunk("Dockerfile", ["-FROM python:3.11", "+FROM python:3.12"])
     assert _rule_and_pile(diff) == ("deploy_config", "stop")
 
 
@@ -2929,3 +2927,159 @@ def test_no_output_contains_an_em_dash_or_en_dash():
         text = (REPO_ROOT / ".github" / "workflows" / workflow).read_text()
         for dash in DASHES:
             assert dash not in text, f"{workflow} has U+{ord(dash):04X}"
+
+
+# ---------------------------------------------------------------------------
+# A short report on a large change: pull requests #18 to #21 together.
+# ---------------------------------------------------------------------------
+
+
+PRS_18_TO_21 = CASES_DIR / "21-stop-riverbed-prs-18-to-21"
+
+PRS_18_TO_21_SPLIT = """\
+17 files, 111 hunks. Consider splitting it:
+  a. .github/ (3 files)
+  b. evals/ (4 files)
+  c. skills/focused-read/ (4 files)
+  d. .claude-plugin/ (2 files)
+  plus 4 top-level files: CHANGELOG.md, CONTRIBUTING.md, README.md, docs/about.md"""
+
+PRS_18_TO_21_ROWS = """\
+READ IN THIS ORDER
+  Stops first. Within each pile: code, then config, docs and tests.
+   1. STOP  .github/workflows/focused-read.yml    CI configuration, lines 41, 84, 126
+   2. STOP  .github/workflows/size-check.yml      CI configuration, lines 73, 94
+   3. STOP  evals/test_focused_read.py            assertions removed or changed;
+                                                  a credential-looking value was added (ghp_ key),
+                                                  lines 162, 218, 663, 698, 773 +10 more
+   4. LOOK  skills/focused-read/focused_read.py   adds changed_lines(), _unquote_git_path(), _strip_prefix()
+                                                  and 20 more functions;
+                                                  changes has_credential_content, detect_drop_column,
+                                                  detect_formatting_only and 5 more, lines 48, 125, 190, 383, 451 +46 more
+   5. LOOK  skills/focused-read/rules.json        changes JSON values, lines 47, 109, 193, 234, 265
+   6. LOOK  .claude-plugin/marketplace.json       changes JSON values, line 12
+   7. LOOK  .claude-plugin/plugin.json            changes JSON values, line 3
+   8. LOOK  evals/test_focused_read_workflow.py   new tests, lines 1-206
+   9. LOOK  evals/test_docs.py                    new tests, lines 1-112
+  10. LOOK  evals/test_size_check.py              new tests, lines 1-71"""
+
+
+def _prs_18_to_21_report():
+    items = triage_diff((PRS_18_TO_21 / "change.diff").read_text())
+    return focused_read.render_text(items, (PRS_18_TO_21 / "task.txt").read_text().strip())
+
+
+def _row_blocks(report):
+    """Each READ IN THIS ORDER row of a text report, as its list of lines."""
+    if "READ IN THIS ORDER\n" not in report:
+        return []
+    section = report.split("READ IN THIS ORDER\n", 1)[1].split("\n\n", 1)[0]
+    blocks = []
+    for line in section.splitlines():
+        if re.match(r"^\s+\d+\. (STOP|LOOK) ", line):
+            blocks.append([line])
+        elif blocks:
+            blocks[-1].append(line)
+    return blocks
+
+
+def test_prs_18_to_21_report_matches_the_expected_rows_and_split():
+    report = _prs_18_to_21_report()
+    assert PRS_18_TO_21_SPLIT in report
+    assert PRS_18_TO_21_ROWS + "\n\nSKIM: 30 hunks" in report
+
+
+def test_no_row_wraps_past_four_lines():
+    reports = [_prs_18_to_21_report()]
+    reports += [
+        focused_read.render_text(triage_diff((case / "change.diff").read_text()), "a task")
+        for case in discover_cases()
+    ]
+    for report in reports:
+        for block in _row_blocks(report):
+            assert len(block) <= focused_read.MAX_ROW_LINES, "\n".join(block)
+
+
+def test_row_names_at_most_three_of_a_kind_and_five_line_numbers():
+    hunks = [_hunk_at(10 + 30 * i, [" ", f"+def helper_{i}(x):", f"+    return x + {i}"]) for i in range(8)]
+    row = _row(_file("src/many.py", *hunks))
+    assert row == "adds helper_0(), helper_1(), helper_2() and 5 more functions, lines 11, 41, 71, 101, 131 +3 more"
+
+
+def test_near_identical_phrases_fold_into_the_changes_count():
+    hunks = [
+        _hunk_at(10 + 30 * i, [f" def {name}(items):", "-    return len(items)", "+    return _hunk_count(items)"])
+        for i, name in enumerate(["render_text", "render_html", "skim_header"])
+    ]
+    row = _row(_file("src/report.py", *hunks))
+    assert "now calls" not in row
+    assert row.startswith("changes render_text, render_html and skim_header,")
+
+
+def test_one_specific_phrase_stays():
+    row = _row(_file("src/report.py", _hunk_at(10, [" def render(items):", "-    return len(items)", "+    return count(items)"])))
+    assert row.startswith("render now calls count instead of len,")
+
+
+def test_row_names_one_or_two_matched_identifiers():
+    one = _one_hunk("src/client.py", [" def call(api):", "-    api.get(url)", "+    api.get(url, token=accessToken)"])
+    two = _one_hunk("src/client.py", [" def call(api):", "-    api.get(url)", "+    api.get(url, accessToken, sessionCookie)"])
+    assert _row(one).startswith("references authentication or credentials, matched `accessToken`,")
+    assert "matched `accessToken` and `sessionCookie`" in _row(two)
+
+
+def test_a_reason_keeps_the_case_of_an_acronym():
+    diff = _one_hunk(".github/workflows/x.yml", ["-    runs-on: ubuntu-22.04", "+    runs-on: ubuntu-latest"])
+    assert _row(diff).startswith("CI configuration,")
+    assert focused_read._lower_first("Changes JSON values") == "changes JSON values"
+    assert focused_read._lower_first("IPC transport") == "IPC transport"
+
+
+def test_broad_except_does_not_match_prose_in_markdown():
+    diff = _one_hunk("CHANGELOG.md", [" ## 0.9.0", "+- A bare `except Exception:` no longer hides a parse error."])
+    assert _rule_and_pile(diff) == ("docs", "skim")
+    code = _one_hunk("src/app.py", [" try:", "     run()", "+except Exception:", "+    pass"])
+    assert _rule_and_pile(code) == ("broad_except", "look")
+
+
+def test_drop_column_does_not_match_sql_in_a_test_file():
+    sql = "+    run('ALTER TABLE orders DROP COLUMN legacy_sku')"
+    assert "drop_column" not in all_rules_fired(triage_diff(_one_hunk("tests/test_migrate.py", [" def test_x():", sql])))
+    assert "drop_column" in all_rules_fired(triage_diff(_one_hunk("src/migrate.py", [" def up():", sql])))
+    call = "+    migrations.RemoveField(model_name='order', name='legacy_sku')"
+    assert "drop_column" in all_rules_fired(triage_diff(_one_hunk("tests/test_migrate.py", [" def test_x():", call])))
+
+
+def test_deleting_a_whole_definition_is_not_a_credential_change():
+    deleted = _one_hunk("src/detect.py", [
+        "     return found",
+        " ",
+        "-def has_credential_content(hunk, rules):",
+        "-    return bool(credential_matches(hunk, rules))",
+        "-",
+        " ",
+        " def other():",
+    ])
+    assert "auth_content" not in all_rules_fired(triage_diff(deleted))
+    # Removing a credential check from a function that stays is still a match.
+    kept = _one_hunk("src/views.py", [
+        " def view(request):",
+        "-    if not check_password(request.user, request.password):",
+        "-        raise Forbidden()",
+        "     return render(request)",
+    ])
+    assert "auth_content" in all_rules_fired(triage_diff(kept))
+
+
+def test_split_counts_every_file():
+    items = triage_diff((PRS_18_TO_21 / "change.diff").read_text())
+    groups, others = focused_read._split_groups(items, focused_read.build_rows(items))
+    assert sum(count for _, count in groups) + len(others) == len({i["file"] for i in items})
+    assert (".github/", 3) in groups
+
+
+def test_one_removed_hunk_says_line_and_several_say_lines():
+    one = _file("src/x.py", _hunk_at(10, [" a = 1", "+b = 2"]), _hunk_at(620, [" c = 1", "-d = 2", " e = 3"]))
+    assert _row(one).endswith("line 11; removed line 621")
+    two = _file("src/x.py", _hunk_at(10, [" a = 1", "+b = 2"]), _hunk_at(620, [" c = 1", "-d = 2"]), _hunk_at(820, [" c = 1", "-f = 2"]))
+    assert _row(two).endswith("line 11; removed lines 621, 821")

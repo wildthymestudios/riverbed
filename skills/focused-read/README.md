@@ -16,7 +16,7 @@ A Stop means "slow down and read this part yourself." It is never a
 verdict on the code.
 
 A real run looks like this (the `What this change does:` block is the
-agent's contribution; everything from `4 files, 5 hunks.` down is the
+agent's contribution; everything from `4 files changed in 5 places.` down is the
 script's unedited output):
 
 ```
@@ -31,15 +31,13 @@ Outside the stated task:
 - Drops the test's check that a sent reminder has a user
   - tests/test_client.py
 
-4 files, 5 hunks.
+4 files changed in 5 places.
 
 READ IN THIS ORDER
   1. STOP  tests/test_client.py   assertions removed or changed, removed line 6
   2. LOOK  src/notify/client.py   adds send_batch(), lines 11-18
 
-SKIM: 3 hunks
-  imports  2
-  docs     1
+Skim: imports in __init__.py and client.py, docs in README.md.
 ```
 
 Line ranges cover the lines that changed. `lines 11-18` counts in the new
@@ -48,7 +46,8 @@ the old file. A change to one line reads `line 12`. A file with several
 changes gives the line each one starts on. A row names at most three
 functions or matches of one kind and five line numbers, then says how
 many more there are (`and 6 more`, `+46 more`), and wraps to at most four
-lines.
+lines. The last line says what can be skimmed, by kind, naming up to
+three files of each.
 
 ## What makes a Stop
 

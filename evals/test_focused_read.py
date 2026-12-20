@@ -763,13 +763,7 @@ def test_skim_category_counts():
     )
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "cleanup")
-    assert out.endswith(
-        "SKIM: 3 hunks\n"
-        "  imports   1\n"
-        "  lockfile  1\n"
-        "  docs      1\n"
-        "  renames   1"
-    )
+    assert out.endswith("\n\nSkim: imports in mod.py, docs in README.md, lockfiles in package-lock.json, renames in new_name.py.")
 
     json_obj = focused_read.to_json_obj(items, "cleanup")
     assert json_obj["skim_categories"] == {"imports": 1, "lockfile": 1, "docs": 1, "renames": 1}
@@ -1536,12 +1530,16 @@ def test_read_order_puts_code_others_use_first_then_bigger_changes():
     assert _order(small_used + big_unused + user) == ["src/a_registry.ts", "src/b_other.ts", "src/c_user.ts"]
 
 
-def test_long_read_list_explains_its_order():
-    diff = "".join(_file(f"src/m{i}.py", _hunk_at(10, [f" def f{i}():", "-    return 0", f"+    return {i + 1}"])) for i in range(6))
-    out = focused_read.render_text(triage_diff(diff), "many small edits")
-    assert "code, then config, docs and tests" in out
-    short = "".join(_file(f"src/m{i}.py", _hunk_at(10, [f" def f{i}():", "-    return 0", "+    return 1"])) for i in range(2))
-    assert "code, then config, docs and tests" not in focused_read.render_text(triage_diff(short), "two edits")
+def test_read_order_has_no_note_in_any_output():
+    diff = "".join(_file(f"src/m{i}.py", _hunk_at(10, [f" def f{i}():", "-    return 0", f"+    return {i + 1}"])) for i in range(12))
+    items = triage_diff(diff)
+    text = focused_read.render_text(items, "many small edits")
+    assert "READ IN THIS ORDER\n   1. LOOK  " in text
+    page = focused_read.render_html(items, "many small edits")
+    assert "<h2>Read in this order</h2><ol>" in page
+    for out in (text, page):
+        assert "Stops first" not in out and "Within each pile" not in out
+    assert focused_read.to_json_obj(items)["note"] is None
 
 
 def test_generated_marker_must_be_a_comment():
@@ -2058,15 +2056,15 @@ def test_reports_count_files_and_actual_hunks(tmp_path):
     items = triage_diff(patch)
     # 6 files, one of them an empty deleted file. Only the two text edits are hunks.
     assert len(items) == 6 and sum(1 for i in items if i["_hunk"] is not None) == 2
-    header = "6 files, 2 hunks."
+    header = "6 files changed in 2 places."
     assert header in focused_read.render_text(items)
     assert header in focused_read.render_html(items)
     obj = focused_read.to_json_obj(items)
     assert len({i["file"] for i in obj["items"]}) == 6 and sum(1 for i in obj["items"] if i["lines"]) == 2
     rows = {r["location"]: r for r in obj["read_order"]}
     assert "100755" in rows["a b/run it.sh"]["reason"] and "empty file" in rows["a b/empty file.py"]["reason"].lower()
-    # A file with no hunks counts as a file but not as a hunk.
-    assert "1 file, 0 hunks." in focused_read.render_text(triage_diff(_mode_patch()))
+    # A file with no hunks counts as a file but not as a place.
+    assert "1 file changed." in focused_read.render_text(triage_diff(_mode_patch()))
 
 
 @pytest.mark.parametrize("extra", [[], ["--text"], ["--text", "--html", "out.html"]])
@@ -2145,7 +2143,7 @@ def test_documented_worktree_route_reviews_staged_and_new_files(tmp_path):
     _write(repo, "skip.log", "ignored\n")
     out = _shell(WORKTREE_ROUTE, repo, tmp_path)
     assert "staged.py" in out and "brand_new.py" in out and "skip.log" not in out and "plain.py" not in out
-    assert "2 files, 2 hunks." in out
+    assert "2 files changed in 2 places." in out
 
 
 @needs_git
@@ -2159,7 +2157,7 @@ def test_documented_branch_route_reviews_committed_changes(tmp_path):
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "change")
     out = _shell(BRANCH_ROUTE.replace("origin/main", "base"), repo, tmp_path)
-    assert "a.py" in out and "b.py" in out and "2 files, 2 hunks." in out
+    assert "a.py" in out and "b.py" in out and "2 files changed in 2 places." in out
 
 
 @needs_git
@@ -2273,10 +2271,10 @@ def test_metadata_only_skim_is_not_counted_as_a_hunk():
     patch = "diff --git a/old.py b/new.py\nsimilarity index 100%\nrename from old.py\nrename to new.py\n"
     items = triage_diff(patch)
     text = focused_read.render_text(items)
-    assert "1 file, 0 hunks." in text
-    assert text.splitlines()[-2:] == ["SKIM: 0 hunks", "  renames  1"]
+    assert "1 file changed." in text
+    assert text.splitlines()[-1] == "Skim: renames in new.py."
     page = focused_read.render_html(items)
-    assert "1 file, 0 hunks." in page and "SKIM: 0 hunks" in page and "renames 1" in page
+    assert "1 file changed." in page and "Skim: renames in new.py." in page
 
 
 # ---------------------------------------------------------------------------
@@ -2405,7 +2403,7 @@ def test_one_line_range_says_line_and_longer_range_says_lines():
     items = triage_diff(one)
     assert items[0]["lines"] == "11-11"
     text = focused_read.render_text(items)
-    assert " line 11\n" in text and "11-11" not in text
+    assert text.endswith(" line 11") and "11-11" not in text
     html_out = focused_read.render_html(items)
     assert "line 11" in html_out and "11-11" not in html_out
     reason = focused_read.to_json_obj(items)["read_order"][0]["reason"]
@@ -2937,7 +2935,7 @@ def test_no_output_contains_an_em_dash_or_en_dash():
 PRS_18_TO_21 = CASES_DIR / "21-stop-riverbed-prs-18-to-21"
 
 PRS_18_TO_21_SPLIT = """\
-17 files, 111 hunks. Consider splitting it:
+17 files changed in 111 places. Consider splitting it:
   a. .github/ (3 files)
   b. evals/ (4 files)
   c. skills/focused-read/ (4 files)
@@ -2946,7 +2944,6 @@ PRS_18_TO_21_SPLIT = """\
 
 PRS_18_TO_21_ROWS = """\
 READ IN THIS ORDER
-  Stops first. Within each pile: code, then config, docs and tests.
    1. STOP  .github/workflows/focused-read.yml    CI configuration, lines 41, 84, 126
    2. STOP  .github/workflows/size-check.yml      CI configuration, lines 73, 94
    3. STOP  evals/test_focused_read.py            assertions removed or changed;
@@ -2986,7 +2983,7 @@ def _row_blocks(report):
 def test_prs_18_to_21_report_matches_the_expected_rows_and_split():
     report = _prs_18_to_21_report()
     assert PRS_18_TO_21_SPLIT in report
-    assert PRS_18_TO_21_ROWS + "\n\nSKIM: 30 hunks" in report
+    assert PRS_18_TO_21_ROWS + "\n\nSkim: " in report
 
 
 def test_no_row_wraps_past_four_lines():
@@ -3076,6 +3073,8 @@ def test_split_counts_every_file():
     groups, others = focused_read._split_groups(items, focused_read.build_rows(items))
     assert sum(count for _, count in groups) + len(others) == len({i["file"] for i in items})
     assert (".github/", 3) in groups
+    others = focused_read._others_line([f"top{i}.md" for i in range(7)])
+    assert others == "plus 7 top-level files: top0.md, top1.md, top2.md, top3.md, top4.md and 2 more"
 
 
 def test_one_removed_hunk_says_line_and_several_say_lines():
@@ -3083,3 +3082,28 @@ def test_one_removed_hunk_says_line_and_several_say_lines():
     assert _row(one).endswith("line 11; removed line 621")
     two = _file("src/x.py", _hunk_at(10, [" a = 1", "+b = 2"]), _hunk_at(620, [" c = 1", "-d = 2"]), _hunk_at(820, [" c = 1", "-f = 2"]))
     assert _row(two).endswith("line 11; removed lines 621, 821")
+
+
+def test_skim_line_names_files_by_kind_in_at_most_two_lines():
+    report = _prs_18_to_21_report()
+    skim = report.split("\n\n")[-1]
+    assert skim == (
+        "Skim: imports and comments in focused_read.py, docs in pull_request_template.md, CHANGELOG.md,\n"
+        "  CONTRIBUTING.md and 4 more files, other changes in test_focused_read.py."
+    )
+    many = "".join(_file(f"pkg{i}/mod.py", _hunk_at(1, ["-import os", "+import sys"])) for i in range(40))
+    many += "".join(_file(f"docs/page{i}.md", _hunk_at(1, ["-old", "+new"])) for i in range(40))
+    text = focused_read.render_text(triage_diff(many))
+    assert len(text.split("\n\n")[-1].splitlines()) <= focused_read.SKIM_MAX_LINES
+    assert "Skim:" not in focused_read.render_text(triage_diff(_one_hunk("src/a.py", [" a = 1", "-b = 2", "+b = 3"])))
+
+
+def test_no_output_says_hunk():
+    diffs = [(case / "change.diff").read_text() for case in discover_cases()]
+    for diff in diffs:
+        items = triage_diff(diff)
+        for out in (focused_read.render_text(items, "a task"), html.unescape(focused_read.render_html(items, "a task"))):
+            assert "hunk" not in out.lower().replace("_hunk", "")
+    with pytest.raises(focused_read.DiffError) as err:
+        focused_read.parse_diff("diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n context\n")
+    assert "hunk" not in str(err.value).lower()

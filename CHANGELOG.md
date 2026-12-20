@@ -74,7 +74,7 @@ All notable changes to Riverbed are listed here. The format follows
   most five line numbers, then "+N more". A row wraps to at most four
   lines; when it would need more, it lists fewer names, then fewer line
   numbers. On pull requests #18 to #21 together, the longest row went from
-  14 lines to 4 and the report from 42 lines to 32.
+  14 lines to 4 and the report from 42 lines to 28.
 - focused-read: when a file has several changes described the same way
   ("render_text now calls _hunk_count instead of len" and the same for two
   more functions), the row names those functions in its "changes ..."
@@ -92,8 +92,22 @@ All notable changes to Riverbed are listed here. The format follows
   files)`. Files in no group are listed by path after the groups, as
   "plus 4 top-level files: ...", even when they also have a row. Groups
   are listed in reading order. The HTML report lists those files too.
-- focused-read: the note under READ IN THIS ORDER is one line: "Stops
-  first. Within each pile: code, then config, docs and tests."
+- focused-read: the note under READ IN THIS ORDER ("Stops first. Within
+  each pile: ...") is gone from the text report, the pull request comment
+  and the HTML report. The rows follow the heading directly, in the same
+  order as before. JSON keeps its `note` key, now always null.
+- focused-read: the SKIM block ("SKIM: 3 hunks" and a count per kind) is
+  one line that says what can be skimmed and where, by kind, naming up to
+  three files of each: "Skim: imports in __init__.py and client.py, docs
+  in README.md." Kinds that cover the same files share a name ("imports
+  and comments in focused_read.py"). It wraps to at most two lines, naming
+  fewer files when it would need more, and is left out when nothing is
+  Skim. The HTML report shows the same line. JSON `skim_categories` is
+  unchanged.
+- focused-read: reports no longer say "hunks". The first line reads "17
+  files changed in 111 places." (or "1 file changed." when no lines show),
+  in text, HTML and the pull request comment, and the two errors about a
+  malformed diff say "change" and "line" instead. JSON keys are unchanged.
 - focused-read: `deploy_config` is split in two. GitHub Actions workflows,
   `.circleci/config.yml` and a Jenkinsfile are `ci_config`, "CI
   configuration"; a Dockerfile and `docker-compose.yml` stay

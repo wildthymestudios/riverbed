@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sort the hunks of a unified diff into Skim, Look, and Stop piles.
+"""Sort the changes in a unified diff into Skim, Look, and Stop piles.
 
 Usage:
     git add -N . && git diff --no-color --src-prefix=a/ --dst-prefix=b/ HEAD | python3 focused_read.py --text
@@ -13,7 +13,7 @@ merge diff.
 
 Standard library only. See rules.json for the rules this script applies,
 and SKILL.md for how an agent is expected to use the output. Everything
-below "N files, M hunks." is deterministic: counting, grouping, and
+below "N files changed in M places." is deterministic: counting, grouping, and
 text-matching against the diff. Nothing here guesses at intent.
 """
 import sys
@@ -461,7 +461,7 @@ def parse_diff(text):
                 i += 1
             if not added and not removed:
                 raise DiffError(
-                    f'The hunk "{line[:80]}" in {current.path} has no added or removed lines. '
+                    f'The change at "{line[:80]}" in {current.path} has no added or removed lines. '
                     f"The diff may be cut short. Make it again with: git diff {PATCH_FLAGS}"
                 )
             end_line = new_start + max(new_count - 1, 0)
@@ -475,7 +475,7 @@ def parse_diff(text):
             continue
         if line.startswith("@@"):
             raise DiffError(
-                f'Can\'t read the hunk header "{line[:80]}" in {current.path}. '
+                f'Can\'t read the line "{line[:80]}" in {current.path}. '
                 f"Make the diff again with: git diff {PATCH_FLAGS}"
             )
         i += 1
@@ -2388,10 +2388,20 @@ def _files_in_read_order(rows):
     return order
 
 
+# How many files in no group the split names before it says "and N more".
+OTHER_FILES_LISTED = 5
+
+
 def _others_line(other_files):
+    """The split's line for the files in no group: their count, then up to OTHER_FILES_LISTED paths.
+
+    Example: ["CHANGELOG.md", "docs/about.md"] -> "plus 2 top-level files: CHANGELOG.md, docs/about.md".
+    """
     n = len(other_files)
     word = "file" if n == 1 else "files"
-    return f"plus {n} top-level {word}: {', '.join(other_files)}"
+    listed = ", ".join(other_files[:OTHER_FILES_LISTED])
+    more = f" and {n - OTHER_FILES_LISTED} more" if n > OTHER_FILES_LISTED else ""
+    return f"plus {n} top-level {word}: {listed}{more}"
 
 
 def _group_letters(n):
@@ -2915,13 +2925,6 @@ def _mark_used_elsewhere(rows):
         r["used_elsewhere"] = bool(defined) and any(defined & u for j, u in enumerate(used) if j != i)
 
 
-# Said under READ IN THIS ORDER when the list is long enough for the order to matter.
-ORDER_NOTE = "Stops first. Within each pile: code, then config, docs and tests."
-
-
-ORDER_NOTE_MIN_ROWS = 6
-
-
 # ============================================================================
 # OUTPUT
 #
@@ -2999,22 +3002,83 @@ def render_rows(rows):
     return lines
 
 
-def _skim_header(skims):
-    n = _hunk_count(skims)
-    return f"SKIM: {n} {'hunk' if n == 1 else 'hunks'}"
+# How each kind of Skim change reads on the Skim line, in the order it is listed.
+SKIM_KIND_WORDS = {
+    "imports": "imports",
+    "comments": "comments",
+    "docs": "docs",
+    "formatting": "formatting",
+    "generated": "generated files",
+    "lockfile": "lockfiles",
+    "renames": "renames",
+    "other": "other changes",
+}
 
 
-def _skim_categories(skims):
-    """(category, count) pairs in SKIM_CATEGORY_ORDER, empty categories left out."""
-    cats = Counter(skim_category(i) for i in skims)
-    return [(cat, cats[cat]) for cat in SKIM_CATEGORY_ORDER if cats.get(cat)]
+# The Skim line wraps at this width, to at most SKIM_MAX_LINES lines.
+SKIM_WRAP_WIDTH = 100
+SKIM_MAX_LINES = 2
 
 
-def _skim_lines(skims):
-    """The SKIM header, then one indented line per category with its count."""
-    pairs = _skim_categories(skims)
-    width = max((len(cat) for cat, _ in pairs), default=0)
-    return [_skim_header(skims)] + [f"  {cat.ljust(width)}  {count}" for cat, count in pairs]
+def _skim_files_by_kind(skims):
+    """[(kind words, files)] in SKIM_KIND_WORDS order. Kinds that cover the
+    same files share one entry: ("comments and docs", [...]).
+    """
+    by_kind = {}
+    for item in skims:
+        files = by_kind.setdefault(skim_category(item), [])
+        if item["file"] not in files:
+            files.append(item["file"])
+    merged = []
+    for kind in SKIM_KIND_WORDS:
+        if kind not in by_kind:
+            continue
+        files = sorted(by_kind[kind])
+        same = next((m for m in merged if m[1] == files), None)
+        if same:
+            same[0].append(SKIM_KIND_WORDS[kind])
+        else:
+            merged.append(([SKIM_KIND_WORDS[kind]], files))
+    return [(_join_names(words, limit=len(words)), files) for words, files in merged]
+
+
+def _file_names(paths, all_paths):
+    """A file's name, or its path when another file in all_paths has the same name."""
+    names = Counter(Path(p).name for p in all_paths)
+    return [Path(p).name if names[Path(p).name] == 1 else p for p in paths]
+
+
+def _skim_line(skims):
+    """One sentence that says what can be skimmed, by kind, naming the files:
+    "Skim: imports in main.py and db.py, docs in README.md." Up to three
+    files per kind, then "and N more files"; fewer, down to just a count,
+    when the line would wrap past SKIM_MAX_LINES lines. None when nothing
+    is Skim.
+
+    Example: imports in 2 files and docs in 20 -> "Skim: imports in a.py
+    and b.py, docs in CHANGELOG.md, README.md, about.md and 17 more files."
+    """
+    kinds = _skim_files_by_kind(skims)
+    if not kinds:
+        return None
+    all_files = sorted({i["file"] for i in skims})
+    for limit in (3, 2, 1, 0):
+        parts = []
+        for words, files in kinds:
+            names = _file_names(files, all_files)
+            if limit == 0 and len(names) > 1:
+                listed = f"{len(names)} files"
+            elif len(names) > max(limit, 1):
+                more = len(names) - max(limit, 1)
+                listed = f"{', '.join(names[:max(limit, 1)])} and {more} more {'file' if more == 1 else 'files'}"
+            else:
+                listed = _join_names(names, limit=len(names))
+            parts.append(f"{words} in {listed}")
+        text = re.sub(r"and \d+ more files?", lambda m: m.group(0).replace(" ", NO_BREAK), f"Skim: {', '.join(parts)}.")
+        wrapped = textwrap.wrap(text, width=SKIM_WRAP_WIDTH, subsequent_indent="  ", break_long_words=False, break_on_hyphens=False)
+        if len(wrapped) <= SKIM_MAX_LINES:
+            break
+    return "\n".join(wrapped).replace(NO_BREAK, " ")
 
 
 def _task_line(task):
@@ -3033,9 +3097,10 @@ def _hunk_count(items):
 
 
 def _files_hunks_header(n_files, n_hunks, show_groups):
+    """The report's first count: "17 files changed in 111 places.", or "1 file changed." when no place shows lines."""
     file_word = "file" if n_files == 1 else "files"
-    hunk_word = "hunk" if n_hunks == 1 else "hunks"
-    header = f"{n_files} {file_word}, {n_hunks} {hunk_word}."
+    place_word = "place" if n_hunks == 1 else "places"
+    header = f"{n_files} {file_word} changed in {n_hunks} {place_word}." if n_hunks else f"{n_files} {file_word} changed."
     if show_groups:
         header += " Consider splitting it:"
     return header
@@ -3062,13 +3127,11 @@ def render_text(items, task=None):
     if rows:
         lines.append("")
         lines.append("READ IN THIS ORDER")
-        if len(rows) >= ORDER_NOTE_MIN_ROWS:
-            lines.append("  " + ORDER_NOTE)
         lines.extend(render_rows(rows))
 
-    skims = [i for i in items if i["pile"] == "skim"]
-    lines.append("")
-    lines.extend(_skim_lines(skims))
+    skim = _skim_line([i for i in items if i["pile"] == "skim"])
+    if skim:
+        lines.extend(["", skim])
     return "\n".join(lines)
 
 
@@ -3095,14 +3158,10 @@ def render_html(items, task=None):
             f'{html.escape(" ".join(r["reason_lines"]))}</li>'
             for r in rows
         )
-        note = f"<p>{html.escape(ORDER_NOTE)}</p>" if len(rows) >= ORDER_NOTE_MIN_ROWS else ""
-        rows_html = f"<h2>Read in this order</h2>{note}<ol>{li}</ol>"
+        rows_html = f"<h2>Read in this order</h2><ol>{li}</ol>"
 
-    skims = [i for i in items if i["pile"] == "skim"]
-    skim_li = "".join(
-        f"<li>{html.escape(cat)} {count}</li>" for cat, count in _skim_categories(skims)
-    )
-    skim_html = f"<p>{html.escape(_skim_header(skims))}</p>" + (f"<ul>{skim_li}</ul>" if skim_li else "")
+    skim = _skim_line([i for i in items if i["pile"] == "skim"])
+    skim_html = f"<p>{html.escape(' '.join(skim.split()))}</p>" if skim else ""
 
     return (
         "<!doctype html><html><head><meta charset=\"utf-8\">"
@@ -3145,7 +3204,8 @@ def to_json_obj(items, task=None):
         "groups": groups,
         "read_order": read_order,
         "skim_categories": skim_categories,
-        "note": ORDER_NOTE if len(rows) >= ORDER_NOTE_MIN_ROWS else None,
+        # Kept for scripts that read it; the report no longer has a note.
+        "note": None,
     }
 
 

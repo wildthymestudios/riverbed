@@ -1,6 +1,6 @@
 ---
 name: focused-read
-description: Use this after finishing a code change, or when asked to review a diff. Sorts every hunk into Skim, Look, or Stop so a human reviewer knows where to spend attention, and flags anything that looks outside the stated task.
+description: Use this after finishing a code change, or when asked to review a diff. Sorts every change into Skim, Look, or Stop so a human reviewer knows where to spend attention, and flags anything that looks outside the stated task.
 ---
 
 # focused-read
@@ -47,7 +47,7 @@ matters.
    scope. Do not report that there is nothing to review after a failed
    run, and do not write the report.
 3. Write a `What this change does:` block and place it directly under the
-   `Task:` line the script printed, above the `N files, M hunks.` line.
+   `Task:` line the script printed, above the `N files changed in M places.` line.
    This is the only part of the report you produce; everything else is the
    script's own output, unedited.
    The block has two parts, in this order:
@@ -83,7 +83,7 @@ matters.
    - State only what you can see in the diff. Don't speculate about intent
      or quality, and don't say anything is safe, correct, or good.
 4. Show the human reviewer the rest of the script's output, everything
-   from the `N files, M hunks.` line down, exactly as it printed, inside a
+   from the `N files changed in M places.` line down, exactly as it printed, inside a
    fenced code block. Do not rephrase it, reformat it, summarize it, or add
    anything to it (no checklist, no disclaimer, no "safe to merge"). The
    script owns that part of the report; your only contribution is the

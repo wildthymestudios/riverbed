@@ -1,4 +1,5 @@
 """Tests for the deterministic focused-read script against evals/cases/."""
+import html
 import importlib.util
 import json
 import os
@@ -152,14 +153,14 @@ def test_drop_column_reason_captures_column_name():
     diff_text = (CASES_DIR / "07-stop-migration-drop-column" / "change.diff").read_text()
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "drop legacy sku")
-    assert "drops column legacy_sku — lines 1-7" in out
+    assert "drops column legacy_sku, lines 1-7" in out
 
 
 def test_new_function_reason_captures_function_name():
     diff_text = (CASES_DIR / "03-look-new-discount-function" / "change.diff").read_text()
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "add discount helper")
-    assert "new function apply_percentage_discount() added — lines 15-21" in out
+    assert "new function apply_percentage_discount() added, lines 15-21" in out
 
 
 def test_new_test_function_reason():
@@ -174,7 +175,7 @@ def test_new_test_function_reason():
     )
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "add discount tests")
-    assert "new tests — lines 1-2" in out
+    assert "new tests, lines 1-2" in out
 
 
 def test_new_file_with_new_function_phrase():
@@ -190,7 +191,7 @@ def test_new_file_with_new_function_phrase():
     )
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "add commercial lane")
-    assert "new file, new functions — lines 1-2" in out
+    assert "new file, new functions, lines 1-2" in out
 
 
 def test_dependency_and_broad_except_phrases():
@@ -215,8 +216,8 @@ def test_dependency_and_broad_except_phrases():
     )
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "add dependency and catch-all")
-    assert "new dependency — line 6" in out
-    assert "broad exception handler added — lines 13-14" in out
+    assert "new dependency, line 6" in out
+    assert "broad exception handler added, lines 13-14" in out
 
 
 def test_stop_file_also_notes_new_function():
@@ -696,7 +697,7 @@ def test_unclassified_files_show_name_and_lines_never_filler():
 
     assert "src/one_hunk.py" in out
     assert "line 6" in out
-    assert "src/two_hunks.py   changes code; no rule describes the change — lines 9, 31" in out
+    assert "src/two_hunks.py   changes code; no rule describes the change, lines 9, 31" in out
 
 
 def test_read_order_byte_identical_for_mixed_fixture():
@@ -992,7 +993,7 @@ def test_grouped_row_merges_changed_names_across_hunks():
         _hunk_at(80, [" function alpha2() {", "-  z(c);", "+  z(c, again);"]),
         _hunk_at(120, [" function gamma() {", "-  w(d);", "+  w(d, still);"]),
     )
-    assert _row(diff) == "changes alpha, beta, alpha2 and 1 more — lines 11, 41, 81, 121"
+    assert _row(diff) == "changes alpha, beta, alpha2 and 1 more, lines 11, 41, 81, 121"
 
 
 def test_grouped_row_caps_new_function_names():
@@ -1006,7 +1007,7 @@ def test_test_file_helpers_are_not_listed():
         "src/a.test.ts",
         _hunk_at(10, [" ", "+function helper() {}", "+it('works', () => {", "+  expect(helper()).toBe(1);", "+});"]),
     )
-    assert _row(diff) == "new tests — lines 11-14"
+    assert _row(diff) == "new tests, lines 11-14"
 
 
 def test_prose_is_not_listed_as_names():
@@ -1014,14 +1015,14 @@ def test_prose_is_not_listed_as_names():
     diff = _file("src/page.tsx", _hunk_at(10, [" export function Page() {", "-  <p>Old</p>", f"+  <p>{words}</p>"]))
     item = triage_diff(diff)[0]
     assert item["reason"] == "Changes Page."
-    assert _row(diff) == "changes Page — line 11"
+    assert _row(diff) == "changes Page, line 11"
 
 
 def test_data_file_gets_no_description():
     diff = _file("cases/x.json", _hunk_at(1, ["+{", '+  "name": "Red Star Cafe",', '+  "text": "A customer searching"', "+}"]), new=True)
     item = triage_diff(diff)[0]
     assert "starts using" not in item["reason"]
-    assert _row(diff) == "new file — lines 1-4"
+    assert _row(diff) == "new file, lines 1-4"
 
 
 # --- credentials, authentication and the task (0.8.0) ---------------------------------
@@ -1241,21 +1242,21 @@ def test_pr47_read_list_has_one_short_reason_per_row():
     diff_text = (CASES_DIR / "12-stop-anthropic-api-authentication" / "change.diff").read_text()
     rows = focused_read.build_rows(triage_diff(diff_text))
     assert [(r["pile"], r["location"], " ".join(r["reason_lines"])) for r in rows] == [
-        ("stop", "lib/ai-check/anthropic-client.ts", "authentication logic, matched `apiKey` and `ANTHROPIC_API_KEY`; new file — lines 1-91"),
+        ("stop", "lib/ai-check/anthropic-client.ts", "authentication logic, matched `apiKey` and `ANTHROPIC_API_KEY`; new file, lines 1-91"),
         (
             "stop",
             "lib/ai-check/anthropic-session.ts",
-            "authentication module, matched `identityToken` and `IdentityTokenSource` — lines 100, 126",
+            "authentication module, matched `identityToken` and `IdentityTokenSource`, lines 100, 126",
         ),
         # Code before tests; the bigger change first.
         # Both pass a workload identity token along: a credential name, but no authentication definition here.
         (
             "look",
             "lib/ai-check/output-judge.ts",
-            "references authentication or credentials, matched `identityToken` and `IdentityTokenSource` — lines 482-495",
+            "references authentication or credentials, matched `identityToken` and `IdentityTokenSource`, lines 482-495",
         ),
-        ("look", "app/api/ai-check/route.ts", "references authentication or credentials, matched `identityToken` — lines 167-168"),
-        ("look", "lib/ai-check/anthropic-client.test.ts", "test credential values — lines 1-7"),
+        ("look", "app/api/ai-check/route.ts", "references authentication or credentials, matched `identityToken`, lines 167-168"),
+        ("look", "lib/ai-check/anthropic-client.test.ts", "test credential values, lines 1-7"),
     ]
 
 
@@ -1265,31 +1266,31 @@ def test_specific_phrase_is_dropped_when_the_row_also_says_changes_that_name():
         _hunk_at(10, [" export function POST() {", "+  const id = readId();"]),
         _hunk_at(30, [" export function POST() {", "-  total = a + b;", "+  total = a - b;"]),
     )
-    assert _row(diff) == "changes POST — lines 11, 31"
+    assert _row(diff) == "changes POST, lines 11, 31"
 
 
 def test_authentication_definition_names_stay_out_of_the_row():
     diff = _file("src/users.ts", _hunk_at(10, [" ", "+export function loginUser(u) {", "+  return u.password;", "+}"]))
-    assert _row(diff) == "authentication logic, matched `password` — lines 11-13"
+    assert _row(diff) == "authentication logic, matched `password`, lines 11-13"
     diff = _file("src/users.ts", _hunk_at(10, [" ", "+export function loginUser(u) {", "+}", "+export function listUsers() {", "+  check(u.password) }"]))
-    assert _row(diff) == "authentication logic, matched `password`; also adds listUsers() — lines 11-14"
+    assert _row(diff) == "authentication logic, matched `password`; also adds listUsers(), lines 11-14"
 
 
 def test_pr47_short_rows_render_on_one_line():
     diff_text = (CASES_DIR / "12-stop-anthropic-api-authentication" / "change.diff").read_text()
     out = focused_read.render_text(triage_diff(diff_text), None)
-    for path, reason in (("lib/ai-check/anthropic-client.test.ts", "test credential values — lines 1-7"),):
+    for path, reason in (("lib/ai-check/anthropic-client.test.ts", "test credential values, lines 1-7"),):
         line = next(l for l in out.splitlines() if f" {path} " in l)
         assert line.rstrip().endswith(reason), line
     diff_text = (CASES_DIR / "05-stop-login-loosened" / "change.diff").read_text()
     out = focused_read.render_text(triage_diff(diff_text), None)
     line = next(l for l in out.splitlines() if " src/login.py " in l)
-    assert line.rstrip().endswith("authentication module, matched `is_authorized` — line 6"), line
+    assert line.rstrip().endswith("authentication module, matched `is_authorized`, line 6"), line
 
 
 def test_new_file_with_only_authentication_definitions_says_new_file():
     diff = _file("src/users.ts", _hunk_at(1, ["+export function loginUser(u) {", "+  return u.password;", "+}"]), new=True)
-    assert _row(diff) == "authentication logic, matched `password`; new file — lines 1-3"
+    assert _row(diff) == "authentication logic, matched `password`; new file, lines 1-3"
 
 
 # --- reasons say what was matched, not what the code does ---------------------------------
@@ -2893,3 +2894,38 @@ def test_sql_literal_boundaries_span_lines():
     assert escaped.get("drop_column") == "Drops column sku."
     for line in ['+run(f"ALTER TABLE {table} DROP COLUMN sku")', '+cur.execute("ALTER TABLE %s DROP COLUMN sku" % t)']:
         assert side("src/a.py", [line]).get("drop_column") == "Drops column sku."
+
+
+# ---------------------------------------------------------------------------
+# No em dash or en dash in any output.
+# ---------------------------------------------------------------------------
+
+
+DASHES = ("—", "–")
+
+
+def test_no_output_contains_an_em_dash_or_en_dash():
+    # Every eval case, plus one-line, removed-line and repeated-change rows.
+    diffs = [(case / "change.diff").read_text() for case in discover_cases()]
+    diffs.append(_one_hunk("config.json", [' "a": 1,', '-"b": 2', '+"b": 3']))
+    diffs.append(_raw_diff("src/x.py", "@@ -10,3 +10,2 @@", [" keep = 0", "-gone_11 = 1", " keep = 0"]))
+    diffs.append("\n".join(
+        make_file_diff(f"src/reminders/r{i}.py", "old_client.send(reminder)", "notify.send(reminder)")
+        for i in range(1, 6)
+    ))
+    for diff in diffs:
+        items = triage_diff(diff)
+        outputs = {
+            "text": focused_read.render_text(items, "a task"),
+            # Unescaped, so an entity such as &mdash; counts too.
+            "html": html.unescape(focused_read.render_html(items, "a task")),
+            "json": json.dumps(focused_read.to_json_obj(items, "a task"), ensure_ascii=False),
+        }
+        for name, out in outputs.items():
+            for dash in DASHES:
+                assert dash not in out, f"{name} output has U+{ord(dash):04X}: {out[out.index(dash) - 60:out.index(dash) + 20]!r}"
+    # The pull request comments are fixed text around the text report.
+    for workflow in ("focused-read.yml", "size-check.yml"):
+        text = (REPO_ROOT / ".github" / "workflows" / workflow).read_text()
+        for dash in DASHES:
+            assert dash not in text, f"{workflow} has U+{ord(dash):04X}"

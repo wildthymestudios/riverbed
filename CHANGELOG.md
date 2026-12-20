@@ -63,6 +63,12 @@ All notable changes to Riverbed are listed here. The format follows
   HTML and the pull request comment, to the `reason` of rows in JSON
   `read_order`, and to the "Read file:line" hint on a row of repeated
   changes. The JSON `lines` field of each item keeps its "12-12" form.
+- focused-read: output has no em dashes or en dashes. A row's reason and
+  its lines are now separated by a comma, as in "changes JSON values,
+  line 3", in text, HTML, the pull request comment and the `reason` of
+  rows in JSON `read_order`. In the HTML report a colon, not a dash,
+  follows the file name. Anything that splits a row on the old dash
+  separator needs updating.
 
 ### Fixed
 

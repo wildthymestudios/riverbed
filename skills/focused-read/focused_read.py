@@ -2633,7 +2633,7 @@ def _row_from_file(file_path, file_items):
     lines_text = _lines_clause(file_items)
 
     if reason_text and lines_text:
-        composed = f"{reason_text} — {lines_text}"
+        composed = f"{reason_text}, {lines_text}"
     else:
         composed = reason_text or lines_text
 
@@ -2872,7 +2872,7 @@ def render_html(items, task=None):
     if rows:
         li = "".join(
             f'<li><strong>{html.escape(r["pile"].upper())}</strong> '
-            f'<code>{html.escape(r["location"])}</code> &mdash; '
+            f'<code>{html.escape(r["location"])}</code>: '
             f'{html.escape(" ".join(r["reason_lines"]))}</li>'
             for r in rows
         )

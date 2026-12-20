@@ -34,8 +34,8 @@ Outside the stated task:
 4 files, 5 hunks.
 
 READ IN THIS ORDER
-  1. STOP  tests/test_client.py   assertions removed or changed — removed line 6
-  2. LOOK  src/notify/client.py   new function send_batch() added — lines 11-18
+  1. STOP  tests/test_client.py   assertions removed or changed, removed line 6
+  2. LOOK  src/notify/client.py   new function send_batch() added, lines 11-18
 
 SKIM: 3 hunks
   imports  2

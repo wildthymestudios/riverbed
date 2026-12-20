@@ -595,6 +595,24 @@ def test_a_collapsed_row_tells_files_with_the_same_name_apart():
     assert len(rows) == 1
     text = " ".join(rows[0]["reason_lines"])
     assert "Read cart/handler.py:" in text and "spot-check items/handler.py and users/handler.py." in text, text
+    # A shared name anywhere in the group counts, not only among the three files the row names.
+    parts = [make_file_diff(f"src/{path}", "log(old)", "log(new)") for path in ("a/handler.py", "b/jobs.py", "c/tasks.py", "d/handler.py")]
+    (row,) = focused_read.build_rows(triage_diff("\n".join(parts)))
+    assert row["location"] == "src/ (4 files)"
+    assert "Read a/handler.py:" in " ".join(row["reason_lines"]), row["reason_lines"]
+
+
+def test_a_group_whose_file_names_do_not_fit_keeps_a_row_per_file():
+    folders = [f"{name}_service_with_a_long_descriptive_folder_name_for_requests" for name in ("billing", "catalog", "delivery", "invoices")]
+    paths = [f"services/{folder}/handler.py" for folder in folders]
+    diff = "\n".join(make_file_diff(path, "log(old)", "log(new)") for path in paths)
+    rows = focused_read.build_rows(triage_diff(diff))
+    assert sorted(r["location"] for r in rows) == sorted(paths)
+    report = focused_read.render_text(triage_diff(diff), "log the new value")
+    for path in paths:
+        assert path in report
+    for line in report.splitlines():
+        assert len(line) <= focused_read.TEXT_WIDTH, line
 
 
 def test_stop_file_multiple_hunks_same_reason_collapses_to_one_row():

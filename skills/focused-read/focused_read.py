@@ -3447,33 +3447,34 @@ def _group_reason(chosen_items, quoted_chars=MAX_QUOTED_CHARS):
     removed_line = _shorten(_normalized_nonblank(hunk.removed)[0], quoted_chars)
     added_line = _shorten(_normalized_nonblank(hunk.added)[0], quoted_chars)
     repr_item, spot_items = chosen_items[0], chosen_items[1:3]
-    first, second, third = _group_file_names([repr_item["file"]] + [i["file"] for i in spot_items])
+    first, second, third = _group_file_names([i["file"] for i in chosen_items])[:3]
     line1 = f"Same change in each: {removed_line} removed, {added_line} added."
     line2 = f"Read {first}:{_single_line_ref(repr_item['lines'])}; spot-check {second} and {third}."
     return [line1, line2]
 
 
 def _group_file_names(paths):
-    """Short names for the files a collapsed group quotes: each file's name,
-    or, when two of them share a name, each path below the folder they share.
+    """Short names for every file in a collapsed group: each file's name,
+    or, when any two files in the group share a name, each path below the
+    folder the row shows (see _group_folder).
 
     Example: ["api/a/handler.py", "api/b/handler.py"] -> ["a/handler.py", "b/handler.py"].
     """
     names = [Path(p).name for p in paths]
     if len(set(names)) == len(names):
         return names
-    common = os.path.commonpath([str(Path(p).parent) for p in paths])
-    return [os.path.relpath(p, common).replace(os.sep, "/") if common else p for p in paths]
+    folder = _group_folder(paths)
+    return [p if folder in ("", ".") else os.path.relpath(p, folder).replace(os.sep, "/") for p in paths]
+
+
+def _group_folder(paths):
+    """The folder every file in a collapsed group sits in, "" or "." for the root."""
+    return os.path.commonpath([str(Path(p).parent) for p in paths])
 
 
 def _row_from_group(chosen_items):
     files = [i["file"] for i in chosen_items]
-
-    parents = {str(Path(f).parent) for f in files}
-    if len(parents) == 1:
-        common_dir = parents.pop()
-    else:
-        common_dir = os.path.commonpath([str(Path(f).parent) for f in files])
+    common_dir = _group_folder(files)
     label = "(root)" if common_dir in ("", ".") else common_dir.replace(os.sep, "/") + "/"
 
     location = f"{label} ({len(files)} files)"
@@ -3492,20 +3493,25 @@ def _row_from_group(chosen_items):
 def build_rows(items):
     stops = [i for i in items if i["pile"] == "stop"]
     looks = [i for i in items if i["pile"] == "look"]
-    collapsed_groups, used_ids = find_collapse_groups(looks)
-    remaining = [i for i in (stops + looks) if id(i) not in used_ids]
-
-    rows = _file_rows(remaining)
-    rows.extend(_row_from_group(g) for g in collapsed_groups)
-    _mark_used_elsewhere(rows)
+    collapsed_groups, _ = find_collapse_groups(looks)
 
     def order(r):
         return (ROLE_ORDER.index(r["role"]), not r["used_elsewhere"], -r["size"], r["sort_key"])
 
-    stop_rows = sorted((r for r in rows if r["pile"] == "stop"), key=order)
-    look_rows = sorted((r for r in rows if r["pile"] == "look"), key=order)
-    rows = stop_rows + look_rows
-    _fit_rows(rows)
+    while True:
+        used_ids = {id(i) for g in collapsed_groups for i in g}
+        remaining = [i for i in (stops + looks) if id(i) not in used_ids]
+        rows = _file_rows(remaining)
+        rows.extend(_row_from_group(g) for g in collapsed_groups)
+        _mark_used_elsewhere(rows)
+        stop_rows = sorted((r for r in rows if r["pile"] == "stop"), key=order)
+        look_rows = sorted((r for r in rows if r["pile"] == "look"), key=order)
+        rows = stop_rows + look_rows
+        unfit = _fit_rows(rows)
+        if not unfit:
+            break
+        # A group whose file names do not fit its row goes back to a row per file.
+        collapsed_groups = [g for g in collapsed_groups if not any(g is u for u in unfit)]
     for r in rows:
         r.pop("_items", None)
         r.pop("_phrases", None)
@@ -3542,8 +3548,12 @@ def _reason_column(r, layout):
 
 def _fit_rows(rows):
     """Fit every row's reason to the width right of where it starts, in at
-    most MAX_ROW_LINES printed lines, its own path line included.
+    most MAX_ROW_LINES printed lines, its own path line included. Returns
+    the items of each collapsed group that does not fit even with its
+    quoted lines cut short, since cutting it further would cut the names of
+    the files to read.
     """
+    unfit = []
     layout = _row_layout(rows)
     for r in rows:
         width = TEXT_WIDTH - _reason_column(r, layout)
@@ -3556,7 +3566,8 @@ def _fit_rows(rows):
             if _fits(_wrap_units(r["reason_lines"], width), width, max_lines):
                 break
         else:
-            r["reason_lines"] = _hard_cut(r["reason_lines"], width, max_lines)
+            unfit.append(r["_items"])
+    return unfit
 
 
 def _mark_used_elsewhere(rows):

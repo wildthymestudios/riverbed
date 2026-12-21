@@ -3,6 +3,7 @@ import html
 import importlib.util
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -15,6 +16,31 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 FOCUSED_READ_PATH = REPO_ROOT / "skills" / "focused-read" / "focused_read.py"
 RULES_PATH = REPO_ROOT / "skills" / "focused-read" / "rules.json"
 CASES_DIR = Path(__file__).resolve().parent / "cases"
+
+# Fake keys for the secret tests, built at run time so this file holds no
+# key-shaped literal. This is fake: not a real token, made up for this test.
+# They have a real key's shape but repeat a short pattern, so they read as
+# made up: a Stop in product code, nothing in a test file or test data.
+FAKE_GITHUB_TOKEN = "ghp_" + "Ab1" * 12
+FAKE_AWS_KEY = "AKIA" + "AB12" * 4
+
+
+def _random_looking_key(prefix, length, alphabet="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"):
+    """A fake key that looks random, drawn with a fixed seed at run time.
+    This is fake: not a real token, made up for this test."""
+    rng = random.Random(f"{prefix}{length}")
+    while True:
+        body = "".join(rng.choice(alphabet) for _ in range(length))
+        # Draw again until it mixes letters and digits, as a real key does.
+        if re.search(r"\d", body) and re.search(r"[A-Za-z]", body):
+            return prefix + body
+
+
+# Fake keys that look real: a Stop even in a test file or test data.
+RANDOM_GITHUB_TOKEN = _random_looking_key("ghp_", 36)
+RANDOM_AWS_KEY = _random_looking_key("AKIA", 16, "ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+# The example key in AWS's own documentation.
+AWS_EXAMPLE_KEY = "AKIA" + "IOSFODNN7EXAMPLE"
 
 _spec = importlib.util.spec_from_file_location("focused_read", FOCUSED_READ_PATH)
 focused_read = importlib.util.module_from_spec(_spec)
@@ -146,7 +172,7 @@ def test_task_line_present_or_placeholder():
     assert with_task.startswith("Task: Fix the typo")
 
     without_task = focused_read.render_text(items, None)
-    assert without_task.startswith("Task: (not provided -- pass --task to include it)")
+    assert without_task.startswith("Task: (not provided; pass --task to include it)")
 
 
 def test_drop_column_reason_captures_column_name():
@@ -160,7 +186,7 @@ def test_new_function_reason_captures_function_name():
     diff_text = (CASES_DIR / "03-look-new-discount-function" / "change.diff").read_text()
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "add discount helper")
-    assert "new function apply_percentage_discount() added, lines 15-21" in out
+    assert "adds apply_percentage_discount(), lines 15-21" in out
 
 
 def test_new_test_function_reason():
@@ -191,7 +217,7 @@ def test_new_file_with_new_function_phrase():
     )
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "add commercial lane")
-    assert "new file, new functions, lines 1-2" in out
+    assert "new file with runLane(), lines 1-2" in out
 
 
 def test_dependency_and_broad_except_phrases():
@@ -236,7 +262,7 @@ def test_stop_file_also_notes_new_function():
     )
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "report on sign-ins")
-    assert "authentication module, matched `last_login`; also adds buildReport()" in " ".join(out.split())
+    assert "authentication module, uses credential names such as last_login; also adds buildReport()" in " ".join(out.split())
     assert out.count("STOP") == 1
 
 
@@ -264,7 +290,7 @@ THING_DIFF = (
 
 def test_grouped_row_keeps_every_new_function_name():
     out = " ".join(focused_read.render_text(triage_diff(THING_DIFF), "add alpha and beta").split())
-    assert "new functions alpha() and beta() added" in out
+    assert "adds alpha() and beta()" in out
 
 
 def test_grouped_row_keeps_describer_reason_case():
@@ -325,12 +351,10 @@ def test_split_suggestion_fires_on_large_multi_area_diff():
     assert "(root)" not in out
     assert all(g["files"] >= 2 for g in obj["groups"])
     assert len(obj["groups"]) == 2
-    # the only stray, db/migrations/0142_reminders.py, is itself a Stop
-    # hunk, so it already has its own row in READ IN THIS ORDER -- it must
-    # not also be repeated in a "plus N other files" footnote, and since
-    # it was the only stray, the footnote must be omitted entirely.
+    # Every file is counted once: the lone migration is in no group, so the
+    # split names it, even though it also has its own row.
     assert "STOP  db/migrations/0142_reminders.py" in out
-    assert "plus" not in out
+    assert "plus 1 other file: db/migrations/0142_reminders.py" in out
 
 
 def test_split_grouping_matches_real_project_shape():
@@ -391,22 +415,21 @@ def test_split_grouping_matches_real_project_shape():
     labels = {g["label"] for g in obj["groups"]}
     assert "packages/blindspot/snapshots/" not in labels, "lone snapshot file must be folded, not its own group"
     assert "(root)" not in out, "a stray that only coarsens to the repo root is not a real area"
-    # the lone snapshot is an unclassified Look hunk, so it already gets its
-    # own row in READ IN THIS ORDER -- it must not also show up in a "plus
-    # N other files" footnote, and since it was the only stray, there is no
-    # footnote left to show at all.
+    # The lone snapshot does not merge into packages/blindspot/: that folder
+    # holds the engine groups, and the split would read as if one held the
+    # other. It is named on the "plus" line, as every file in no group is.
+    assert "packages/blindspot/ (" not in out
     assert "LOOK  packages/blindspot/snapshots/s1.json" in out
-    assert "plus" not in out
+    assert "plus 1 other file: packages/blindspot/snapshots/s1.json" in out
 
 
 def test_strays_become_footnote_not_root_group():
-    """engine/src (many files), engine/src/prompts (2 files), and two
+    """engine/src (many files), engine/prompts (2 files), and two
     unrelated strays (a cli test and a changelog) must produce two coherent
-    lettered groups -- never a "(root)" group, and never a stray shown as
-    its own single-file group. The cli test is itself a Look hunk (a new
-    test function), so it earns its own row in READ IN THIS ORDER and must
-    not be repeated in the footnote; only the changelog, which is Skim and
-    so never appears in the read list, remains in the footnote.
+    lettered groups, never a "(root)" group, and never a stray shown as
+    its own single-file group. Both strays are named in the footnote, the
+    cli test too although it also has its own row: the split counts every
+    file once.
     """
     parts = []
     for i in range(1, 12):
@@ -421,11 +444,11 @@ def test_strays_become_footnote_not_root_group():
         )
     for i in range(1, 3):
         parts.append(
-            f"diff --git a/engine/src/prompts/p{i}.md b/engine/src/prompts/p{i}.md\n"
+            f"diff --git a/engine/prompts/p{i}.md b/engine/prompts/p{i}.md\n"
             f"new file mode 100644\n"
             f"index 0000000..{i + 100:07x}\n"
             f"--- /dev/null\n"
-            f"+++ b/engine/src/prompts/p{i}.md\n"
+            f"+++ b/engine/prompts/p{i}.md\n"
             f"@@ -0,0 +1,1 @@\n"
             f"+Prompt {i}\n"
         )
@@ -455,31 +478,29 @@ def test_strays_become_footnote_not_root_group():
 
     assert "Consider splitting it:" in out
     assert "engine/src/ (11 files)" in out
-    assert "engine/src/prompts/ (2 files)" in out
+    assert "engine/prompts/ (2 files)" in out
     assert len(obj["groups"]) == 2
 
     # the two strays never get their own lettered group...
     assert "CHANGELOG.md (1 file)" not in out
     assert "test_cli.py (1 file)" not in out
     assert "(root)" not in out
-    # the cli test already has its own row, so it must not also be named in
-    # the footnote -- only the changelog (Skim, never in the read list) is
-    # left, so "other files" drops to singular and names only CHANGELOG.md.
+    # Every file is counted once: the two files in no group are both named,
+    # by their paths, even though the cli test also has its own row.
     assert "LOOK  cli/test_cli.py" in out
-    assert "plus 1 other file: CHANGELOG.md" in out
+    assert "plus 2 other files: CHANGELOG.md, cli/test_cli.py" in out
 
     first = focused_read.render_text(items, "ship the cli")
     second = focused_read.render_text(items, "ship the cli")
     assert first == second, "the footnote must render byte-identical text every time"
 
 
-def test_footnote_excludes_a_file_already_in_the_read_list():
-    """engine/src (coherent group), engine/src/prompts (coherent group),
+def test_footnote_names_every_file_in_no_group():
+    """engine/src (coherent group), engine/prompts (coherent group),
     apps/cli/src/stages.test.ts (a Stop hunk, and a stray since it has no
-    sibling in its directory), and CHANGELOG.md (a genuine stray, Skim, no
-    sibling either). stages.test.ts must show up as its own STOP row and
-    must NOT also be named in the footnote; CHANGELOG.md, which never
-    appears in the read list, is the only file left in the footnote.
+    sibling in its directory), and CHANGELOG.md (a stray, Skim, no sibling
+    either). stages.test.ts shows up as its own STOP row and is also named
+    in the footnote, so the split counts all 14 files.
     """
     parts = []
     for i in range(1, 11):
@@ -494,11 +515,11 @@ def test_footnote_excludes_a_file_already_in_the_read_list():
         )
     for i in range(1, 3):
         parts.append(
-            f"diff --git a/engine/src/prompts/p{i}.md b/engine/src/prompts/p{i}.md\n"
+            f"diff --git a/engine/prompts/p{i}.md b/engine/prompts/p{i}.md\n"
             f"new file mode 100644\n"
             f"index 0000000..{i + 100:07x}\n"
             f"--- /dev/null\n"
-            f"+++ b/engine/src/prompts/p{i}.md\n"
+            f"+++ b/engine/prompts/p{i}.md\n"
             f"@@ -0,0 +1,1 @@\n"
             f"+Prompt {i}\n"
         )
@@ -528,11 +549,9 @@ def test_footnote_excludes_a_file_already_in_the_read_list():
 
     assert "Consider splitting it:" in out
     assert "engine/src/ (10 files)" in out
-    assert "engine/src/prompts/ (2 files)" in out
+    assert "engine/prompts/ (2 files)" in out
     assert "STOP  apps/cli/src/stages.test.ts" in out
-    # the footnote names only CHANGELOG.md -- if stages.test.ts had leaked
-    # back in, this line would instead read "plus 2 other files: ...".
-    assert "plus 1 other file: CHANGELOG.md" in out
+    assert "plus 2 other files: CHANGELOG.md, apps/cli/src/stages.test.ts" in out
 
     # the never-miss-a-stop invariant holds even though the file is also a
     # stray that got excluded from the footnote.
@@ -594,6 +613,32 @@ def test_four_plus_identical_hunks_collapse_to_one_row():
     spot1, spot2 = (Path(f).name for f in files_sorted[1:3])
     assert f"Read {repr_name}:" in collapsed_text
     assert f"spot-check {spot1} and {spot2}." in collapsed_text
+
+
+def test_a_collapsed_row_tells_files_with_the_same_name_apart():
+    parts = [make_file_diff(f"api/{name}/handler.py", "log(old)", "log(new)") for name in ("cart", "items", "users", "zones")]
+    rows = focused_read.build_rows(triage_diff("\n".join(parts)))
+    assert len(rows) == 1
+    text = " ".join(rows[0]["reason_lines"])
+    assert "Read cart/handler.py:" in text and "spot-check items/handler.py and users/handler.py." in text, text
+    # A shared name anywhere in the group counts, not only among the three files the row names.
+    parts = [make_file_diff(f"src/{path}", "log(old)", "log(new)") for path in ("a/handler.py", "b/jobs.py", "c/tasks.py", "d/handler.py")]
+    (row,) = focused_read.build_rows(triage_diff("\n".join(parts)))
+    assert row["location"] == "src/ (4 files)"
+    assert "Read a/handler.py:" in " ".join(row["reason_lines"]), row["reason_lines"]
+
+
+def test_a_group_whose_file_names_do_not_fit_keeps_a_row_per_file():
+    folders = [f"{name}_service_with_a_long_descriptive_folder_name_for_requests" for name in ("billing", "catalog", "delivery", "invoices")]
+    paths = [f"services/{folder}/handler.py" for folder in folders]
+    diff = "\n".join(make_file_diff(path, "log(old)", "log(new)") for path in paths)
+    rows = focused_read.build_rows(triage_diff(diff))
+    assert sorted(r["location"] for r in rows) == sorted(paths)
+    report = focused_read.render_text(triage_diff(diff), "log the new value")
+    for path in paths:
+        assert path in report
+    for line in report.splitlines():
+        assert len(line) <= focused_read.TEXT_WIDTH, line
 
 
 def test_stop_file_multiple_hunks_same_reason_collapses_to_one_row():
@@ -697,7 +742,7 @@ def test_unclassified_files_show_name_and_lines_never_filler():
 
     assert "src/one_hunk.py" in out
     assert "line 6" in out
-    assert "src/two_hunks.py   changes code; no rule describes the change, lines 9, 31" in out
+    assert "src/two_hunks.py   changes b and d, lines 9, 31" in out
 
 
 def test_read_order_byte_identical_for_mixed_fixture():
@@ -771,12 +816,12 @@ def test_skim_category_counts():
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "cleanup")
     assert out.endswith(
-        "SKIM: 3 hunks\n"
-        "  imports   1\n"
-        "  lockfile  1\n"
-        "  docs      1\n"
-        "  renames   1"
-    )
+        "\n\nSKIM\n"
+        "  1. SKIM  src/mod.py          imports\n"
+        "  2. SKIM  README.md           docs\n"
+        "  3. SKIM  package-lock.json   lockfile\n"
+        "  4. SKIM  src/new_name.py     renames"
+    ), out
 
     json_obj = focused_read.to_json_obj(items, "cleanup")
     assert json_obj["skim_categories"] == {"imports": 1, "lockfile": 1, "docs": 1, "renames": 1}
@@ -837,25 +882,25 @@ def test_default_reason_names_enclosing_function_from_context():
         header_context="function SomethingAbove() {",
     )
     items = triage_diff(diff)
-    assert items[0]["reason"] == "Changes NextSteps; no rule describes the change."
+    assert items[0]["reason"] == "Changes NextSteps."
 
 
 def test_default_reason_falls_back_to_git_header_context():
     diff = _one_hunk("src/a.tsx", ["   <div>", "-  {a + b}", "+  {a - b}", "   </div>"], header_context="function NextSteps({ id }) {")
     items = triage_diff(diff)
-    assert items[0]["reason"] == "Changes NextSteps; no rule describes the change."
+    assert items[0]["reason"] == "Changes NextSteps."
 
 
 def test_default_reason_names_changed_top_level_const():
     diff = _one_hunk("src/route.ts", [" const fail = () => 1;", "-export const POST = a(handler, 1 + 2);", "+export const POST = a(handler, 1 - 2);"])
     items = triage_diff(diff)
-    assert items[0]["reason"] == "Changes POST; no rule describes the change."
+    assert items[0]["reason"] == "Changes POST."
 
 
 def test_default_reason_without_any_definition():
     diff = _one_hunk("src/a.tsx", ["   <div>", "-  {a + b}", "+  {a - b}", "   </div>"])
     items = triage_diff(diff)
-    assert items[0]["reason"] == "Changes code; no rule describes the change."
+    assert items[0]["reason"] == "Changes code."
 
 
 def test_identifier_swap_is_described():
@@ -999,7 +1044,7 @@ def test_grouped_row_merges_changed_names_across_hunks():
 def test_grouped_row_caps_new_function_names():
     body = [" "] + [f"+function f{i}() {{}}" for i in range(6)]
     diff = _file("src/a.ts", _hunk_at(10, body))
-    assert _row(diff).startswith("new functions f0(), f1(), f2() and 3 more added")
+    assert _row(diff).startswith("adds f0(), f1(), f2() and 3 more functions")
 
 
 def test_test_file_helpers_are_not_listed():
@@ -1061,9 +1106,8 @@ def test_pr47_fake_test_values_are_look():
     diff_text = (CASES_DIR / "12-stop-anthropic-api-authentication" / "change.diff").read_text()
     _, by_file = _items_by_file(diff_text)
     (item,) = by_file["lib/ai-check/anthropic-client.test.ts"]
-    assert item["pile"] == "look"
-    assert item["rule"] == "test_secret_value"
-    assert item["reason"] == "Test credential values."
+    # Made-up keys in a test file are not credentials.
+    assert not {"secret_value", "test_secret_value"} & {s["rule"] for s in item["signals"]}
 
 
 def test_function_call_or_identifier_is_never_a_credential():
@@ -1098,7 +1142,7 @@ def test_known_prefix_stops_quoted_or_not():
     assert ("stop", "secret_value") in _signals(_one_hunk("src/a.ts", [f'+const client = new Anthropic({{ apiKey: "{key}" }});']))
     assert ("stop", "secret_value") in _signals(_one_hunk("src/a.py", [f"+# old key {key}"]))
     # This is fake: not a real token, made up for this test.
-    assert ("stop", "secret_value") in _signals(_one_hunk("src/a.go", ['+var k = "AKIAJ7QX2LM9VRT4WZ8N"']))
+    assert ("stop", "secret_value") in _signals(_one_hunk("src/a.go", [f'+var k = "{FAKE_AWS_KEY}"']))
     assert ("stop", "secret_value") in _signals(_one_hunk("keys/id.txt", ["+-----BEGIN OPENSSH PRIVATE KEY-----"]))
 
 
@@ -1107,7 +1151,7 @@ def test_short_or_marked_prefix_values_are_test_values():
         '+  ANTHROPIC_API_KEY: "sk-ant-x",',
         '+const k = "ghp_abc123";',
         # This is fake: not a real token, made up for this test.
-        '+const k = "AKIAIOSFODNN7EXAMPLE";',
+        f'+const k = "{AWS_EXAMPLE_KEY}";',
         '+  password: "dummy-password-123",',
         "+  res.end(JSON.stringify({ access_token: `sk-ant-oat01-minted-${n}` }));",
     ):
@@ -1167,7 +1211,7 @@ def test_auth_content_words_raise_to_look_never_stop():
         items = triage_diff(_one_hunk("src/fetcher.ts", [line]))
         assert items[0]["pile"] == "look", line
         assert items[0]["rule"] == "auth_content", line
-        assert items[0]["reason"].startswith("References authentication or credentials: matched `")
+        assert items[0]["reason"].startswith("Uses credential names: matched `")
     # Not on imports, docs or lockfiles.
     assert triage_diff(_one_hunk("src/a.ts", ['+import { getVercelOidcToken } from "@vercel/oidc";']))[0]["pile"] == "skim"
     assert triage_diff(_one_hunk("docs/oidc.md", ["+Uses a Bearer token."]))[0]["pile"] == "skim"
@@ -1221,7 +1265,7 @@ def test_auth_definition_needs_code_and_a_real_declaration():
 def test_shell_backticks_are_command_substitution():
     assert ("stop", "secret_value") not in _signals(_one_hunk("deploy/run.sh", ["+password=`loadPassword`"]))
     # This is fake: not a real token, made up for this test.
-    key = "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"
+    key = FAKE_GITHUB_TOKEN
     assert ("stop", "secret_value") in _signals(_one_hunk("deploy/run.sh", [f"+token=`echo {key}`"]))
 
 
@@ -1242,21 +1286,21 @@ def test_pr47_read_list_has_one_short_reason_per_row():
     diff_text = (CASES_DIR / "12-stop-anthropic-api-authentication" / "change.diff").read_text()
     rows = focused_read.build_rows(triage_diff(diff_text))
     assert [(r["pile"], r["location"], " ".join(r["reason_lines"])) for r in rows] == [
-        ("stop", "lib/ai-check/anthropic-client.ts", "authentication logic, matched `apiKey` and `ANTHROPIC_API_KEY`; new file, lines 1-91"),
+        ("stop", "lib/ai-check/anthropic-client.ts", "authentication logic, uses credential names such as apiKey and ANTHROPIC_API_KEY; new file, lines 1-91"),
         (
             "stop",
             "lib/ai-check/anthropic-session.ts",
-            "authentication module, matched `identityToken` and `IdentityTokenSource`, lines 100, 126",
+            "authentication module, uses credential names such as identityToken and IdentityTokenSource, lines 100, 126",
         ),
         # Code before tests; the bigger change first.
         # Both pass a workload identity token along: a credential name, but no authentication definition here.
         (
             "look",
             "lib/ai-check/output-judge.ts",
-            "references authentication or credentials, matched `identityToken` and `IdentityTokenSource`, lines 482-495",
+            "uses credential names such as identityToken and IdentityTokenSource, lines 482-495",
         ),
-        ("look", "app/api/ai-check/route.ts", "references authentication or credentials, matched `identityToken`, lines 167-168"),
-        ("look", "lib/ai-check/anthropic-client.test.ts", "test credential values, lines 1-7"),
+        ("look", "app/api/ai-check/route.ts", "uses credential names such as identityToken, lines 167-168"),
+        ("look", "lib/ai-check/anthropic-client.test.ts", "new assertions, lines 1-7"),
     ]
 
 
@@ -1271,26 +1315,25 @@ def test_specific_phrase_is_dropped_when_the_row_also_says_changes_that_name():
 
 def test_authentication_definition_names_stay_out_of_the_row():
     diff = _file("src/users.ts", _hunk_at(10, [" ", "+export function loginUser(u) {", "+  return u.password;", "+}"]))
-    assert _row(diff) == "authentication logic, matched `password`, lines 11-13"
+    assert _row(diff) == "authentication logic, uses credential names such as password, lines 11-13"
     diff = _file("src/users.ts", _hunk_at(10, [" ", "+export function loginUser(u) {", "+}", "+export function listUsers() {", "+  check(u.password) }"]))
-    assert _row(diff) == "authentication logic, matched `password`; also adds listUsers(), lines 11-14"
+    assert _row(diff) == "authentication logic, uses credential names such as password; also adds listUsers(), lines 11-14"
 
 
 def test_pr47_short_rows_render_on_one_line():
     diff_text = (CASES_DIR / "12-stop-anthropic-api-authentication" / "change.diff").read_text()
     out = focused_read.render_text(triage_diff(diff_text), None)
-    for path, reason in (("lib/ai-check/anthropic-client.test.ts", "test credential values, lines 1-7"),):
-        line = next(l for l in out.splitlines() if f" {path} " in l)
-        assert line.rstrip().endswith(reason), line
+    line = next(l for l in out.splitlines() if " lib/ai-check/output-judge.ts " in l)
+    assert line.rstrip().endswith("uses credential names such as identityToken and"), line
     diff_text = (CASES_DIR / "05-stop-login-loosened" / "change.diff").read_text()
     out = focused_read.render_text(triage_diff(diff_text), None)
     line = next(l for l in out.splitlines() if " src/login.py " in l)
-    assert line.rstrip().endswith("authentication module, matched `is_authorized`, line 6"), line
+    assert line.rstrip().endswith("authentication module, uses credential names such as is_authorized,"), line
 
 
 def test_new_file_with_only_authentication_definitions_says_new_file():
     diff = _file("src/users.ts", _hunk_at(1, ["+export function loginUser(u) {", "+  return u.password;", "+}"]), new=True)
-    assert _row(diff) == "authentication logic, matched `password`; new file, lines 1-3"
+    assert _row(diff) == "authentication logic, uses credential names such as password; new file, lines 1-3"
 
 
 # --- reasons say what was matched, not what the code does ---------------------------------
@@ -1301,11 +1344,11 @@ def test_authentication_reasons_name_the_match_and_its_line():
     diff = _file("src/fetcher.ts", _hunk_at(40, [" ", " ", "+  const res = await fetch(url, { headers: { key: accessToken } });"]))
     (item,) = triage_diff(diff)
     assert (item["pile"], item["rule"]) == ("look", "auth_content")
-    assert item["reason"] == "References authentication or credentials: matched `accessToken` on line 42."
+    assert item["reason"] == "Uses credential names: matched `accessToken` on line 42."
     assert item["signals"][0]["matched"] == [{"name": "accessToken", "line": 42, "where": "added"}]
     # A removed line counts on the old side of the diff.
     diff = _file("src/fetcher.ts", "@@ -40,2 +40,1 @@\n \n-  send(apiKey);\n")
-    assert triage_diff(diff)[0]["reason"] == "References authentication or credentials: matched `apiKey` on removed line 41."
+    assert triage_diff(diff)[0]["reason"] == "Uses credential names: matched `apiKey` on removed line 41."
 
 
 def test_authentication_stop_reasons_name_the_definition_or_the_file():
@@ -1320,14 +1363,14 @@ def test_authentication_stop_reasons_name_the_definition_or_the_file():
     # The function the change sits in is named as that, with no line of its own.
     diff = _file("src/a.py", _hunk_at(5, [" def is_authorized(user):", "-    return user.admin", "+    return user.staff"]))
     assert triage_diff(diff)[0]["reason"] == (
-        "References authentication or credentials: matched `is_authorized`, the definition the change is in."
+        "Uses credential names: matched `is_authorized`, the definition the change is in."
     )
 
 
 def test_reasons_list_three_matches_then_a_count():
     diff = _file("src/a.ts", _hunk_at(1, ["+f(accessToken, refreshToken, apiKey, password, cookie);"]))
     assert triage_diff(diff)[0]["reason"] == (
-        "References authentication or credentials: matched `accessToken` on line 1, "
+        "Uses credential names: matched `accessToken` on line 1, "
         "`refreshToken` on line 1, `apiKey` on line 1 and 2 more."
     )
 
@@ -1483,7 +1526,7 @@ def test_lockfiles_and_generated_files_are_skim():
     assert item["pile"] == "skim" and item["rule"] == "generated"
     # A committed key in a lockfile still stops.
     # This is fake: not a real token, made up for this test.
-    key = "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"
+    key = FAKE_GITHUB_TOKEN
     assert triage_diff(_one_hunk("yarn.lock", [f"+  resolved https://{key}@npm.example.org/x"]))[0]["pile"] == "stop"
 
 
@@ -1543,12 +1586,16 @@ def test_read_order_puts_code_others_use_first_then_bigger_changes():
     assert _order(small_used + big_unused + user) == ["src/a_registry.ts", "src/b_other.ts", "src/c_user.ts"]
 
 
-def test_long_read_list_explains_its_order():
-    diff = "".join(_file(f"src/m{i}.py", _hunk_at(10, [f" def f{i}():", "-    return 0", f"+    return {i + 1}"])) for i in range(6))
-    out = focused_read.render_text(triage_diff(diff), "many small edits")
-    assert "code, then config, docs and tests" in out
-    short = "".join(_file(f"src/m{i}.py", _hunk_at(10, [f" def f{i}():", "-    return 0", "+    return 1"])) for i in range(2))
-    assert "code, then config, docs and tests" not in focused_read.render_text(triage_diff(short), "two edits")
+def test_read_order_has_no_note_in_any_output():
+    diff = "".join(_file(f"src/m{i}.py", _hunk_at(10, [f" def f{i}():", "-    return 0", f"+    return {i + 1}"])) for i in range(12))
+    items = triage_diff(diff)
+    text = focused_read.render_text(items, "many small edits")
+    assert "READ IN THIS ORDER\n   1. LOOK  " in text
+    page = focused_read.render_html(items, "many small edits")
+    assert "<h2>Read in this order</h2><ol>" in page
+    for out in (text, page):
+        assert "Stops first" not in out and "Within each pile" not in out
+    assert focused_read.to_json_obj(items)["note"] is None
 
 
 def test_generated_marker_must_be_a_comment():
@@ -1780,10 +1827,17 @@ TOKEN_FAMILIES = {
 # fake where it is used. Add a new one here only with that label beside it.
 FAKE_LABEL = "This is fake: not a real token, made up for this test."
 KNOWN_FAKE_TOKENS = {
-    "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7",  # This is fake: not a real token, made up for this test.
-    "AKIAJ7QX2LM9VRT4WZ8N",  # This is fake: not a real token, made up for this test.
-    "AKIAIOSFODNN7EXAMPLE",  # This is fake: not a real token, made up for this test.
+    FAKE_GITHUB_TOKEN,  # This is fake: not a real token, made up for this test.
+    FAKE_AWS_KEY,  # This is fake: not a real token, made up for this test.
+    AWS_EXAMPLE_KEY,  # This is fake: not a real token, made up for this test.
 }
+
+
+def test_this_file_holds_no_key_shaped_literal():
+    # The fake keys are built at run time, so a scan of this file finds no key.
+    text = Path(__file__).read_text(encoding="utf-8")
+    for family, pattern in TOKEN_FAMILIES.items():
+        assert not re.search(pattern, text), family
 
 
 def test_no_unlabelled_token_shaped_strings_in_repo():
@@ -2065,15 +2119,15 @@ def test_reports_count_files_and_actual_hunks(tmp_path):
     items = triage_diff(patch)
     # 6 files, one of them an empty deleted file. Only the two text edits are hunks.
     assert len(items) == 6 and sum(1 for i in items if i["_hunk"] is not None) == 2
-    header = "6 files, 2 hunks."
+    header = "6 files changed in 2 places."
     assert header in focused_read.render_text(items)
     assert header in focused_read.render_html(items)
     obj = focused_read.to_json_obj(items)
     assert len({i["file"] for i in obj["items"]}) == 6 and sum(1 for i in obj["items"] if i["lines"]) == 2
     rows = {r["location"]: r for r in obj["read_order"]}
     assert "100755" in rows["a b/run it.sh"]["reason"] and "empty file" in rows["a b/empty file.py"]["reason"].lower()
-    # A file with no hunks counts as a file but not as a hunk.
-    assert "1 file, 0 hunks." in focused_read.render_text(triage_diff(_mode_patch()))
+    # A file with no hunks counts as a file but not as a place.
+    assert "1 file changed." in focused_read.render_text(triage_diff(_mode_patch()))
 
 
 @pytest.mark.parametrize("extra", [[], ["--text"], ["--text", "--html", "out.html"]])
@@ -2152,7 +2206,7 @@ def test_documented_worktree_route_reviews_staged_and_new_files(tmp_path):
     _write(repo, "skip.log", "ignored\n")
     out = _shell(WORKTREE_ROUTE, repo, tmp_path)
     assert "staged.py" in out and "brand_new.py" in out and "skip.log" not in out and "plain.py" not in out
-    assert "2 files, 2 hunks." in out
+    assert "2 files changed in 2 places." in out
 
 
 @needs_git
@@ -2166,7 +2220,7 @@ def test_documented_branch_route_reviews_committed_changes(tmp_path):
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "change")
     out = _shell(BRANCH_ROUTE.replace("origin/main", "base"), repo, tmp_path)
-    assert "a.py" in out and "b.py" in out and "2 files, 2 hunks." in out
+    assert "a.py" in out and "b.py" in out and "2 files changed in 2 places." in out
 
 
 @needs_git
@@ -2280,10 +2334,10 @@ def test_metadata_only_skim_is_not_counted_as_a_hunk():
     patch = "diff --git a/old.py b/new.py\nsimilarity index 100%\nrename from old.py\nrename to new.py\n"
     items = triage_diff(patch)
     text = focused_read.render_text(items)
-    assert "1 file, 0 hunks." in text
-    assert text.splitlines()[-2:] == ["SKIM: 0 hunks", "  renames  1"]
+    assert "1 file changed." in text
+    assert text.splitlines()[-2:] == ["SKIM", "  1. SKIM  new.py   renames"]
     page = focused_read.render_html(items)
-    assert "1 file, 0 hunks." in page and "SKIM: 0 hunks" in page and "renames 1" in page
+    assert "1 file changed." in page and "<code>new.py</code>: renames" in page
 
 
 # ---------------------------------------------------------------------------
@@ -2351,7 +2405,7 @@ def test_row_lists_new_starts_then_removed_starts():
     added = _raw_diff("src/x.py", "@@ -10,1 +10,2 @@", ["+x_10 = 1", " keep = 0"])
     removed = "@@ -40,3 +41,1 @@\n" + " keep = 0\n-gone_41 = 1\n-gone_42 = 2\n"
     one_each = _raw_diff("src/x.py", "@@ -10,1 +10,2 @@", ["+x_10 = 1", " keep = 0"]) + removed
-    assert _row(one_each).endswith("lines 10; removed lines 41")
+    assert _row(one_each).endswith("line 10; removed lines 41-42")
     assert _row(added).endswith("line 10")
 
 
@@ -2361,11 +2415,9 @@ def test_row_lists_new_starts_then_removed_starts():
 
 
 def test_plain_code_value_change_row_says_why_it_is_look():
-    diff = _one_hunk("src/crlf.py", [" a = 1", "-b = 2", "+b = 3"])
+    diff = _one_hunk("src/crlf.py", ["     total = (1 +", "-        2)", "+        3)"])
     row = _row(diff)
-    assert row.startswith("changes code; no rule describes the change"), row
-    assert "line 11" in row
-    assert "changes code; no rule describes the change" in focused_read.render_text(triage_diff(diff))
+    assert row == "changes code, line 11", row
 
 
 @pytest.mark.parametrize(
@@ -2380,7 +2432,8 @@ def test_plain_code_value_change_row_says_why_it_is_look():
         ("layout.xml", "XML"),
         ("setup.ini", "INI"),
         ("deps.lock", "lockfile"),
-        ("__snapshots__/view.snap", "snapshot"),
+        # Under __snapshots__/ it would be test data, which says "test data changed".
+        ("ui/view.snap", "snapshot"),
         ("icons/logo.svg", "SVG"),
         ("CONFIG.YAML", "YAML"),
     ],
@@ -2412,7 +2465,7 @@ def test_one_line_range_says_line_and_longer_range_says_lines():
     items = triage_diff(one)
     assert items[0]["lines"] == "11-11"
     text = focused_read.render_text(items)
-    assert " line 11\n" in text and "11-11" not in text
+    assert text.endswith(" line 11") and "11-11" not in text
     html_out = focused_read.render_html(items)
     assert "line 11" in html_out and "11-11" not in html_out
     reason = focused_read.to_json_obj(items)["read_order"][0]["reason"]
@@ -2511,7 +2564,7 @@ def test_custom_rules_set_the_test_credential_outcome(tmp_path):
 def test_custom_credential_reason_keeps_the_known_prefix_detail(tmp_path):
     rules_path = _custom_rules(tmp_path, _relabel_credentials)
     # This is fake: not a real token, made up for this test.
-    line = '+x = "ghp_R7kLm2Qv9Ws4Tz8Yb1Nc6Hd3Jf5Gx0Pa2Ue7"'
+    line = f'+x = "{FAKE_GITHUB_TOKEN}"'
     assert _secret_signals("src/app.py", line, rules_path) == [("look", "Custom secret (ghp_ key).", "secret_value")]
 
 
@@ -2629,8 +2682,13 @@ def test_payments_module_is_a_stop_even_for_a_comment_edit():
     assert _rule_and_pile(diff) == ("payments_module", "stop")
 
 
-def test_deploy_config_is_a_stop():
+def test_ci_config_is_a_stop():
     diff = _one_hunk(".github/workflows/x.yml", ["-    runs-on: ubuntu-22.04", "+    runs-on: ubuntu-latest"])
+    assert _rule_and_pile(diff) == ("ci_config", "stop")
+
+
+def test_deploy_config_is_a_stop():
+    diff = _one_hunk("Dockerfile", ["-FROM python:3.11", "+FROM python:3.12"])
     assert _rule_and_pile(diff) == ("deploy_config", "stop")
 
 
@@ -2783,10 +2841,13 @@ def test_new_file_in_tests_is_labelled_by_content():
             f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(added)} @@\n" + "".join(f"+{l}\n" for l in added)
         )
 
-    fixture = new_file("tests/fixtures/user.json", ['{"name": "Ada"}'])
-    item = triage_diff(fixture)[0]
+    helper = new_file("tests/conftest.py", ["import pytest"])
+    item = triage_diff(helper)[0]
     assert (item["pile"], item["rule"]) == ("look", "new_test_file")
-    assert "new file in tests" in focused_read.render_text(triage_diff(fixture), "add fixture")
+    assert "new file in tests" in focused_read.render_text(triage_diff(helper), "add helper")
+    # A data file there is test data, a new test case.
+    fixture = new_file("tests/fixtures/user.json", ['{"name": "Ada"}'])
+    assert "new test case" in focused_read.render_text(triage_diff(fixture), "add fixture")
 
     asserts = new_file("tests/test_math.py", ["assert add(1, 2) == 3"])
     item = triage_diff(asserts)[0]
@@ -2799,15 +2860,15 @@ def test_new_file_in_tests_is_labelled_by_content():
 
     # An older rules file without the two new outcomes still gets the right labels.
     old_rules = _rules_with_tests_outcomes_removed("new_assertion", "new_test_file")
-    assert focused_read.triage(fixture, old_rules)[0]["rule"] == "new_test_file"
+    assert focused_read.triage(helper, old_rules)[0]["rule"] == "new_test_file"
     assert focused_read.triage(asserts, old_rules)[0]["rule"] == "new_assertion"
     assert focused_read.triage(func, old_rules)[0]["rule"] == "new_test_function"
 
     # An outcome set in the rules file wins over the default.
     custom = _rules_with_tests_outcomes_removed("new_test_file")
-    custom["by_name"]["tests"]["outcomes"]["new_test_file"] = ["skim", "Fixture added."]
-    item = focused_read.triage(fixture, custom)[0]
-    assert (item["pile"], item["reason"]) == ("skim", "Fixture added.")
+    custom["by_name"]["tests"]["outcomes"]["new_test_file"] = ["skim", "Helper added."]
+    item = focused_read.triage(helper, custom)[0]
+    assert (item["pile"], item["reason"]) == ("skim", "Helper added.")
 
 
 def test_embedded_sql_must_start_the_string_literal():
@@ -2932,6 +2993,609 @@ def test_no_output_contains_an_em_dash_or_en_dash():
 
 
 # ---------------------------------------------------------------------------
+# A short report on a large change: pull requests #18 to #21 together.
+# ---------------------------------------------------------------------------
+
+
+PRS_18_TO_21 = CASES_DIR / "21-stop-riverbed-prs-18-to-21"
+
+PRS_18_TO_21_SPLIT = """\
+17 files changed in 111 places. Consider splitting it:
+  a. .github/ (3 files)
+  b. evals/ (4 files)
+  c. skills/focused-read/ (4 files)
+  d. .claude-plugin/ (2 files)
+  plus 4 other files: CHANGELOG.md, CONTRIBUTING.md, README.md, docs/about.md"""
+
+PRS_18_TO_21_ROWS = """\
+READ IN THIS ORDER
+   1. STOP  .github/workflows/focused-read.yml    CI configuration, lines 41, 84, 126
+   2. STOP  .github/workflows/size-check.yml      CI configuration, lines 73, 94
+   3. STOP  evals/test_focused_read.py            assertions removed or changed,
+                                                  lines 162, 218, 663, 698, 773 +10 more
+   4. LOOK  skills/focused-read/focused_read.py   adds changed_lines() and 31 more definitions;
+                                                  changes _is_test_path and 10 more;
+                                                  removes DIFF_HEADER_RE and 3 more,
+                                                  lines 48, 125, 190, 383, 451 +46 more
+   5. LOOK  skills/focused-read/rules.json        changes JSON values, lines 47, 109, 193, 234, 265
+   6. LOOK  .claude-plugin/marketplace.json       changes JSON values, line 12
+   7. LOOK  .claude-plugin/plugin.json            changes JSON values, line 3
+   8. LOOK  evals/test_focused_read_workflow.py   new tests, lines 1-206
+   9. LOOK  evals/test_docs.py                    new tests, lines 1-112
+  10. LOOK  evals/test_size_check.py              new tests, lines 1-71"""
+
+
+def _prs_18_to_21_report():
+    items = triage_diff((PRS_18_TO_21 / "change.diff").read_text())
+    return focused_read.render_text(items, (PRS_18_TO_21 / "task.txt").read_text().strip())
+
+
+def _row_blocks(report):
+    """Each READ IN THIS ORDER row of a text report, as its list of lines."""
+    if "READ IN THIS ORDER\n" not in report:
+        return []
+    section = report.split("READ IN THIS ORDER\n", 1)[1].split("\n\n", 1)[0]
+    blocks = []
+    for line in section.splitlines():
+        if re.match(r"^\s+\d+\. (STOP|LOOK) ", line):
+            blocks.append([line])
+        elif blocks:
+            blocks[-1].append(line)
+    return blocks
+
+
+def test_prs_18_to_21_report_matches_the_expected_rows_and_split():
+    report = _prs_18_to_21_report()
+    assert PRS_18_TO_21_SPLIT in report
+    assert PRS_18_TO_21_ROWS + "\n\nSKIM\n" in report
+
+
+def test_no_row_wraps_past_four_lines():
+    reports = [_prs_18_to_21_report()]
+    reports += [
+        focused_read.render_text(triage_diff((case / "change.diff").read_text()), "a task")
+        for case in discover_cases()
+    ]
+    for report in reports:
+        for block in _row_blocks(report):
+            assert len(block) <= focused_read.MAX_ROW_LINES, "\n".join(block)
+
+
+def test_row_names_at_most_three_of_a_kind_and_five_line_numbers():
+    hunks = [_hunk_at(10 + 30 * i, [" ", f"+def helper_{i}(x):", f"+    return x + {i}"]) for i in range(8)]
+    row = _row(_file("src/many.py", *hunks))
+    assert row == "adds helper_0(), helper_1(), helper_2() and 5 more functions, lines 11, 41, 71, 101, 131 +3 more"
+
+
+def test_near_identical_phrases_fold_into_the_changes_count():
+    hunks = [
+        _hunk_at(10 + 30 * i, [f" def {name}(items):", "-    return len(items)", "+    return _hunk_count(items)"])
+        for i, name in enumerate(["render_text", "render_html", "skim_header"])
+    ]
+    row = _row(_file("src/report.py", *hunks))
+    assert "now calls" not in row
+    assert row.startswith("changes render_text, render_html and skim_header,")
+
+
+def test_one_specific_phrase_stays():
+    row = _row(_file("src/report.py", _hunk_at(10, [" def render(items):", "-    return len(items)", "+    return count(items)"])))
+    assert row.startswith("render now calls count instead of len,")
+
+
+def test_row_names_one_or_two_matched_identifiers():
+    one = _one_hunk("src/client.py", [" def call(api):", "-    api.get(url)", "+    api.get(url, token=accessToken)"])
+    two = _one_hunk("src/client.py", [" def call(api):", "-    api.get(url)", "+    api.get(url, accessToken, sessionCookie)"])
+    three = _one_hunk("src/client.py", [" def call(api):", "-    api.get(url)", "+    api.get(url, accessToken, sessionCookie, apiKey)"])
+    assert _row(one).startswith("uses credential names such as accessToken,")
+    assert _row(two).startswith("uses credential names such as accessToken and sessionCookie,")
+    # Past two names the row gives none: a list of identifiers tells a stranger little.
+    assert _row(three).startswith("uses credential names, line")
+
+
+def test_a_reason_keeps_the_case_of_an_acronym():
+    diff = _one_hunk(".github/workflows/x.yml", ["-    runs-on: ubuntu-22.04", "+    runs-on: ubuntu-latest"])
+    assert _row(diff).startswith("CI configuration,")
+    assert focused_read.lower_first("Changes JSON values") == "changes JSON values"
+    assert focused_read.lower_first("IPC transport") == "IPC transport"
+
+
+def test_broad_except_does_not_match_prose_in_markdown():
+    diff = _one_hunk("CHANGELOG.md", [" ## 0.9.0", "+- A bare `except Exception:` no longer hides a parse error."])
+    assert _rule_and_pile(diff) == ("docs", "skim")
+    code = _one_hunk("src/app.py", [" try:", "     run()", "+except Exception:", "+    pass"])
+    assert _rule_and_pile(code) == ("broad_except", "look")
+
+
+def test_drop_column_does_not_match_sql_in_a_test_file():
+    sql = "+    run('ALTER TABLE orders DROP COLUMN legacy_sku')"
+    assert "drop_column" not in all_rules_fired(triage_diff(_one_hunk("tests/test_migrate.py", [" def test_x():", sql])))
+    assert "drop_column" in all_rules_fired(triage_diff(_one_hunk("src/migrate.py", [" def up():", sql])))
+    call = "+    migrations.RemoveField(model_name='order', name='legacy_sku')"
+    assert "drop_column" in all_rules_fired(triage_diff(_one_hunk("tests/test_migrate.py", [" def test_x():", call])))
+
+
+def test_deleting_a_whole_definition_is_not_a_credential_change():
+    deleted = _one_hunk("src/detect.py", [
+        "     return found",
+        " ",
+        "-def has_credential_content(hunk, rules):",
+        "-    return bool(credential_matches(hunk, rules))",
+        "-",
+        " ",
+        " def other():",
+    ])
+    assert "auth_content" not in all_rules_fired(triage_diff(deleted))
+    # Removing a credential check from a function that stays is still a match.
+    kept = _one_hunk("src/views.py", [
+        " def view(request):",
+        "-    if not check_password(request.user, request.password):",
+        "-        raise Forbidden()",
+        "     return render(request)",
+    ])
+    assert "auth_content" in all_rules_fired(triage_diff(kept))
+
+
+def test_split_counts_every_file():
+    items = triage_diff((PRS_18_TO_21 / "change.diff").read_text())
+    groups, others = focused_read._split_groups(items, focused_read.build_rows(items))
+    assert sum(count for _, count in groups) + len(others) == len({i["file"] for i in items})
+    assert (".github/", 3) in groups
+    others = focused_read._others_line([f"top{i}.md" for i in range(7)])
+    assert others == "plus 7 top-level files: top0.md, top1.md, top2.md, top3.md, top4.md and 2 more"
+
+
+def test_one_removed_hunk_says_line_and_several_say_lines():
+    one = _file("src/x.py", _hunk_at(10, [" a = 1", "+b = 2"]), _hunk_at(620, [" c = 1", "-d = 2", " e = 3"]))
+    assert _row(one).endswith("line 11; removed line 621")
+    two = _file("src/x.py", _hunk_at(10, [" a = 1", "+b = 2"]), _hunk_at(620, [" c = 1", "-d = 2"]), _hunk_at(820, [" c = 1", "-f = 2"]))
+    assert _row(two).endswith("line 11; removed lines 621, 821")
+
+
+def test_skim_rows_continue_the_numbering_in_the_same_columns():
+    report = _prs_18_to_21_report()
+    assert report.split("\n\nSKIM\n")[1] == (
+        "  11. SKIM  .github/pull_request_template.md      docs\n"
+        "  12. SKIM  CHANGELOG.md                          docs\n"
+        "  13. SKIM  CONTRIBUTING.md                       docs\n"
+        "  14. SKIM  README.md                             docs\n"
+        "  15. SKIM  docs/about.md                         docs\n"
+        "  16. SKIM  skills/focused-read/README.md         docs\n"
+        "  17. SKIM  skills/focused-read/SKILL.md          docs"
+    )
+    # focused_read.py and test_focused_read.py have Skim parts too, but their own rows cover them.
+    assert "SKIM  skills/focused-read/focused_read.py" not in report and "SKIM  evals/test_focused_read.py" not in report
+    # A file with several kinds lists them, comma-separated, with no line numbers.
+    both = _file("src/a.py", _hunk_at(1, ["-import os", "+import sys"]), _hunk_at(40, [" x = 1", "-# old", "+# new"]))
+    assert focused_read.render_text(triage_diff(both)).endswith("SKIM\n  1. SKIM  src/a.py   imports, comments")
+    page = focused_read.render_html(triage_diff(both))
+    assert '<h2>Skim</h2><ol start="1"><li><strong>SKIM</strong> <code>src/a.py</code>: imports, comments</li></ol>' in page
+    # A long path gets a line of its own, like any other row.
+    long_path = "docs/" + "very-long-folder-name/" * 3 + "guide.md"
+    lines = focused_read.render_text(triage_diff(_one_hunk(long_path, [" a", "-old", "+new"]))).splitlines()
+    assert lines[-2:] == [f"  1. SKIM  {long_path}", "           docs"], lines
+    # Nothing skimmed, no SKIM heading.
+    assert "SKIM" not in focused_read.render_text(triage_diff(_one_hunk("src/a.py", [" a = 1", "-b = 2", "+b = 3"])))
+
+
+def test_skim_lists_at_most_ten_rows_then_a_count():
+    many = "".join(_file(f"docs/page{i:02}.md", _hunk_at(1, ["-old", "+new"])) for i in range(14))
+    items = triage_diff(many)
+    text = focused_read.render_text(items)
+    skim = text.split("\n\nSKIM\n")[1].splitlines()
+    assert len(skim) == focused_read.SKIM_MAX_ROWS + 1
+    assert skim[0].startswith("   1. SKIM  docs/page00.md") and skim[9].startswith("  10. SKIM  docs/page09.md")
+    assert skim[-1] == "  and 4 more files"
+    assert "<p>and 4 more files</p>" in focused_read.render_html(items)
+    one_more = "".join(_file(f"docs/page{i:02}.md", _hunk_at(1, ["-old", "+new"])) for i in range(11))
+    assert focused_read.render_text(triage_diff(one_more)).endswith("\n  and 1 more file")
+
+
+def test_no_output_says_hunk():
+    diffs = [(case / "change.diff").read_text() for case in discover_cases()]
+    for diff in diffs:
+        items = triage_diff(diff)
+        for out in (focused_read.render_text(items, "a task"), html.unescape(focused_read.render_html(items, "a task"))):
+            assert "hunk" not in out.lower().replace("_hunk", "")
+    with pytest.raises(focused_read.DiffError) as err:
+        focused_read.parse_diff("diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n context\n")
+    assert "hunk" not in str(err.value).lower()
+
+
+ORDER_TEST = [
+    "+import os",
+    "+",
+    "+import pytest",
+    "+",
+    '+os.environ["PAYMENTS_ACCESS_TOKEN"] = "x"',
+    '+os.environ.setdefault("EXAMPLE_SERVICE_TOKEN", "x")',
+    "+",
+    "+from app.orders import record_order",
+    "+",
+    "+",
+    "+@pytest.fixture(autouse=True)",
+    "+def env(monkeypatch):",
+    '+    monkeypatch.setenv("PAYMENTS_API_KEY", "dummy")',
+    '+    monkeypatch.setenv("WEBHOOK_SECRET_KEY", "")',
+    "+",
+    "+",
+    "+SETTINGS = {",
+    '+    "service_auth_token": "test",',
+    '+    "payments_access_token": "fake",',
+    '+    "session_cookie": "x",',
+    "+}",
+    "+",
+    "+",
+    "+def test_order_is_recorded():",
+    '+    api_key = "x"',
+    '+    assert record_order("A-100", api_key=api_key, settings=SETTINGS)',
+]
+
+
+def test_dummy_credentials_in_a_new_test_file_are_not_flagged():
+    diff = _file("tests/test_orders.py", f"@@ -0,0 +1,{len(ORDER_TEST)} @@\n" + "".join(f"{l}\n" for l in ORDER_TEST), new=True)
+    items = triage_diff(diff)
+    assert not {"auth_content", "auth_definition", "auth_module"} & all_rules_fired(items)
+    assert _row(diff) == "new tests, lines 1-26"
+
+
+def test_test_data_is_not_flagged_for_what_its_lines_say():
+    # Fixture lines that would Stop in code: a dropped column, a DELETE, a made-up key.
+    lines = [
+        '+run("ALTER TABLE orders DROP COLUMN legacy_sku")',
+        '+db.execute("DELETE FROM orders")',
+        f'+access_token = "{FAKE_GITHUB_TOKEN}"',
+        '+api_key = "sk-ant-example"',
+        "+except Exception:",
+    ]
+    for path in ("evals/cases/07-x/change.diff", "tests/fixtures/order.patch", "test/data/expected.json"):
+        diff = _file(path, f"@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"{l}\n" for l in lines), new=True)
+        (item,) = triage_diff(diff)
+        assert (item["rule"], item["pile"]) == ("new_test_data", "look"), (path, item["rule"])
+        assert _row(diff).startswith("new test case"), _row(diff)
+        assert {"drop_column", "delete_data", "secret_value", "test_secret_value", "broad_except"}.isdisjoint(all_rules_fired(triage_diff(diff)))
+    # An edit to test data says so, whatever its format.
+    for path in ("evals/cases/07-x/expected.json", "evals/cases/07-x/change.diff", "tests/__snapshots__/view.snap"):
+        assert _row(_one_hunk(path, ['   "a": 1,', '-  "b": 2', '+  "b": 3'])).startswith("test data changed"), path
+    # The same lines outside a test or eval folder, or in a test .sql file that runs, still count.
+    assert _rule_and_pile(_one_hunk("patches/order.diff", [" context", lines[0]]))[1] == "stop"
+    assert _rule_and_pile(_one_hunk("tests/schema.sql", [" BEGIN;", "+ALTER TABLE orders DROP COLUMN legacy_sku;"]))[1] == "stop"
+
+
+def test_a_random_looking_key_stops_in_test_data_and_test_files_but_a_made_up_one_does_not():
+    key = RANDOM_GITHUB_TOKEN
+    made_up = {
+        "repeated character": "ghp_" + "x" * 36,
+        "one character": "ghp_" + "A" * 36,
+        "short pattern": FAKE_GITHUB_TOKEN,
+        # Only the part after the prefix is judged; the prefix's own letters do not make it random.
+        "short pattern after a long prefix": "sk_live_" + "Ab12" * 4,
+        "sequence": key[:12] + "abcd" + key[16:],
+        "word": key[:12] + "example" + key[19:],
+    }
+    for path in ("evals/cases/07-x/change.diff", "tests/fixtures/order.json", "tests/test_client.py"):
+        real = _one_hunk(path, [" headers = {", f'+    "Authorization": "Bearer {key}",'])
+        assert _rule_and_pile(real) == ("secret_value", "stop"), path
+        for kind, value in made_up.items():
+            diff = _one_hunk(path, [" headers = {", f'+    "Authorization": "Bearer {value}",'])
+            assert {"secret_value", "test_secret_value"}.isdisjoint(all_rules_fired(triage_diff(diff))), (path, kind)
+    # In test data a named value is test input, however random it looks; in a test file it counts.
+    random_value = "q8Zr2mXc7Vb4Nw1Ks9Tf3Lp6"
+    named = f'+    "access_token": "{random_value}",'
+    assert "secret_value" not in all_rules_fired(triage_diff(_one_hunk("tests/fixtures/order.json", [" {", named])))
+    assert "secret_value" in all_rules_fired(triage_diff(_one_hunk("tests/test_client.py", [" {", named])))
+    # In product code a key of a known shape Stops on its shape alone.
+    assert _rule_and_pile(_one_hunk("src/client.py", [" headers = {", f'+    "Authorization": "Bearer {FAKE_GITHUB_TOKEN}",'])) == ("secret_value", "stop")
+
+
+def test_docs_never_get_a_test_credential_look_but_a_real_key_stops():
+    for path in ("CHANGELOG.md", "README.md", "docs/setup.rst"):
+        fake = _one_hunk(path, [" Set the key:", '+    api_key = "sk-ant-example"'])
+        assert "test_secret_value" not in all_rules_fired(triage_diff(fake)), path
+        real = _one_hunk(path, [" Set the key:", f'+    access_token = "{FAKE_GITHUB_TOKEN}"'])
+        assert _rule_and_pile(real) == ("secret_value", "stop"), path
+
+
+def test_a_real_looking_key_in_a_test_still_flags():
+    # This is fake: not a real token, made up for this test.
+    body = ["+def test_client():", f'+    access_token = "{RANDOM_GITHUB_TOKEN}"', "+    assert Client(access_token).ok"]
+    diff = _file("tests/test_client.py", f"@@ -0,0 +1,{len(body)} @@\n" + "".join(f"{l}\n" for l in body), new=True)
+    assert _rule_and_pile(diff) == ("secret_value", "stop")
+    # With a real-looking secret in the hunk, the credential names it uses count too.
+    assert "auth_content" in all_rules_fired(triage_diff(diff))
+
+
+def test_renaming_a_function_while_removing_its_credential_check_still_matches():
+    diff = _one_hunk("src/auth.py", [
+        "-def check(request):",
+        "+def check_request(request):",
+        "-    if not request.session_cookie:",
+        "-        raise Forbidden()",
+        "     return handle(request)",
+        " ",
+        " def other():",
+    ])
+    assert "auth_content" in all_rules_fired(triage_diff(diff)) or "auth_module" in all_rules_fired(triage_diff(diff))
+
+
+def test_rewriting_a_whole_function_without_its_credential_check_still_stops():
+    # git shows the whole old body removed and the new one added, but login() stays.
+    diff = _one_hunk("src/auth.py", [
+        " import os",
+        "-def login(request):",
+        "-    if not check(request.access_token):",
+        "-        raise Denied()",
+        "-    return ok()",
+        "+def login(request):",
+        "+    return ok()",
+        " ",
+        " ",
+        " def other():",
+    ])
+    rule, pile = _rule_and_pile(diff)
+    assert rule.startswith("auth_") and pile == "stop", rule
+    assert "removes login" not in _row(diff)
+
+
+def test_deleting_a_whole_definition_at_the_end_of_a_file_is_not_a_credential_change():
+    diff = _raw_diff("src/detect.py", "@@ -10,5 +10,3 @@", [
+        "     return found",
+        " ",
+        " ",
+        "-def has_credential_content(hunk, rules):",
+        "-    return bool(credential_matches(hunk, rules))",
+    ])
+    assert "auth_content" not in all_rules_fired(triage_diff(diff))
+
+
+def test_a_test_using_credential_names_without_a_real_secret_is_just_a_test():
+    for line in (
+        "+    client = Client(access_token=load_token())",
+        '+    client = Client(access_token=os.environ["SERVICE_TOKEN"])',
+        '+    verify(access_token, "ok")',
+    ):
+        diff = _one_hunk("tests/test_client.py", [" def test_client():", "-    client = Client()", line])
+        assert "auth_content" not in all_rules_fired(triage_diff(diff)), line
+    # The same line in product code is a Look.
+    diff = _one_hunk("src/client.py", [" def connect():", "-    client = Client()", "+    client = Client(access_token=load_token())"])
+    assert "auth_content" in all_rules_fired(triage_diff(diff))
+
+
+def test_drop_column_in_a_quoted_string_of_a_test_sql_file_is_not_a_stop():
+    quoted = _one_hunk("tests/drop.sql", [" SELECT 1;", "+SELECT 'ALTER TABLE orders DROP COLUMN legacy_sku';"])
+    assert "drop_column" not in all_rules_fired(triage_diff(quoted))
+    run = _one_hunk("tests/drop.sql", [" SELECT 1;", "+ALTER TABLE orders DROP COLUMN legacy_sku;"])
+    assert "drop_column" in all_rules_fired(triage_diff(run))
+
+
+def test_distinct_specific_phrases_stay_when_they_fit():
+    hunks = [
+        _hunk_at(10, [" def a(items):", "-    return len(items)", "+    return count(items)"]),
+        _hunk_at(40, [" def b(text):", "-    return parse(text)", "+    return validate(text)"]),
+    ]
+    row = _row(_file("src/report.py", *hunks))
+    assert row.startswith("a now calls count instead of len; b now calls validate instead of parse,")
+
+
+def test_a_row_of_very_long_names_stays_within_four_lines():
+    long = [f"{c * 80}" for c in "abcdefgh"]
+    hunks = [_hunk_at(10 + 30 * i, [" ", f"+def {long[i]}(x):", "+    return x"]) for i in range(3)]
+    hunks += [_hunk_at(200 + 30 * i, [f" def {long[3 + i]}(items):", f"-    return {long[6]}(items)", f"+    return {long[7]}(items, {i})"]) for i in range(3)]
+    report = focused_read.render_text(triage_diff(_file("src/long.py", *hunks)))
+    (block,) = _row_blocks(report)
+    assert len(block) <= focused_read.MAX_ROW_LINES, "\n".join(block)
+
+
+def test_deleting_a_whole_definition_in_a_hunk_with_no_context_is_not_a_credential_change(tmp_path, monkeypatch):
+    lines = [
+        "-VERSION = 1",
+        "+VERSION = 2",
+        "-def has_credential_content(hunk, rules):",
+        "-    return bool(credential_matches(hunk, rules))",
+    ]
+    diff = _raw_diff("src/auth.py", "@@ -1,3 +1,1 @@", lines)
+    # The hunk's line counts can't tell the end of the file from a diff made
+    # with -U0, so without the file it keeps the flag.
+    assert {"auth_content", "auth_module"} & all_rules_fired(triage_diff(diff))
+    # The file on disk ends where the hunk's new side ends: the whole definition is gone.
+    monkeypatch.chdir(tmp_path)
+    _write(tmp_path, "src/auth.py", "VERSION = 2\n")
+    assert not {"auth_content", "auth_module", "auth_definition"} & all_rules_fired(triage_diff(diff))
+    # The same lines in the middle of a file may be only the start of the body.
+    middle = _raw_diff("src/auth.py", "@@ -40,3 +40,1 @@", lines)
+    assert {"auth_content", "auth_module"} & all_rules_fired(triage_diff(middle))
+
+
+@needs_git
+@pytest.mark.parametrize("context", ["-U0", "-U1"])
+def test_a_partial_delete_at_the_top_of_a_file_keeps_its_auth_flag_with_little_context(tmp_path, monkeypatch, context):
+    old = (
+        "def has_credential_content(hunk, rules):\n"
+        "    found = credential_matches(hunk, rules)\n"
+        "    if not found:\n"
+        "        return False\n"
+        "    return bool(found)\n"
+    )
+    repo = _new_repo(tmp_path, {"src/auth.py": old})
+    # Only the first two lines go; the rest of the body stays.
+    _write(repo, "src/auth.py", old.split("\n", 2)[2])
+    _git(repo, "add", "-A")
+    diff = _staged_patch(repo, context)
+    assert "@@ -1," in diff
+    assert {"auth_content", "auth_module"} & all_rules_fired(triage_diff(diff))
+    monkeypatch.chdir(repo)
+    assert {"auth_content", "auth_module"} & all_rules_fired(triage_diff(diff))
+    # Deleting the whole definition, run in the repository, is not a credential change.
+    _write(repo, "src/auth.py", "")
+    _git(repo, "add", "-A")
+    whole = _staged_patch(repo, context)
+    assert not {"auth_content", "auth_module", "auth_definition"} & all_rules_fired(triage_diff(whole))
+
+
+@needs_git
+def test_a_python_change_names_the_function_it_is_in_from_the_file_on_disk(tmp_path, monkeypatch):
+    text = (
+        "import os\n\n\n"
+        "def solve(dependant, values):\n"
+        '    """Solve one dependency.\n\n'
+        "    Example:\n\n"
+        "        def read_items():\n"
+        "            return []\n"
+        '    """\n'
+        + "".join(f"    step_{k} = values.get({k!r})\n" for k in range(12))
+        + "    if dependant.call:\n"
+        "        result = dependant.call(\n"
+        "            values,\n"
+        ")\n"
+        "        return result\n"
+        "    return None\n"
+    )
+    repo = _new_repo(tmp_path, {"pkg/utils.py": text})
+    _write(repo, "pkg/utils.py", text.replace("        return result\n", "        return result or values\n"))
+    _git(repo, "add", "-A")
+    diff = _staged_patch(repo)
+    # The def line is above the hunk; only git's @@ header names it, and that header isn't used in Python.
+    assert "def solve" not in diff.split("@@", 2)[2].split("\n", 1)[1]
+    # Outside the repository the file can't be read, and the row names no function.
+    assert "solve" not in _row(diff)
+    monkeypatch.chdir(repo)
+    assert "solve" in _row(diff) and "the code" not in _row(diff).lower(), _row(diff)
+    # A diff whose lines don't match the file on disk is not read from it.
+    other = diff.replace("result or values", "result or nothing")
+    assert "solve" not in _row(other)
+    # With no rule for the change, the row says "changes solve" rather than "changes code".
+    _write(repo, "pkg/utils.py", text.replace("            values,\n", "            values, strict=True,\n"))
+    _git(repo, "add", "-A")
+    assert _row(_staged_patch(repo)).startswith("changes solve,"), _row(_staged_patch(repo))
+
+
+@needs_git
+def test_a_module_level_python_change_below_a_function_is_not_named_after_it(tmp_path, monkeypatch):
+    text = "def setup():\n    return 1\n\nrun(old)\n"
+    repo = _new_repo(tmp_path, {"app/main.py": text})
+    _write(repo, "app/main.py", text.replace("run(old)", "run(new)"))
+    _git(repo, "add", "-A")
+    diff = _staged_patch(repo)
+    # The def line is in the context above the change.
+    assert " def setup():" in diff
+    monkeypatch.chdir(repo)
+    # The file on disk puts run(new) at the top level, outside setup().
+    assert "setup" not in _row(diff), _row(diff)
+
+
+@needs_git
+def test_the_enclosing_python_function_survives_quotes_in_comments_continuations_and_form_feeds(tmp_path, monkeypatch):
+    text = (
+        "def solve(values):\n"
+        "    # a comment with \"\"\" in it\n"
+        "    total = compute(\n"
+        "values,\n"
+        "    )\n"
+        "    \f\n"
+        + "".join(f"    step_{k} = values.get({k!r})\n" for k in range(8))
+        + "    return total + extra(values)\n"
+    )
+    repo = _new_repo(tmp_path, {"pkg/solve.py": text})
+    _write(repo, "pkg/solve.py", text.replace("extra(values)", "extra(values, strict=True)"))
+    _git(repo, "add", "-A")
+    diff = _staged_patch(repo)
+    monkeypatch.chdir(repo)
+    assert _row(diff).startswith("solve's"), _row(diff)
+
+
+@needs_git
+@pytest.mark.parametrize("context", ["-U0", "-U3"])
+def test_a_change_right_after_a_nested_function_names_the_outer_one(tmp_path, monkeypatch, context):
+    text = (
+        "def outer(values):\n"
+        + "".join(f"    step_{k} = values.get({k!r})\n" for k in range(6))
+        + "    def inner(x):\n"
+        "        return x\n"
+        "    total = inner(values)\n"
+        "    return total\n"
+    )
+    repo = _new_repo(tmp_path, {"pkg/outer.py": text})
+    monkeypatch.chdir(repo)
+    # A replaced line: named from the added line, which is in outer.
+    _write(repo, "pkg/outer.py", text.replace("    total = inner(values)\n", "    total = inner(values, strict=True)\n"))
+    _git(repo, "add", "-A")
+    row = _row(_staged_patch(repo, context))
+    assert "outer" in row and "inner" not in row.replace("inner(values", ""), row
+    # A removed line between the two: outer holds the lines on both sides.
+    _write(repo, "pkg/outer.py", text.replace("    total = inner(values)\n", ""))
+    _git(repo, "add", "-A")
+    row = _row(_staged_patch(repo, context))
+    assert "outer" in row and "changes inner" not in row, row
+
+
+@needs_git
+def test_files_outside_the_repository_or_not_regular_are_not_read(tmp_path, monkeypatch):
+    text = "def solve(values):\n" + "".join(f"    step_{k} = values.get({k!r})\n" for k in range(8)) + "    return extra(values)\n"
+    changed = text.replace("extra(values)", "extra(values, strict=True)")
+    repo = _new_repo(tmp_path, {"pkg/solve.py": text})
+    _write(repo, "pkg/solve.py", changed)
+    _git(repo, "add", "-A")
+    diff = _staged_patch(repo)
+    monkeypatch.chdir(repo)
+    assert _row(diff).startswith("solve's"), _row(diff)
+    # The same file reached by a symlink that leaves the repository is not read.
+    outside = tmp_path / "outside.py"
+    outside.write_text(changed, encoding="utf-8")
+    (repo / "pkg" / "solve.py").unlink()
+    (repo / "pkg" / "solve.py").symlink_to(outside)
+    assert "solve" not in _row(diff), _row(diff)
+    # A FIFO is not opened, so the report does not hang.
+    if hasattr(os, "mkfifo"):
+        (repo / "pkg" / "solve.py").unlink()
+        os.mkfifo(str(repo / "pkg" / "solve.py"))
+        assert "solve" not in _row(diff)
+
+
+@needs_git
+def test_a_whole_definition_deleted_at_the_top_of_a_file_is_read_from_the_file_in_any_language(tmp_path, monkeypatch):
+    js = "function hasCredentialContent(hunk) {\n  return credentialMatches(hunk)\n}\n"
+    repo = _new_repo(tmp_path, {"src/auth.js": js + "const VERSION = 1\n", "src/gone.py": "def has_credential_content(hunk):\n    return credential_matches(hunk)\n"})
+    _write(repo, "src/auth.js", "const VERSION = 1\n")
+    (repo / "src" / "gone.py").unlink()
+    _git(repo, "add", "-A")
+    monkeypatch.chdir(repo)
+    for context in ("-U0", "-U3"):
+        fired = all_rules_fired(triage_diff(_staged_patch(repo, context)))
+        assert not {"auth_content", "auth_module", "auth_definition"} & fired, (context, fired)
+
+
+def test_html_prints_nothing_but_the_report_file(tmp_path, capsys):
+    diff_path = tmp_path / "change.diff"
+    diff_path.write_text(_one_hunk("src/a.py", [" def f():", "-    return 1", "+    return 2"]), encoding="utf-8")
+    out = tmp_path / "out.html"
+    assert focused_read.main([str(diff_path), "--html", str(out)]) == 0
+    assert capsys.readouterr().out == ""
+    assert out.read_text(encoding="utf-8").lstrip().lower().startswith("<!doctype html")
+    # With --text as well, the text report is printed.
+    assert focused_read.main([str(diff_path), "--html", str(out), "--text"]) == 0
+    assert capsys.readouterr().out.startswith("Task:")
+
+
+def test_the_missing_task_line_has_no_double_hyphen():
+    line = focused_read.render_text(triage_diff(_one_hunk("src/a.py", [" def f():", "-    return 1", "+    return 2"]))).splitlines()[0]
+    assert line == "Task: (not provided; pass --task to include it)"
+    assert "--" not in line.replace("--task", "")
+
+
+def test_specific_phrases_count_toward_the_three_name_cap():
+    calls = [("a", "len", "count"), ("b", "parse", "validate"), ("c", "load", "read"), ("d", "save", "write")]
+    hunks = [
+        _hunk_at(10 + 30 * i, [f" def {name}(x):", f"-    return {old}(x)", f"+    return {new}(x)"])
+        for i, (name, old, new) in enumerate(calls)
+    ]
+    assert _row(_file("src/calls.py", *hunks)).startswith("changes a, b, c and 1 more,")
+
+
+def test_one_more_function_is_singular():
+    hunks = [_hunk_at(10 + 30 * i, [" ", f"+def helper_{i}(x):", f"+    return x + {i}"]) for i in range(4)]
+    assert _row(_file("src/four.py", *hunks)).startswith("adds helper_0(), helper_1(), helper_2() and 1 more function,")
+
+
+# ---------------------------------------------------------------------------
 # A reason that follows another keeps the case of an acronym.
 # ---------------------------------------------------------------------------
 
@@ -2941,7 +3605,7 @@ def test_lowercasing_a_reason_keeps_acronyms_and_mixed_case_words():
     assert focused_read.lower_first("Changes Page") == "changes Page"
     assert focused_read.lower_first("References authentication") == "references authentication"
     for text in ("CI or deployment configuration", "API key", "SQL statement", "JSON values",
-                 "YAML values", "HTTP client", "IPv6 address", "displayUserSignups changed"):
+                 "YAML values", "HTTP client", "IPv6 address", "renderOrderTable changed"):
         assert focused_read.lower_first(text) == text
     # In a report: a CI workflow row reads "CI ...", never "cI ...", in text, HTML and JSON.
     diff = make_file_diff(".github/workflows/ci.yml", "    runs-on: ubuntu-22.04", "    runs-on: ubuntu-24.04")
@@ -2949,6 +3613,199 @@ def test_lowercasing_a_reason_keeps_acronyms_and_mixed_case_words():
     text = focused_read.render_text(items, "bump runner")
     html_out = focused_read.render_html(items, "bump runner")
     reason = focused_read.to_json_obj(items, "bump runner")["read_order"][0]["reason"]
-    assert "CI or deployment configuration" in text and "cI " not in text, text
-    assert "CI or deployment configuration" in html_out and "cI " not in html_out
-    assert reason.startswith("CI or deployment configuration"), reason
+    assert "CI configuration" in text and "cI " not in text, text
+    assert "CI configuration" in html_out and "cI " not in html_out
+    assert reason.startswith("CI configuration"), reason
+
+
+# --- five real pull requests ---------------------------------------------------------------
+
+
+def test_word_and_fake_values_in_a_test_file_are_not_credentials():
+    # Shaped like a cli/cli test fixture: a keyring entry with made-up tokens.
+    fixture = _one_hunk("internal/config/refreshable_telemetry_test.go", [
+        " \t\t{",
+        '+\t\t\tname: "kept a token after a lock timeout",',
+        '+\t\t\tsetKeyring(t, gh.Credential{Token: "old-access", RefreshToken: "old-refresh"})',
+        '+\t\t\tclient := New(token: "fake-token", api_key: "new-api-key-2", password: "placeholder")',
+        '+\t\t\tcache := Cache{RefreshToken: "old-cache-refresh-fixture-20261220", AccessToken: "new-fixture-v20261220"}',
+    ])
+    fired = all_rules_fired(triage_diff(fixture))
+    assert not {"secret_value", "test_secret_value"} & fired, fired
+    # A realistic secret in a test still stops: a known key prefix, or a long random value.
+    for value in (
+        # This is fake: not a real token, made up for this test.
+        RANDOM_GITHUB_TOKEN,
+        # This is fake: not a real token, made up for this test.
+        RANDOM_AWS_KEY,
+        "q8Zr2mXc7Vb4Nw1Ks9Tf3Lp6",
+    ):
+        diff = _one_hunk("tests/test_client.py", [" def test_client():", f'+    client = Client(api_key="{value}")'])
+        assert _rule_and_pile(diff) == ("secret_value", "stop"), value
+    # Outside tests, a word value is still worth a Look.
+    product = _one_hunk("src/client.py", [" def connect():", '+    client = Client(api_key="fake-token")'])
+    assert _rule_and_pile(product) == ("test_secret_value", "look")
+
+
+def test_a_build_folder_is_generated_only_when_it_holds_build_output():
+    def rule_for(path):
+        (item,) = triage_diff(_one_hunk(path, [" a", "-b", "+c"]))
+        return item["rule"]
+
+    # Hand-written CI under build/, as in microsoft/vscode, is CI configuration.
+    assert rule_for("build/azure-pipelines/cli/cli-compile.yml") == "ci_config"
+    assert rule_for("build/pipeline.yml") == "ci_config"
+    assert rule_for("azure-pipelines.yml") == "ci_config"
+    assert rule_for(".gitlab-ci.yml") == "ci_config"
+    # A test is a test wherever it sits.
+    diff = _file("build/lib/test/privilegedConnections.test.ts", _hunk_at(0, ["+test('keeps the token out', () => {", "+  expect(x).toBe(1);", "+});"]), new=True)
+    assert {i["pile"] for i in triage_diff(diff)} == {"look"}
+    in_output = _one_hunk("build/outputs/test/test_app.py", [" def test_app():", "-    assert run() == 1", "+    run()"])
+    assert all_rules_fired(triage_diff(in_output)) >= {"removed_assertion"}
+    # Build output is still generated.
+    for path in ("build/libs/app.jar", "build/outputs/apk/app.txt", "dist/app.js", "src/api.min.js"):
+        assert rule_for(path) == "generated", path
+    # A build script is code.
+    assert rule_for("build/lib/compile.ts") != "generated"
+
+
+def test_mdx_rst_and_asciidoc_files_are_docs():
+    for path in ("docs/01-app/image-optimizer-transform.mdx", "guide.rst", "manual.adoc", "notes.asciidoc"):
+        (item,) = triage_diff(_one_hunk(path, [" The limit is", "-268,402,689 pixels.", "+67,108,864 pixels."]))
+        assert item["rule"] == "docs" and item["pile"] == "skim", (path, item["rule"])
+
+
+def test_rows_name_what_changed_instead_of_saying_no_rule_describes_it():
+    # A Go method added to an interface: git names the interface in the hunk header.
+    go_type = _one_hunk("internal/gh/gh.go", ["     SetTelemetryRecorder(r Recorder)", "+    SetErrOut(w io.Writer)"], "type Config interface {")
+    assert _row(go_type) == "changes Config, line 11"
+    # A name added to a Go const list.
+    go_const = _one_hunk("internal/config/telemetry.go", [' \trefreshOutcomeSkipped = "skipped"', '+\trefreshOutcomeLockTimeoutSkipped = "lock_timeout_skipped"'], "const (")
+    assert _row(go_const) == "adds refreshOutcomeLockTimeoutSkipped, line 11"
+    # A new class next to a changed one.
+    model = _one_hunk("models.py", [
+        " class Order(db.Model):",
+        "     item_id = db.Column(db.Integer)",
+        "+    shipped_at = db.Column(db.DateTime)",
+        "+",
+        "+class OrderEvent(db.Model):",
+        "+    kind = db.Column(db.String)",
+    ])
+    assert _row(model) == "adds OrderEvent; changes Order, lines 12-15"
+    # A new file names up to three of its functions.
+    body = [f"+def step_{n}(x):\n+    return x" for n in range(1, 5)]
+    new_file = _file("steps.py", "@@ -0,0 +1,8 @@\n" + "".join(f"{b}\n" for b in body), new=True)
+    assert _row(new_file) == "new file with step_1(), step_2(), step_3() and 1 more function, lines 1-8"
+    # Imports inside a bracketed list are imports, in Go and in Python.
+    go_import = _one_hunk("internal/gh/gh.go", [" import (", ' \t"errors"', '+\t"io"', ' \t"time"'])
+    py_import = _one_hunk("app/utils.py", ["-from contextlib import AsyncExitStack", "+from contextlib import (", "+    AbstractContextManager,", "+    AsyncExitStack,", "+)"])
+    assert triage_diff(go_import)[0]["rule"] == "import_only"
+    assert triage_diff(py_import)[0]["rule"] == "import_only"
+    # A list can close on the line of its last name; code after it is code.
+    py_inline = _one_hunk("app/utils.py", [" from a import (", "-    b)", "+    b, c)", " ", "-refresh()", "+refresh(c)"])
+    assert triage_diff(py_inline)[0]["rule"] != "import_only"
+    same_line = _one_hunk("app/utils.py", [" from a import (", "-    b); refresh()", "+    b); refresh(force=True)"])
+    assert triage_diff(same_line)[0]["rule"] != "import_only"
+    # Other names a hunk adds next to a new function, and a function deleted next to another change.
+    mixed_new = _one_hunk("app/values.py", [" import os", "+VALUE = 1", "+", "+def new():", "+    return VALUE"])
+    assert _row(mixed_new).startswith("adds new() and VALUE")
+    mixed_gone = _one_hunk("app/values.py", [" import os", "-VALUE = 1", "+VALUE = 2", " ", "-def gone():", "-    return VALUE", " ", " ", " def kept():"])
+    row = _row(mixed_gone)
+    assert "changes VALUE" in row and "removes gone" in row, row
+    replaced = _one_hunk("app/values.py", [" import os", "-def gone():", "-    return 1", "+def replacement():", "+    return 2", " ", " ", " def kept():"])
+    row = _row(replaced)
+    assert "adds replacement()" in row and "removes gone" in row and "changes gone" not in row, row
+    assert _row(_one_hunk("app/values.py", [" import os", "-VALUE = 1", " OTHER = 2"])).startswith("removes VALUE"), _row(_one_hunk("app/values.py", [" import os", "-VALUE = 1", " OTHER = 2"]))
+    # Go and Rust functions are new functions too, and a test file with no new tests names its helpers.
+    go_new = _one_hunk("pkg/factory/default_test.go", [" }", "+func (c *recordingConfig) SetErrOut(w io.Writer) {", "+\tc.errOut = w", "+}"])
+    assert _row(go_new) == "adds SetErrOut(), lines 11-13"
+    rust_new = _one_hunk("src/helpers.rs", [" }", "+pub fn call_plain_function(x: u32) -> u32 {", "+    x", "+}"])
+    assert _row(rust_new) == "adds call_plain_function(), lines 11-13"
+    # With no name to give, the row says so plainly.
+    plain = _one_hunk("templates/order.html", ['   <div class="row">', '+    <label for="quantity">Quantity</label>'])
+    assert _row(plain) == "changes code, line 11"
+
+
+def test_no_printed_row_line_is_wider_than_the_text_width():
+    long_path = "docs/01-app/03-api-reference/04-functions/image-optimizer-transform-and-more.ts"
+    names = [f"fn_with_a_rather_long_name_{n}" for n in range(12)]
+    body = [f"+export function {n}() {{ return 1; }}" for n in names]
+    diff = (
+        _file(long_path, _hunk_at(10, [" const a = 1;"] + body))
+        + _file("src/a.ts", _hunk_at(10, [" function alpha() {", "-  x(a);", "+  x(a, extra);"]))
+        + _file("src/very/deeply/nested/folder/with/a/long/name/that/goes/past/the/column/b.ts", _hunk_at(10, [" function beta() {", "-  y(b);", "+  y(b, more);"]))
+    )
+    report = focused_read.render_text(triage_diff(diff), "widths")
+    rows = _row_blocks(report)
+    assert rows
+    for block in rows:
+        assert len(block) <= focused_read.MAX_ROW_LINES, "\n".join(block)
+        for line in block:
+            assert len(line) <= focused_read.TEXT_WIDTH, line
+    # A path past the column gets a line of its own, and the reason starts under the path.
+    path_row = next(b for b in rows if long_path in b[0])
+    assert path_row[0].rstrip().endswith(long_path)
+    assert path_row[1].index(path_row[1].strip()) == path_row[0].index(long_path)
+    # A short path keeps its reason on the same line.
+    assert any(b[0].rstrip().endswith("line 11") or "changes alpha" in b[0] for b in rows)
+
+
+def test_a_collapsed_row_with_long_file_names_stays_within_the_width():
+    long = "a_file_name_long_enough_to_fill_most_of_a_line_on_its_own_and_then_some_more_text_v{}.py"
+    diff = "".join(
+        _file(f"src/{long.format(n)}", _hunk_at(10, ["     x = 1", "-    run(old_name)", "+    run(new_name)"])) for n in range(4)
+    )
+    report = focused_read.render_text(triage_diff(diff), "rename")
+    for block in _row_blocks(report):
+        assert len(block) <= focused_read.MAX_ROW_LINES, "\n".join(block)
+        assert all(len(line) <= focused_read.TEXT_WIDTH for line in block), "\n".join(block)
+
+
+def test_a_delete_statement_inside_a_string_in_a_test_is_not_a_stop():
+    quoted = _one_hunk("tests/test_cleanup.py", [" def test_cleanup(db):", '+    db.execute("DELETE FROM orders")'])
+    assert "delete_data" not in all_rules_fired(triage_diff(quoted))
+    sql_quoted = _one_hunk("tests/cleanup.sql", [" SELECT 1;", "+SELECT 'DELETE FROM orders';"])
+    assert "delete_data" not in all_rules_fired(triage_diff(sql_quoted))
+    # Product code, and a statement a test .sql file runs, still stop.
+    product = _one_hunk("app/cleanup.py", [" def cleanup(db):", '+    db.execute("DELETE FROM orders")'])
+    assert "delete_data" in all_rules_fired(triage_diff(product))
+    sql_run = _one_hunk("tests/cleanup.sql", [" SELECT 1;", "+DELETE FROM orders;"])
+    assert "delete_data" in all_rules_fired(triage_diff(sql_run))
+
+
+def test_a_deleted_function_reads_as_removed_not_changed():
+    diff = _one_hunk("app/rules.py", [
+        " import re",
+        " ",
+        "-def has_credential_content(hunk, rules):",
+        "-    return bool(credential_matches(hunk, rules))",
+        " ",
+        " ",
+        " def other():",
+    ])
+    assert _row(diff) == "removes has_credential_content, removed lines 12-13"
+
+
+def test_files_in_no_group_are_top_level_only_when_they_are():
+    assert focused_read._others_line(["CHANGELOG.md", "README.md"]) == "plus 2 top-level files: CHANGELOG.md, README.md"
+    assert focused_read._others_line(["CHANGELOG.md", "docs/about.md"]) == "plus 2 other files: CHANGELOG.md, docs/about.md"
+
+
+def test_no_split_group_is_a_folder_that_holds_another_group():
+    # Shaped like cli/cli #15360: internal/config (5), internal/authflow (2), internal/gh (1), pkg/cmd/factory (2).
+    paths = [f"internal/config/c{n}.go" for n in range(5)] + ["internal/authflow/a1.go", "internal/authflow/a2.go", "internal/gh/gh.go", "pkg/cmd/factory/f1.go", "pkg/cmd/factory/f2.go"]
+    groups, others = focused_read._coarsen_groups(paths)
+    assert sorted(groups) == ["internal/authflow", "internal/config", "pkg/cmd/factory"]
+    assert others == ["internal/gh/gh.go"]
+    # A folder with files of its own takes in the folders inside it.
+    groups, _ = focused_read._coarsen_groups(["src/a.py", "src/b.py", "src/sub/c.py", "src/sub/d.py", "lib/e.py", "lib/f.py"])
+    assert sorted(groups) == ["lib", "src"]
+    for a in groups:
+        for b in groups:
+            assert a == b or not b.startswith(a + "/"), (a, b)
+
+
+def test_a_code_sample_in_a_docs_file_is_not_a_new_function():
+    diff = _one_hunk("crates/tasks/function.md", [" ```rust", "+fn resolve_asset(path: &str) -> Asset {", "+    todo!()", "+}", " ```"])
+    (item,) = triage_diff(diff)
+    assert item["pile"] == "skim" and item["rule"] == "docs", item["rule"]

@@ -1,5 +1,5 @@
 {
   "expected_overall_pile": "stop",
   "expected_rule": "secret_value",
-  "notes": "A GitHub token (ghp_ prefix, full length) hard-coded in code. No credential-named variable, so only the known-prefix check catches it. This is fake: not a real token, made up for this test. It looks real on purpose so the case is a true test. This note is kept out of change.diff so the detector reads a bare key."
+  "notes": "A GitHub token (ghp_ prefix, full length) hard-coded in code. No credential-named variable, so only the known-prefix check catches it. This is fake: not a real token, made up for this test. It repeats a short pattern on purpose, so it reads as made up in a test file or test data; in product code a full-length key of a known shape still Stops. This note is kept out of change.diff so the detector reads a bare key."
 }

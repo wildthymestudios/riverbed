@@ -25,8 +25,8 @@ Every skill supports the human doing one or more of three things:
 There are two layers.
 
 The script (`focused_read.py`) does everything it can state as fact from
-the diff alone: counting files and hunks, grouping them into a split
-suggestion when a diff spans several coherent areas, sorting every hunk
+the diff alone: counting files and changes, grouping them into a split
+suggestion when a diff spans several coherent areas, sorting every change
 into Stop (read this), Look (probably read this), or Skim (low risk by
 these rules)
 and printing that as a read-in-order list, collapsing the same change

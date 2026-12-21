@@ -1,7 +1,7 @@
 {
   "name": "riverbed",
   "description": "Agent skills for owning the work your agents do. First skill: focused-read sorts a change into Stop, Look and Skim and flags anything outside the task. It never approves a change.",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "author": {
     "name": "Paul Kist",
     "url": "https://wildthymestudios.com"

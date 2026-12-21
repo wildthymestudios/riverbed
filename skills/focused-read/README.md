@@ -34,10 +34,12 @@ Outside the stated task:
 4 files changed in 5 places.
 
 READ IN THIS ORDER
-  1. STOP  tests/test_client.py   assertions removed or changed, removed line 6
-  2. LOOK  src/notify/client.py   adds send_batch(), lines 11-18
+  1. STOP  tests/test_client.py     assertions removed or changed, removed line 6
+  2. LOOK  src/notify/client.py     adds send_batch(), lines 11-18
 
-Skim: imports in __init__.py and client.py, docs in README.md.
+SKIM
+  3. SKIM  src/notify/__init__.py   imports
+  4. SKIM  README.md                docs
 ```
 
 Line ranges cover the lines that changed. `lines 11-18` counts in the new
@@ -112,7 +114,9 @@ imports, docstring-only edits and pure renames are Skim. A file under
 `build/` counts as generated only when it is build output, such as a
 `.jar` or anything under `build/outputs/`; build scripts and tests there
 are read like any other code. Everything else is Look, listed code first, then config, docs and
-tests, with the code the rest of the change uses at the top.
+tests, with the code the rest of the change uses at the top. Files with
+nothing but Skim changes follow under SKIM, one numbered row each with
+the kinds of change, at most 10, then how many more there are.
 
 ## Found a false alarm or a miss?
 

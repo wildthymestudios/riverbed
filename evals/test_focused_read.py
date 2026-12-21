@@ -815,7 +815,13 @@ def test_skim_category_counts():
     )
     items = triage_diff(diff_text)
     out = focused_read.render_text(items, "cleanup")
-    assert out.endswith("\n\nSkim: imports in mod.py, docs in README.md, lockfiles in package-lock.json, renames in new_name.py.")
+    assert out.endswith(
+        "\n\nSKIM\n"
+        "  1. SKIM  src/mod.py          imports\n"
+        "  2. SKIM  README.md           docs\n"
+        "  3. SKIM  package-lock.json   lockfile\n"
+        "  4. SKIM  src/new_name.py     renames"
+    ), out
 
     json_obj = focused_read.to_json_obj(items, "cleanup")
     assert json_obj["skim_categories"] == {"imports": 1, "lockfile": 1, "docs": 1, "renames": 1}
@@ -2329,9 +2335,9 @@ def test_metadata_only_skim_is_not_counted_as_a_hunk():
     items = triage_diff(patch)
     text = focused_read.render_text(items)
     assert "1 file changed." in text
-    assert text.splitlines()[-1] == "Skim: renames in new.py."
+    assert text.splitlines()[-2:] == ["SKIM", "  1. SKIM  new.py   renames"]
     page = focused_read.render_html(items)
-    assert "1 file changed." in page and "Skim: renames in new.py." in page
+    assert "1 file changed." in page and "<code>new.py</code>: renames" in page
 
 
 # ---------------------------------------------------------------------------
@@ -3041,7 +3047,7 @@ def _row_blocks(report):
 def test_prs_18_to_21_report_matches_the_expected_rows_and_split():
     report = _prs_18_to_21_report()
     assert PRS_18_TO_21_SPLIT in report
-    assert PRS_18_TO_21_ROWS + "\n\nSkim: " in report
+    assert PRS_18_TO_21_ROWS + "\n\nSKIM\n" in report
 
 
 def test_no_row_wraps_past_four_lines():
@@ -3145,18 +3151,43 @@ def test_one_removed_hunk_says_line_and_several_say_lines():
     assert _row(two).endswith("line 11; removed lines 621, 821")
 
 
-def test_skim_line_names_files_by_kind_in_at_most_two_lines():
+def test_skim_rows_continue_the_numbering_in_the_same_columns():
     report = _prs_18_to_21_report()
-    skim = report.split("\n\n")[-1]
-    assert skim == (
-        "Skim: imports and comments in focused_read.py, docs in pull_request_template.md, CHANGELOG.md,\n"
-        "  CONTRIBUTING.md and 4 more files, other changes in test_focused_read.py."
+    assert report.split("\n\nSKIM\n")[1] == (
+        "  11. SKIM  .github/pull_request_template.md      docs\n"
+        "  12. SKIM  CHANGELOG.md                          docs\n"
+        "  13. SKIM  CONTRIBUTING.md                       docs\n"
+        "  14. SKIM  README.md                             docs\n"
+        "  15. SKIM  docs/about.md                         docs\n"
+        "  16. SKIM  skills/focused-read/README.md         docs\n"
+        "  17. SKIM  skills/focused-read/SKILL.md          docs"
     )
-    many = "".join(_file(f"pkg{i}/mod.py", _hunk_at(1, ["-import os", "+import sys"])) for i in range(40))
-    many += "".join(_file(f"docs/page{i}.md", _hunk_at(1, ["-old", "+new"])) for i in range(40))
-    text = focused_read.render_text(triage_diff(many))
-    assert len(text.split("\n\n")[-1].splitlines()) <= focused_read.SKIM_MAX_LINES
-    assert "Skim:" not in focused_read.render_text(triage_diff(_one_hunk("src/a.py", [" a = 1", "-b = 2", "+b = 3"])))
+    # focused_read.py and test_focused_read.py have Skim parts too, but their own rows cover them.
+    assert "SKIM  skills/focused-read/focused_read.py" not in report and "SKIM  evals/test_focused_read.py" not in report
+    # A file with several kinds lists them, comma-separated, with no line numbers.
+    both = _file("src/a.py", _hunk_at(1, ["-import os", "+import sys"]), _hunk_at(40, [" x = 1", "-# old", "+# new"]))
+    assert focused_read.render_text(triage_diff(both)).endswith("SKIM\n  1. SKIM  src/a.py   imports, comments")
+    page = focused_read.render_html(triage_diff(both))
+    assert '<h2>Skim</h2><ol start="1"><li><strong>SKIM</strong> <code>src/a.py</code>: imports, comments</li></ol>' in page
+    # A long path gets a line of its own, like any other row.
+    long_path = "docs/" + "very-long-folder-name/" * 3 + "guide.md"
+    lines = focused_read.render_text(triage_diff(_one_hunk(long_path, [" a", "-old", "+new"]))).splitlines()
+    assert lines[-2:] == [f"  1. SKIM  {long_path}", "           docs"], lines
+    # Nothing skimmed, no SKIM heading.
+    assert "SKIM" not in focused_read.render_text(triage_diff(_one_hunk("src/a.py", [" a = 1", "-b = 2", "+b = 3"])))
+
+
+def test_skim_lists_at_most_ten_rows_then_a_count():
+    many = "".join(_file(f"docs/page{i:02}.md", _hunk_at(1, ["-old", "+new"])) for i in range(14))
+    items = triage_diff(many)
+    text = focused_read.render_text(items)
+    skim = text.split("\n\nSKIM\n")[1].splitlines()
+    assert len(skim) == focused_read.SKIM_MAX_ROWS + 1
+    assert skim[0].startswith("   1. SKIM  docs/page00.md") and skim[9].startswith("  10. SKIM  docs/page09.md")
+    assert skim[-1] == "  and 4 more files"
+    assert "<p>and 4 more files</p>" in focused_read.render_html(items)
+    one_more = "".join(_file(f"docs/page{i:02}.md", _hunk_at(1, ["-old", "+new"])) for i in range(11))
+    assert focused_read.render_text(triage_diff(one_more)).endswith("\n  and 1 more file")
 
 
 def test_no_output_says_hunk():
@@ -3352,22 +3383,6 @@ def test_a_row_of_very_long_names_stays_within_four_lines():
     report = focused_read.render_text(triage_diff(_file("src/long.py", *hunks)))
     (block,) = _row_blocks(report)
     assert len(block) <= focused_read.MAX_ROW_LINES, "\n".join(block)
-
-
-def test_skim_line_with_long_file_names_stays_within_two_lines():
-    kinds = {
-        "imports": (["-import os", "+import sys"], ".py"),
-        "docs": (["-old", "+new"], ".md"),
-        "lockfile": (['-"a": 1', '+"a": 2'], "package-lock.json"),
-        "comments": (["-# old", "+# new"], ".py"),
-    }
-    diff = ""
-    for i, (kind, (body, ext)) in enumerate(kinds.items()):
-        name = ("x" * 90 + f"_{kind}") + (ext if ext.startswith(".") else "")
-        path = f"d{i}/{name}" if ext.startswith(".") else f"d{i}/{'y' * 90}/{ext}"
-        diff += _file(path, _hunk_at(1, body))
-    skim = focused_read.render_text(triage_diff(diff)).split("\n\n")[-1]
-    assert skim.startswith("Skim:") and len(skim.splitlines()) <= focused_read.SKIM_MAX_LINES, skim
 
 
 def test_deleting_a_whole_definition_in_a_hunk_with_no_context_is_not_a_credential_change(tmp_path, monkeypatch):

@@ -3569,7 +3569,8 @@ def build_rows(items):
         stop_rows = sorted((r for r in rows if r["pile"] == "stop"), key=order)
         look_rows = sorted((r for r in rows if r["pile"] == "look"), key=order)
         rows = stop_rows + look_rows
-        unfit = _fit_rows(rows)
+        # The Skim rows share the columns, so they count for the layout.
+        unfit = _fit_rows(rows, skim_rows(items, rows)[0])
         if not unfit:
             break
         # A group whose file names do not fit its row goes back to a row per file.
@@ -3608,15 +3609,16 @@ def _reason_column(r, layout):
     return column if len(r["location"]) <= loc_width else prefix
 
 
-def _fit_rows(rows):
+def _fit_rows(rows, more_rows=()):
     """Fit every row's reason to the width right of where it starts, in at
     most MAX_ROW_LINES printed lines, its own path line included. Returns
     the items of each collapsed group that does not fit even with its
     quoted lines cut short, since cutting it further would cut the names of
-    the files to read.
+    the files to read. more_rows (the Skim rows) are printed in the same
+    columns, so they count for the layout too.
     """
     unfit = []
-    layout = _row_layout(rows)
+    layout = _row_layout(list(rows) + list(more_rows))
     for r in rows:
         width = TEXT_WIDTH - _reason_column(r, layout)
         max_lines = MAX_ROW_LINES - (len(r["location"]) > layout[1])
@@ -3696,13 +3698,15 @@ def _wrap_units(units, width):
     return [line.replace(NO_BREAK, " ") for line in lines]
 
 
-def render_rows(rows):
-    """The rows as printed lines, none wider than TEXT_WIDTH (see _row_layout)."""
-    layout = _row_layout(rows)
+def render_rows(rows, start=1, layout_rows=None):
+    """The rows as printed lines, none wider than TEXT_WIDTH (see _row_layout),
+    numbered from start. layout_rows are all the rows printed in the same
+    columns (READ IN THIS ORDER and SKIM); by default, rows."""
+    layout = _row_layout(layout_rows if layout_rows is not None else rows)
     prefix_width, loc_width, _ = layout
     num_width = prefix_width - 10
     lines = []
-    for idx, r in enumerate(rows, start=1):
+    for idx, r in enumerate(rows, start=start):
         prefix = f"  {idx:>{num_width}}. {r['pile'].upper().ljust(4)}  "
         column = _reason_column(r, layout)
         indent = " " * column
@@ -3720,83 +3724,57 @@ def render_rows(rows):
     return lines
 
 
-# How each kind of Skim change reads on the Skim line, in the order it is listed.
+# How each kind of Skim change reads in a SKIM row, in the order rows list them.
 SKIM_KIND_WORDS = {
     "imports": "imports",
     "comments": "comments",
     "docs": "docs",
     "formatting": "formatting",
-    "generated": "generated files",
-    "lockfile": "lockfiles",
+    "generated": "generated",
+    "lockfile": "lockfile",
     "renames": "renames",
     "other": "other changes",
 }
 
 
-# The Skim line wraps at this width, to at most SKIM_MAX_LINES lines.
-SKIM_WRAP_WIDTH = 100
-SKIM_MAX_LINES = 2
+# At most this many SKIM rows, then "and N more files".
+SKIM_MAX_ROWS = 10
 
 
-def _skim_files_by_kind(skims):
-    """[(kind words, files)] in SKIM_KIND_WORDS order. Kinds that cover the
-    same files share one entry: ("comments and docs", [...]).
+def skim_rows(items, rows):
+    """The SKIM rows, one per file with nothing but Skim changes, and how
+    many more files there are past SKIM_MAX_ROWS. A file that also has a
+    READ IN THIS ORDER row gets none: its row covers it. The reason is the
+    file's kinds of change, comma-separated, with no line numbers. Rows are
+    listed by their first kind, in SKIM_KIND_WORDS order, then by path.
+
+    Example: README.md with docs and a.py with imports -> rows for a.py
+    ("imports") then README.md ("docs"), and 0 more.
     """
-    by_kind = {}
-    for item in skims:
-        files = by_kind.setdefault(skim_category(item), [])
-        if item["file"] not in files:
-            files.append(item["file"])
-    merged = []
-    for kind in SKIM_KIND_WORDS:
-        if kind not in by_kind:
-            continue
-        files = sorted(by_kind[kind])
-        same = next((m for m in merged if m[1] == files), None)
-        if same:
-            same[0].append(SKIM_KIND_WORDS[kind])
-        else:
-            merged.append(([SKIM_KIND_WORDS[kind]], files))
-    return [(_join_names(words, limit=len(words)), files) for words, files in merged]
+    covered = {f for r in rows for f in r["files"]}
+    kinds_by_file = {}
+    for item in items:
+        if item["pile"] == "skim" and item["file"] not in covered:
+            kinds_by_file.setdefault(item["file"], set()).add(skim_category(item))
+    order = list(SKIM_KIND_WORDS)
+    found = []
+    for path, kinds in kinds_by_file.items():
+        kinds = sorted(kinds, key=order.index)
+        found.append({
+            "pile": "skim",
+            "location": path,
+            "files": [path],
+            "reason_lines": [", ".join(SKIM_KIND_WORDS[k] for k in kinds)],
+            "_order": (order.index(kinds[0]), path),
+        })
+    found.sort(key=lambda r: r["_order"])
+    for r in found:
+        r.pop("_order")
+    return found[:SKIM_MAX_ROWS], max(len(found) - SKIM_MAX_ROWS, 0)
 
 
-def _file_names(paths, all_paths):
-    """A file's name, or its path when another file in all_paths has the same name."""
-    names = Counter(Path(p).name for p in all_paths)
-    return [Path(p).name if names[Path(p).name] == 1 else p for p in paths]
-
-
-def _skim_line(skims):
-    """One sentence that says what can be skimmed, by kind, naming the files:
-    "Skim: imports in main.py and db.py, docs in README.md." Up to three
-    files per kind, then "and N more files"; fewer, down to just a count
-    ("docs in 1 file"), when the line would wrap past SKIM_MAX_LINES lines.
-    None when nothing is Skim.
-
-    Example: imports in 2 files and docs in 20 -> "Skim: imports in a.py
-    and b.py, docs in CHANGELOG.md, README.md, about.md and 17 more files."
-    """
-    kinds = _skim_files_by_kind(skims)
-    if not kinds:
-        return None
-    all_files = sorted({i["file"] for i in skims})
-    for limit in (3, 2, 1, 0):
-        parts = []
-        for words, files in kinds:
-            names = _file_names(files, all_files)
-            if limit == 0:
-                listed = f"{len(names)} {'file' if len(names) == 1 else 'files'}"
-            elif len(names) > max(limit, 1):
-                more = len(names) - max(limit, 1)
-                listed = f"{', '.join(names[:max(limit, 1)])} and {more} more {'file' if more == 1 else 'files'}"
-            else:
-                listed = _join_names(names, limit=len(names))
-            parts.append(f"{words} in {listed}")
-        text = re.sub(r"and \d+ more files?", lambda m: m.group(0).replace(" ", NO_BREAK), f"Skim: {', '.join(parts)}.")
-        wrapped = textwrap.wrap(text, width=SKIM_WRAP_WIDTH, subsequent_indent="  ", break_long_words=False, break_on_hyphens=False)
-        if len(wrapped) <= SKIM_MAX_LINES:
-            break
-    return "\n".join(wrapped).replace(NO_BREAK, " ")
+def _more_files_line(count):
+    return f"and {count} more {'file' if count == 1 else 'files'}"
 
 
 def _task_line(task):
@@ -3842,14 +3820,17 @@ def render_text(items, task=None):
         if other_files:
             lines.extend(_others_lines(other_files))
 
+    skims, more = skim_rows(items, rows)
+    every_row = rows + skims
     if rows:
         lines.append("")
         lines.append("READ IN THIS ORDER")
-        lines.extend(render_rows(rows))
-
-    skim = _skim_line([i for i in items if i["pile"] == "skim"])
-    if skim:
-        lines.extend(["", skim])
+        lines.extend(render_rows(rows, layout_rows=every_row))
+    if skims:
+        lines.extend(["", "SKIM"])
+        lines.extend(render_rows(skims, start=len(rows) + 1, layout_rows=every_row))
+        if more:
+            lines.append("  " + _more_files_line(more))
     return "\n".join(lines)
 
 
@@ -3878,8 +3859,16 @@ def render_html(items, task=None):
         )
         rows_html = f"<h2>Read in this order</h2><ol>{li}</ol>"
 
-    skim = _skim_line([i for i in items if i["pile"] == "skim"])
-    skim_html = f"<p>{html.escape(' '.join(skim.split()))}</p>" if skim else ""
+    skims, more = skim_rows(items, rows)
+    skim_html = ""
+    if skims:
+        li = "".join(
+            f'<li><strong>SKIM</strong> <code>{html.escape(r["location"])}</code>: '
+            f'{html.escape(r["reason_lines"][0])}</li>'
+            for r in skims
+        )
+        more_html = f"<p>{html.escape(_more_files_line(more))}</p>" if more else ""
+        skim_html = f'<h2>Skim</h2><ol start="{len(rows) + 1}">{li}</ol>{more_html}'
 
     return (
         "<!doctype html><html><head><meta charset=\"utf-8\">"

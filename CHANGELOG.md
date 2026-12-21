@@ -107,13 +107,16 @@ All notable changes to Riverbed are listed here. The format follows
   each pile: ...") is gone from the text report, the pull request comment
   and the HTML report. The rows follow the heading directly, in the same
   order as before. JSON keeps its `note` key, now always null.
-- focused-read: the SKIM block ("SKIM: 3 hunks" and a count per kind) is
-  one line that says what can be skimmed and where, by kind, naming up to
-  three files of each: "Skim: imports in __init__.py and client.py, docs
-  in README.md." Kinds that cover the same files share a name ("imports
-  and comments in focused_read.py"). It wraps to at most two lines, naming
-  fewer files when it would need more, and is left out when nothing is
-  Skim. The HTML report shows the same line. JSON `skim_categories` is
+- focused-read: the SKIM block ("SKIM: 3 hunks" and a count per kind)
+  lists files the way READ IN THIS ORDER does: a SKIM heading, then one
+  numbered row per file, numbered on from the rows above and in the same
+  columns ("  13. SKIM  CHANGELOG.md   docs"). A row's reason is the file's
+  kinds of change, comma-separated (imports, comments, docs, formatting,
+  generated, lockfile, renames, other changes), with no line numbers. A
+  file that also has a Stop or Look row gets no SKIM row: that row covers
+  it. At most 10 SKIM rows are listed, then "and N more files". With
+  nothing to skim there is no SKIM heading. The pull request comment and
+  the HTML report show the same rows. JSON `skim_categories` is
   unchanged.
 - focused-read: reports no longer say "hunks". The first line reads "17
   files changed in 111 places." (or "1 file changed." when no lines show),

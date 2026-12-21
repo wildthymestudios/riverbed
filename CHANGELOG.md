@@ -7,7 +7,7 @@ All notable changes to Riverbed are listed here. The format follows
 
 ## [Unreleased]
 
-## [0.10.0] - 2026-12-20
+## [0.10.0] - 2026-12-21
 
 This release makes the focused-read report shorter and easier to read, and
 cuts false flags in tests, test data and docs. Reasons now say what matched
